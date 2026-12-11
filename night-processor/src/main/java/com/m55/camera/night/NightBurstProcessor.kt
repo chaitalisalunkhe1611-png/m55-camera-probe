@@ -1,0 +1,140 @@
+package com.m55.camera.night
+
+import android.media.Image
+import android.util.Size
+import java.nio.ByteBuffer
+
+/**
+ * JNI bridge to the C++20/ARM64 NEON RAW burst align-and-merge engine (:night-processor).
+ * Holds burst frames in native memory so the 256 MB Dalvik heap is never pressured.
+ */
+class NightBurstProcessor : AutoCloseable {
+
+    data class MergeOutput(
+        val referenceFrameIndex: Int,
+        val rawSize: Size,
+        val mergedRawBuffer: ByteBuffer,
+        val previewSize: Size,
+        val previewRgbaBuffer: ByteBuffer,
+    )
+
+    private var nativeHandle: Long = 0L
+    private var width: Int = 0
+    private var height: Int = 0
+
+    @Synchronized
+    fun beginBurst(
+        rawSize: Size,
+        maxFrames: Int,
+        blackLevel: Int,
+        whiteLevel: Int,
+        noiseSigma: Float,
+    ) {
+        cancel()
+        width = rawSize.width
+        height = rawSize.height
+        nativeHandle = nativeBeginBurst(
+            width = width,
+            height = height,
+            maxFrames = maxFrames,
+            blackLevel = blackLevel,
+            whiteLevel = whiteLevel,
+            noiseSigma = noiseSigma,
+        )
+    }
+
+    /**
+     * Copies RAW_SENSOR plane into native memory and closes [image] immediately.
+     */
+    @Synchronized
+    fun addFrameAndClose(image: Image): Int {
+        return try {
+            if (nativeHandle == 0L) return -1
+            val plane = image.planes[0]
+            nativeAddFrame(nativeHandle, plane.buffer, plane.rowStride)
+        } finally {
+            image.close()
+        }
+    }
+
+    @Synchronized
+    fun mergeAndFinish(
+        rGain: Float,
+        gGain: Float,
+        bGain: Float,
+    ): MergeOutput? {
+        val handle = nativeHandle
+        if (handle == 0L || width <= 0 || height <= 0) return null
+        nativeHandle = 0L
+
+        val rawBytes = width * height * 2
+        val previewW = width / 2
+        val previewH = height / 2
+        val previewBytes = previewW * previewH * 4
+
+        val mergedRaw = ByteBuffer.allocateDirect(rawBytes)
+        val previewRgba = ByteBuffer.allocateDirect(previewBytes)
+
+        val refIdx = nativeMergeAndFinish(
+            handle = handle,
+            outMergedRawBuffer = mergedRaw,
+            outPreviewRgbaBuffer = previewRgba,
+            rGain = rGain,
+            gGain = gGain,
+            bGain = bGain,
+        )
+        if (refIdx < 0) return null
+
+        mergedRaw.rewind()
+        previewRgba.rewind()
+        return MergeOutput(
+            referenceFrameIndex = refIdx,
+            rawSize = Size(width, height),
+            mergedRawBuffer = mergedRaw,
+            previewSize = Size(previewW, previewH),
+            previewRgbaBuffer = previewRgba,
+        )
+    }
+
+    @Synchronized
+    fun cancel() {
+        if (nativeHandle != 0L) {
+            nativeCancelBurst(nativeHandle)
+            nativeHandle = 0L
+        }
+    }
+
+    override fun close() = cancel()
+
+    private external fun nativeBeginBurst(
+        width: Int,
+        height: Int,
+        maxFrames: Int,
+        blackLevel: Int,
+        whiteLevel: Int,
+        noiseSigma: Float,
+    ): Long
+
+    private external fun nativeAddFrame(
+        handle: Long,
+        rawDirectBuffer: ByteBuffer,
+        rowStrideBytes: Int,
+    ): Int
+
+    private external fun nativeMergeAndFinish(
+        handle: Long,
+        outMergedRawBuffer: ByteBuffer,
+        outPreviewRgbaBuffer: ByteBuffer,
+        rGain: Float,
+        gGain: Float,
+        bGain: Float,
+    ): Int
+
+    private external fun nativeCancelBurst(handle: Long)
+
+    companion object {
+        init {
+            System.loadLibrary("m55_night")
+        }
+    }
+}

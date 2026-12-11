@@ -1,0 +1,131 @@
+package com.m55.camera.engine
+
+import android.graphics.ImageFormat
+import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraMetadata
+import android.util.Range
+import android.util.Size
+
+/**
+ * Verified hardware capabilities for Samsung Galaxy M55 5G (SM-M556B, Android 16).
+ * Phase 0 proved only public IDs "0" (Main 12.5MP) and "1" (Front 12.5MP) open.
+ */
+object DeviceProfile {
+    const val LOG_TAG = "M55Camera"
+    const val MAIN_CAMERA_ID = "0"
+    const val FRONT_CAMERA_ID = "1"
+
+    val PREFERRED_PREVIEW_SIZE = Size(1440, 1080)
+
+    const val DEFAULT_MIN_ISO = 100
+    const val DEFAULT_MAX_ISO = 6400
+    const val DEFAULT_MAIN_MIN_EXP_NS = 22_800L
+    const val DEFAULT_MAIN_MAX_EXP_NS = 6_176_000_000L
+    const val DEFAULT_FRONT_MIN_EXP_NS = 93_390L
+    const val DEFAULT_FRONT_MAX_EXP_NS = 317_648_145L
+
+    // Conservative handheld Night Mode ceiling (1/15s) to prevent hand-shake blur
+    const val NIGHT_HANDHELD_MAX_EXP_NS = 66_666_666L
+}
+
+data class LensCapabilities(
+    val cameraId: String,
+    val lens: CameraLens,
+    val lensFacing: Int,
+    val sensorOrientation: Int,
+    val previewSize: Size,
+    val jpegSize: Size,
+    val rawSize: Size?,
+    val isoRange: Range<Int>,
+    val exposureTimeRangeNs: Range<Long>,
+    val evRange: Range<Int>,
+    val evStep: Float,
+    val minFocusDistance: Float,
+    val hasAutoFocus: Boolean,
+    val maxAfRegions: Int,
+    val maxAeRegions: Int,
+    val blackLevel: Int,
+    val whiteLevel: Int,
+) {
+    companion object {
+        fun fromCharacteristics(
+            cameraId: String,
+            lens: CameraLens,
+            chars: CameraCharacteristics,
+        ): LensCapabilities {
+            val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+            val jpegSizes = map?.getOutputSizes(ImageFormat.JPEG).orEmpty()
+            val rawSizes = map?.getOutputSizes(ImageFormat.RAW_SENSOR).orEmpty()
+            val previewSizes = map?.getOutputSizes(android.view.SurfaceHolder::class.java).orEmpty()
+
+            val largestJpeg = jpegSizes.maxByOrNull { it.width.toLong() * it.height.toLong() }
+                ?: Size(4080, 3060)
+            val largestRaw = rawSizes.maxByOrNull { it.width.toLong() * it.height.toLong() }
+            val chosenPreview = choose4x3PreviewSize(previewSizes)
+
+            val isoRange = chars.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)
+                ?: Range(DeviceProfile.DEFAULT_MIN_ISO, DeviceProfile.DEFAULT_MAX_ISO)
+            val defaultExpRange = if (lens == CameraLens.MAIN) {
+                Range(DeviceProfile.DEFAULT_MAIN_MIN_EXP_NS, DeviceProfile.DEFAULT_MAIN_MAX_EXP_NS)
+            } else {
+                Range(DeviceProfile.DEFAULT_FRONT_MIN_EXP_NS, DeviceProfile.DEFAULT_FRONT_MAX_EXP_NS)
+            }
+            val expRange = chars.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)
+                ?: defaultExpRange
+
+            val evRange = chars.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE)
+                ?: Range(-12, 12)
+            val evStep = chars.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP)?.toFloat()
+                ?: (1f / 6f)
+
+            val minFocusDist = chars.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 0f
+            val afModes = chars.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES) ?: intArrayOf()
+            val hasAf = minFocusDist > 0f && afModes.any {
+                it == CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_PICTURE ||
+                    it == CameraMetadata.CONTROL_AF_MODE_AUTO
+            }
+
+            val blackPattern = chars.get(CameraCharacteristics.SENSOR_BLACK_LEVEL_PATTERN)
+            val blackLevel = blackPattern?.getOffsetForIndex(0, 0) ?: 64
+            val whiteLevel = chars.get(CameraCharacteristics.SENSOR_INFO_WHITE_LEVEL) ?: 1023
+
+            return LensCapabilities(
+                cameraId = cameraId,
+                lens = lens,
+                lensFacing = chars.get(CameraCharacteristics.LENS_FACING)
+                    ?: CameraCharacteristics.LENS_FACING_BACK,
+                sensorOrientation = chars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90,
+                previewSize = chosenPreview,
+                jpegSize = largestJpeg,
+                rawSize = largestRaw,
+                isoRange = isoRange,
+                exposureTimeRangeNs = expRange,
+                evRange = evRange,
+                evStep = evStep,
+                minFocusDistance = minFocusDist,
+                hasAutoFocus = hasAf,
+                maxAfRegions = chars.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AF) ?: 0,
+                maxAeRegions = chars.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AE) ?: 0,
+                blackLevel = blackLevel,
+                whiteLevel = whiteLevel,
+            )
+        }
+
+        private fun choose4x3PreviewSize(sizes: Array<out Size>): Size {
+            if (sizes.isEmpty()) return DeviceProfile.PREFERRED_PREVIEW_SIZE
+            val targetRatio = 4.0 / 3.0
+            val matching = sizes.filter { s ->
+                val ratio = s.width.toDouble() / s.height.toDouble()
+                kotlin.math.abs(ratio - targetRatio) < 0.02 && s.width <= 1920 && s.height <= 1440
+            }
+            val exact = matching.firstOrNull {
+                it.width == DeviceProfile.PREFERRED_PREVIEW_SIZE.width &&
+                    it.height == DeviceProfile.PREFERRED_PREVIEW_SIZE.height
+            }
+            if (exact != null) return exact
+            return matching.maxByOrNull { it.width * it.height }
+                ?: sizes.filter { it.width <= 1920 }.maxByOrNull { it.width * it.height }
+                ?: DeviceProfile.PREFERRED_PREVIEW_SIZE
+        }
+    }
+}

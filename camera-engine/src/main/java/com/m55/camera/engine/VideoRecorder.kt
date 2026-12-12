@@ -102,24 +102,24 @@ internal class VideoRecorder(
         if (finished) return null
         finished = true
         return pending.use {
-        try {
-            if (started) recorder?.stop()
-        } finally {
-            // stop() is documented to throw for clips with no encoded samples.
-            // Reset/release even then; pending.use rolls the row back on every failure.
-            runCatching { recorder?.reset() }
-            runCatching { recorder?.release() }
-            recorder = null
-            runCatching { input?.release() }
-            input = null
-            val file = descriptor
-            descriptor = null
-            file?.use { if (started && save && it.statSize == 0L) throw IOException("Empty recording") }
-        }
-        if (started && save) {
-            pending.publish()
-            media
-        } else null
+            try {
+                if (started) recorder?.stop()
+            } finally {
+                // stop() is documented to throw for clips with no encoded samples.
+                // Reset/release even then; pending.use rolls the row back on every failure.
+                runCatching { recorder?.reset() }
+                runCatching { recorder?.release() }
+                recorder = null
+                runCatching { input?.release() }
+                input = null
+                val file = descriptor
+                descriptor = null
+                file?.use { if (started && save && it.statSize == 0L) throw IOException("Empty recording") }
+            }
+            if (started && save) {
+                pending.publish()
+                media
+            } else null
         }
     }
 }

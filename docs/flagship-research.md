@@ -20,3 +20,8 @@ Research recorded before second-pass feature changes. Target remains public Came
 ## Ergonomics and safety
 
 Persist only preferences, not transient recorder/session state, permission grants, torch, manual exposure or mic opt-in. Restore video resolution/codec only after runtime validation. Quick zoom pills share the existing JPEG/video zoom gate; RAW retains full field. Haptics honor system settings. Analysis remains optional and small; recording cannot overlap a busy save, and processing suppresses analysis to reduce pressure. Absolute zero native RAM overlap is not a useful guarantee: preview and encoder necessarily coexist; bound and serialize large processing instead.
+
+## Algorithm references reviewed
+
+- [Colour Science Malvar 2004 reference implementation](https://github.com/colour-science/colour-demosaicing/blob/develop/colour_demosaicing/bayer/demosaicing/malvar2004.py): full Bayer reconstruction uses phase-dependent 5×5 filters; simply averaging a Bayer quad is not MHC. The shipping change is explicitly **edge-directed green/color-difference half-size reconstruction**, not an MHC implementation. No code/dependency was imported.
+- [OpenCV MergeMertens implementation](https://github.com/opencv/opencv/blob/4.x/modules/photo/src/merge.cpp): actual exposure fusion builds normalized contrast/saturation/well-exposedness weights and per-input pyramids. A two-virtual-exposure Night luminance pyramid alone is not bracket alignment/deghosting. OpenCV was not added to the APK.

@@ -6,6 +6,18 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class MediaPolicyTest {
+    @Test fun flatSdrCurveIsFiniteBoundedAndMonotonic() {
+        val c = flatSdrCurve()
+        assertEquals(10, c.size)
+        for (v in c) assertTrue(v.isFinite() && v in 0f..1f)
+        for (i in 2 until c.size step 2) {
+            assertTrue(c[i] > c[i-2])
+            assertTrue(c[i+1] > c[i-1])
+        }
+        assertEquals(0f, c.first(), 0f)
+        assertEquals(1f, c[c.lastIndex-1], 0f)
+    }
+
     @Test fun m55RegularFrameIntervalsAndShutterAngles() {
         assertTrue(VideoQuality.UHD30.fitsStream(33_333_333))
         assertTrue(VideoQuality.FHD30.fitsStream(33_333_333))

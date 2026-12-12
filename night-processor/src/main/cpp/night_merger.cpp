@@ -862,10 +862,12 @@ Java_com_m55_camera_night_NightBurstProcessor_nativeMergeAndFinish(
 
     __android_log_print(
         ANDROID_LOG_INFO, kLogTag,
-        "Merged %d RAW frames (%dx%d), refIdx=%d, ltm=%d",
-        numFrames, w, h, refIdx, useLocalToneMapping ? 1 : 0
+        "Merged %d RAW frames (%dx%d), refIdx=%d, ltm=%d, noiseProfiles=%d",
+        numFrames, w, h, refIdx, useLocalToneMapping ? 1 : 0,
+        int(std::count(calibrated, calibrated+numFrames, true))
     );
 
+    m55::chromaDenoise(outRgba, w/2, h/2);
     return static_cast<jint>(refIdx);
 } catch (...) {
     return -1;

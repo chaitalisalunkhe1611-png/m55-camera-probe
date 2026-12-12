@@ -118,7 +118,7 @@ internal class CameraRequests(val caps: LensCapabilities, val chars: CameraChara
             check(chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)?.contains(fps) == true)
             b.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, fps)
             if (state.captureMode == CaptureMode.PRO_VIDEO && state.video.flat && caps.supportsFlat) {
-                val curve = floatArrayOf(0f, 0f, .02f, .12f, .18f, .42f, .5f, .68f, 1f, 1f)
+                val curve = flatSdrCurve()
                 b.set(CaptureRequest.TONEMAP_MODE, Meta.TONEMAP_MODE_CONTRAST_CURVE)
                 b.set(CaptureRequest.TONEMAP_CURVE, TonemapCurve(curve, curve, curve))
             }

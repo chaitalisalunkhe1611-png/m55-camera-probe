@@ -79,6 +79,26 @@ int main() {
     float red,green,blue;
     m55::demosaicQuad(src.data(),w,h,0,0,64,1.f/959,red,green,blue);
     assert(std::abs(red-green)<1e-6 && std::abs(green-blue)<1e-6);
+    // Chroma filter reduces alternating colour at nearly equal luma without
+    // flattening the luma ramp. Alpha must stay intact.
+    std::vector<uint8_t> colour(32*32*4,255);
+    for (int y=0;y<32;++y) for (int x=0;x<32;++x) {
+        auto* q=colour.data()+4*(y*32+x);
+        q[0]=uint8_t(80+x*3+(x%2?12:-12));
+        q[1]=uint8_t(80+x*3-(x%2?6:-6)); q[2]=uint8_t(80+x*3);
+    }
+    const auto before=colour;
+    m55::chromaDenoise(colour.data(),32,32);
+    float oldChroma=0,newChroma=0;
+    for (int y=2;y<30;++y) for (int x=2;x<30;++x) {
+        const int k=4*(y*32+x);
+        auto Y=[](const uint8_t* q) { return .299f*q[0]+.587f*q[1]+.114f*q[2]; };
+        assert(std::abs(Y(colour.data()+k)-Y(before.data()+k))<1.1f);
+        assert(colour[k+3]==255);
+        oldChroma+=std::abs(int(before[k])-before[k+2]);
+        newChroma+=std::abs(int(colour[k])-colour[k+2]);
+    }
+    assert(newChroma<oldChroma*.5f);
     // Metadata path through real JNI merge with two constant frames and four CFA pairs.
     Bins profiles;
     profiles.count=16;

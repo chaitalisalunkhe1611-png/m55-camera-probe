@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Source-only repository, XML and JNI checks. With an APK also check shipped arm64 ELFs."""
+import os
 import re
 import struct
 import subprocess
@@ -12,6 +13,8 @@ from zipfile import ZipFile
 
 def require(ok, message):
     if not ok:
+        if os.environ.get('GITHUB_ACTIONS'):
+            print('::error::' + message.splitlines()[0].replace('%', '%25'))
         raise SystemExit(message)
 
 

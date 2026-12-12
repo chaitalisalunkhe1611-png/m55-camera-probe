@@ -125,15 +125,17 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         super.onDestroy()
     }
 
-    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
-        if (resumed && hasCameraPermission.value && hasWindowFocus() &&
-            (event.keyCode == KeyEvent.KEYCODE_VOLUME_UP || event.keyCode == KeyEvent.KEYCODE_VOLUME_DOWN)
-        ) {
-            if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) viewModel.shutter()
-            return true
-        }
-        return super.dispatchKeyEvent(event)
+    private fun shutterKey(keyCode: Int) = resumed && hasCameraPermission.value && hasWindowFocus() &&
+        (keyCode == KeyEvent.KEYCODE_VOLUME_UP || keyCode == KeyEvent.KEYCODE_VOLUME_DOWN)
+
+    override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
+        if (!shutterKey(keyCode)) return super.onKeyDown(keyCode, event)
+        if (event.repeatCount == 0) viewModel.shutter()
+        return true
     }
+
+    override fun onKeyUp(keyCode: Int, event: KeyEvent): Boolean =
+        shutterKey(keyCode) || super.onKeyUp(keyCode, event)
 
     private fun hasMicPermission() = ContextCompat.checkSelfPermission(
         this, Manifest.permission.RECORD_AUDIO,

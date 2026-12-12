@@ -17,13 +17,16 @@ import android.hardware.camera2.TotalCaptureResult
 import android.hardware.camera2.params.MeteringRectangle
 import android.hardware.camera2.params.OutputConfiguration
 import android.hardware.camera2.params.SessionConfiguration
+import android.media.Image
 import android.media.ImageReader
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.Process
 import android.util.Log
+import android.util.Size
 import android.view.Surface
 import com.m55.camera.night.NightBurstProcessor
+import com.m55.camera.night.PreviewAnalyzer
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -31,13 +34,14 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import java.nio.ByteBuffer
 import java.util.concurrent.Executor
 import java.util.concurrent.Semaphore
 import java.util.concurrent.TimeUnit
 import kotlin.math.roundToInt
-import kotlin.math.sqrt
 
 class CameraController(
     private val appContext: Context,
@@ -45,11 +49,17 @@ class CameraController(
     private val cameraManager =
         appContext.getSystemService(Context.CAMERA_SERVICE) as CameraManager
 
+    private val thermalGuard = ThermalGuard(appContext)
+    private val previewAnalyzer = PreviewAnalyzer()
+
     private val _engineState = MutableStateFlow(CameraEngineState())
     val engineState: StateFlow<CameraEngineState> = _engineState.asStateFlow()
 
     private val _manualControls = MutableStateFlow(ManualControlsState())
     val manualControls: StateFlow<ManualControlsState> = _manualControls.asStateFlow()
+
+    private val _previewAnalysis = MutableStateFlow(PreviewAnalysisState())
+    val previewAnalysis: StateFlow<PreviewAnalysisState> = _previewAnalysis.asStateFlow()
 
     private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val computeScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
@@ -69,12 +79,25 @@ class CameraController(
     @Volatile
     private var deviceOrientationDeg: Int = 0
 
+    @Volatile
+    private var histogramEnabled: Boolean = false
+
+    @Volatile
+    private var focusPeakingEnabled: Boolean = false
+
+    @Volatile
+    private var analysisSupportedInSession: Boolean = true
+
+    @Volatile
+    private var lastAnalysisMs: Long = 0L
+
     private var cameraDevice: CameraDevice? = null
     private var captureSession: CameraCaptureSession? = null
     private var activeCharacteristics: CameraCharacteristics? = null
     private var activeCapabilities: LensCapabilities? = null
     private var jpegImageReader: ImageReader? = null
     private var rawImageReader: ImageReader? = null
+    private var analysisImageReader: ImageReader? = null
 
     @Volatile
     private var activeMeteringRect: MeteringRectangle? = null
@@ -102,6 +125,19 @@ class CameraController(
     private var nightBurstChars: CameraCharacteristics? = null
     private var nightBurstOrientation = 90
     private var nightBurstStartMs = 0L
+    private var nightBurstUseLtm = true
+
+    // Phase 3 AEB (-2, 0, +2 EV) state (synchronized via aebLock)
+    private val aebLock = Any()
+    private var aebActive = false
+    private val aebEvTags = listOf("M2EV", "0EV", "P2EV")
+    private val aebRawBuffers = mutableListOf<ByteBuffer>()
+    private var aebRawSize: Size = Size(4080, 3072)
+    private val aebResults = mutableListOf<TotalCaptureResult>()
+    private var aebCenterJpeg: ByteArray? = null
+    private var aebCameraId = DeviceProfile.MAIN_CAMERA_ID
+    private var aebChars: CameraCharacteristics? = null
+    private var aebOrientation = 90
 
     private val framePairer: FramePairer = FramePairer { paired ->
         ioScope.launch {
@@ -138,22 +174,47 @@ class CameraController(
                 _engineState.update { it.copy(lastSavedMedia = latest) }
             }
         }
+        ioScope.launch {
+            thermalGuard.state.collectLatest { thermal ->
+                _engineState.update { it.copy(thermalState = thermal) }
+            }
+        }
     }
 
     fun updateDeviceOrientation(degrees: Int) {
         deviceOrientationDeg = ((degrees % 360) + 360) % 360
     }
 
+    fun setAnalysisFlags(histogram: Boolean, focusPeaking: Boolean) {
+        val prevAny = histogramEnabled || focusPeakingEnabled
+        histogramEnabled = histogram
+        focusPeakingEnabled = focusPeaking
+        val nowAny = histogram || focusPeaking
+        if (!nowAny) {
+            _previewAnalysis.value = PreviewAnalysisState()
+        } else if (!focusPeaking) {
+            _previewAnalysis.update { it.copy(peakingBitmap = null) }
+        } else if (!histogram) {
+            _previewAnalysis.update { it.copy(histogramBins = null) }
+        }
+        if (prevAny != nowAny) {
+            cameraHandler?.post { updateRepeatingPreviewInternal() }
+        }
+    }
+
     fun start() {
         if (isStarted) return
         isStarted = true
+        thermalGuard.start()
         startThreads()
         cameraHandler?.post { openActiveCameraInternal() }
     }
 
     fun stop() {
         isStarted = false
+        thermalGuard.stop()
         cancelNightBurstLocked()
+        cancelAebLocked()
         val handler = cameraHandler
         if (handler != null) {
             val latch = Semaphore(0)
@@ -198,13 +259,15 @@ class CameraController(
     fun setCaptureMode(mode: CaptureMode) {
         if (_engineState.value.isCapturing) return
         _engineState.update {
+            val effectiveNight = minOf(it.nightFrameCount, it.thermalState.maxNightFrames)
+            val msg = when (mode) {
+                CaptureMode.PHOTO -> "Photo Mode"
+                CaptureMode.NIGHT -> "Night Mode (${effectiveNight}x RAW + ${if (it.localToneMappingEnabled) "LTM" else "Filmic"})"
+                CaptureMode.AEB -> "AEB Mode (3x RAW: -2, 0, +2 EV)"
+            }
             it.copy(
                 captureMode = mode,
-                statusMessage = if (mode == CaptureMode.NIGHT) {
-                    "Night Mode (${it.nightFrameCount}x RAW Align & Merge)"
-                } else {
-                    "Photo Mode"
-                },
+                statusMessage = msg,
                 errorMessage = null,
             )
         }
@@ -214,8 +277,44 @@ class CameraController(
         if (_engineState.value.isCapturing) return
         _engineState.update {
             val next = if (it.nightFrameCount == 8) 6 else 8
-            it.copy(nightFrameCount = next, statusMessage = "Night Burst: ${next} frames")
+            val capped = minOf(next, it.thermalState.maxNightFrames)
+            val msg = if (capped < next) {
+                "Thermal guard active: capped to ${capped}F"
+            } else {
+                "Night Burst: ${next} frames"
+            }
+            it.copy(nightFrameCount = next, statusMessage = msg)
         }
+    }
+
+    fun toggleLocalToneMapping() {
+        if (_engineState.value.isCapturing) return
+        _engineState.update {
+            val next = !it.localToneMappingEnabled
+            it.copy(
+                localToneMappingEnabled = next,
+                statusMessage = if (next) "Local Tone Mapping: ON (4-level HDR+)" else "Local Tone Mapping: OFF (Filmic)",
+            )
+        }
+    }
+
+    fun applyPreset(
+        name: String,
+        mode: CaptureMode,
+        format: CaptureFormat,
+        controls: ManualControlsState,
+    ) {
+        if (_engineState.value.isCapturing) return
+        _manualControls.value = controls
+        _engineState.update {
+            it.copy(
+                captureMode = mode,
+                captureFormat = format,
+                statusMessage = "Preset applied: $name",
+                errorMessage = null,
+            )
+        }
+        cameraHandler?.post { updateRepeatingPreviewInternal() }
     }
 
     fun switchLens() {
@@ -235,6 +334,7 @@ class CameraController(
         }
         _manualControls.value = ManualControlsState()
         activeMeteringRect = null
+        analysisSupportedInSession = true
 
         if (isStarted) {
             cameraHandler?.post {
@@ -304,10 +404,10 @@ class CameraController(
 
     fun capturePhoto() {
         if (_engineState.value.isCapturing) return
-        if (_engineState.value.captureMode == CaptureMode.NIGHT) {
-            cameraHandler?.post { triggerNightBurstInternal() }
-        } else {
-            cameraHandler?.post { triggerStillCaptureInternal() }
+        when (_engineState.value.captureMode) {
+            CaptureMode.NIGHT -> cameraHandler?.post { triggerNightBurstInternal() }
+            CaptureMode.AEB -> cameraHandler?.post { triggerAebBurstInternal() }
+            CaptureMode.PHOTO -> cameraHandler?.post { triggerStillCaptureInternal() }
         }
     }
 
@@ -375,8 +475,7 @@ class CameraController(
             Log.i(
                 DeviceProfile.LOG_TAG,
                 "Opening camera ID '$cameraId' (${lens.label}): preview=${caps.previewSize}, " +
-                    "jpeg=${caps.jpegSize}, raw=${caps.rawSize}, black=${caps.blackLevel}, " +
-                    "white=${caps.whiteLevel}",
+                    "analysis=${caps.analysisSize}, jpeg=${caps.jpegSize}, raw=${caps.rawSize}",
             )
 
             cameraManager.openCamera(
@@ -401,7 +500,7 @@ class CameraController(
                             it.copy(
                                 isCameraOpen = false,
                                 isCapturing = false,
-                                nightProgress = NightProgress(),
+                                burstProgress = BurstProgress(),
                                 errorMessage = "Camera disconnected",
                             )
                         }
@@ -416,7 +515,7 @@ class CameraController(
                             it.copy(
                                 isCameraOpen = false,
                                 isCapturing = false,
-                                nightProgress = NightProgress(),
+                                burstProgress = BurstProgress(),
                                 errorMessage = "Camera error ($error) on ID $cameraId",
                             )
                         }
@@ -452,11 +551,16 @@ class CameraController(
                 caps.jpegSize.width,
                 caps.jpegSize.height,
                 ImageFormat.JPEG,
-                3,
+                4,
             ).apply {
                 setOnImageAvailableListener({ reader ->
                     val img = reader.acquireNextImage() ?: return@setOnImageAvailableListener
-                    framePairer.onJpegImageAvailable(img)
+                    val isAeb = synchronized(aebLock) { aebActive }
+                    if (isAeb) {
+                        onAebJpegImageAvailable(img)
+                    } else {
+                        framePairer.onJpegImageAvailable(img)
+                    }
                 }, irHandler)
             }
 
@@ -467,7 +571,6 @@ class CameraController(
 
             val rawSize = caps.rawSize
             if (rawSize != null) {
-                // maxImages=4 (~100 MB DMA-BUF cap) keeps 8-frame streaming Night bursts stall-free
                 rawImageReader = ImageReader.newInstance(
                     rawSize.width,
                     rawSize.height,
@@ -477,14 +580,32 @@ class CameraController(
                     setOnImageAvailableListener({ reader ->
                         val img = reader.acquireNextImage() ?: return@setOnImageAvailableListener
                         val isNight = synchronized(nightLock) { nightBurstActive }
-                        if (isNight) {
-                            onNightRawImageAvailable(img)
-                        } else {
-                            framePairer.onRawImageAvailable(img)
+                        val isAeb = synchronized(aebLock) { aebActive }
+                        when {
+                            isNight -> onNightRawImageAvailable(img)
+                            isAeb -> onAebRawImageAvailable(img)
+                            else -> framePairer.onRawImageAvailable(img)
                         }
                     }, irHandler)
                 }
                 outputs.add(OutputConfiguration(rawImageReader!!.surface))
+            }
+
+            val analysisSize = caps.analysisSize
+            val includeAnalysis = analysisSupportedInSession && analysisSize != null
+            if (includeAnalysis && analysisSize != null) {
+                analysisImageReader = ImageReader.newInstance(
+                    analysisSize.width,
+                    analysisSize.height,
+                    ImageFormat.YUV_420_888,
+                    2,
+                ).apply {
+                    setOnImageAvailableListener({ reader ->
+                        val img = reader.acquireLatestImage() ?: return@setOnImageAvailableListener
+                        onAnalysisYuvAvailable(img, caps)
+                    }, irHandler)
+                }
+                outputs.add(OutputConfiguration(analysisImageReader!!.surface))
             }
 
             val handler = cameraHandler ?: return
@@ -502,13 +623,22 @@ class CameraController(
                         }
                         Log.i(
                             DeviceProfile.LOG_TAG,
-                            "CaptureSession configured for ID '${caps.cameraId}'",
+                            "CaptureSession configured for ID '${caps.cameraId}' (analysis=$includeAnalysis)",
                         )
                         captureSession = session
                         updateRepeatingPreviewInternal()
                     }
 
                     override fun onConfigureFailed(session: CameraCaptureSession) {
+                        if (includeAnalysis) {
+                            Log.w(
+                                DeviceProfile.LOG_TAG,
+                                "4-surface session failed on ID '${caps.cameraId}', falling back without YUV analysis",
+                            )
+                            analysisSupportedInSession = false
+                            createCaptureSessionInternal()
+                            return
+                        }
                         Log.e(
                             DeviceProfile.LOG_TAG,
                             "CaptureSession configure FAILED for ID '${caps.cameraId}'",
@@ -525,6 +655,32 @@ class CameraController(
             _engineState.update { it.copy(errorMessage = "Session error: ${e.message}") }
         } catch (e: IllegalStateException) {
             Log.e(DeviceProfile.LOG_TAG, "IllegalStateException creating session", e)
+        }
+    }
+
+    private fun onAnalysisYuvAvailable(image: Image, caps: LensCapabilities) {
+        val wantHist = histogramEnabled
+        val wantPeak = focusPeakingEnabled
+        val now = System.currentTimeMillis()
+        if ((!wantHist && !wantPeak) || _engineState.value.isCapturing || (now - lastAnalysisMs < 95L)) {
+            image.close()
+            return
+        }
+        lastAnalysisMs = now
+
+        val result = previewAnalyzer.analyzeAndClose(
+            image = image,
+            sensorOrientation = caps.sensorOrientation,
+            isFront = caps.lensFacing == CameraCharacteristics.LENS_FACING_FRONT,
+            computeHistogram = wantHist,
+            computePeaking = wantPeak,
+        )
+        if (result != null) {
+            _previewAnalysis.value = PreviewAnalysisState(
+                histogramBins = result.histogramBins,
+                peakingBitmap = result.peakingBitmap,
+                frameId = now,
+            )
         }
     }
 
@@ -633,6 +789,10 @@ class CameraController(
         try {
             val builder = device.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
                 addTarget(surface)
+                val analysisReader = analysisImageReader
+                if (analysisReader != null && (histogramEnabled || focusPeakingEnabled)) {
+                    addTarget(analysisReader.surface)
+                }
             }
             applyControlsToRequest(builder, caps, isStillCapture = false)
             session.setRepeatingRequest(builder.build(), previewCaptureCallback, cameraHandler)
@@ -722,11 +882,6 @@ class CameraController(
                 characteristics = chars,
             )
 
-            Log.i(
-                DeviceProfile.LOG_TAG,
-                "Capturing ID '${caps.cameraId}' (RAW=$wantRaw, orient=$jpegOrientation)",
-            )
-
             session.capture(
                 builder.build(),
                 object : CameraCaptureSession.CaptureCallback() {
@@ -787,7 +942,7 @@ class CameraController(
     }
 
     // -----------------------------------------------------------------------
-    // Phase 2 Night Mode: Constant-Exposure RAW Burst -> C++20 NEON Merge
+    // Phase 2/3 Night Mode: Thermal-Guarded RAW Burst -> C++20 NEON + LTM Merge
     // -----------------------------------------------------------------------
 
     private fun triggerNightBurstInternal() {
@@ -802,20 +957,30 @@ class CameraController(
             return
         }
 
-        val frameCount = _engineState.value.nightFrameCount.coerceIn(6, 8)
+        val thermal = thermalGuard.refresh()
+        if (thermal.burstBlocked) {
+            _engineState.update {
+                it.copy(errorMessage = "Thermal guard: device too hot (${thermal.batteryTempC}C) for Night burst")
+            }
+            return
+        }
+
+        val requestedFrames = _engineState.value.nightFrameCount.coerceIn(4, 8)
+        val frameCount = minOf(requestedFrames, thermal.maxNightFrames)
+        val useLtm = _engineState.value.localToneMappingEnabled
         val controls = _manualControls.value
 
-        // Constant exposure across all frames with -0.5 EV highlight protection when Auto
         val baseIso = controls.iso ?: lastMeteredIso
         val baseExpNs = controls.exposureTimeNs ?: lastMeteredExpNs
         val (burstIso, burstExpNs) = if (controls.isManualExposure) {
             baseIso.coerceIn(caps.isoRange.lower, caps.isoRange.upper) to
                 baseExpNs.coerceIn(caps.exposureTimeRangeNs.lower, caps.exposureTimeRangeNs.upper)
         } else {
-            // Protect highlights by -0.5 EV (~0.71x exposure), cap handheld at 1/15s (66.6ms)
             val targetExp = (baseExpNs * 0.71).toLong()
-                .coerceIn(caps.exposureTimeRangeNs.lower, minOf(caps.exposureTimeRangeNs.upper, DeviceProfile.NIGHT_HANDHELD_MAX_EXP_NS))
-            // Compensate ISO if we capped shutter speed
+                .coerceIn(
+                    caps.exposureTimeRangeNs.lower,
+                    minOf(caps.exposureTimeRangeNs.upper, DeviceProfile.NIGHT_HANDHELD_MAX_EXP_NS),
+                )
             val scale = if (targetExp > 0L) (baseExpNs * 0.71) / targetExp.toDouble() else 1.0
             val targetIso = (baseIso * scale).roundToInt()
                 .coerceIn(caps.isoRange.lower, caps.isoRange.upper)
@@ -828,7 +993,6 @@ class CameraController(
             isFront = caps.lensFacing == CameraCharacteristics.LENS_FACING_FRONT,
         )
 
-        // Approximate 10-bit noise sigma from ISO for robust ghost rejection
         val estNoiseSigma = (6.0f + (burstIso / 400.0f) * 3.5f).coerceIn(8.0f, 36.0f)
 
         synchronized(nightLock) {
@@ -847,16 +1011,18 @@ class CameraController(
             nightBurstChars = chars
             nightBurstOrientation = orientation
             nightBurstStartMs = System.currentTimeMillis()
+            nightBurstUseLtm = useLtm
         }
 
         _engineState.update {
             it.copy(
                 isCapturing = true,
-                nightProgress = NightProgress(
+                burstProgress = BurstProgress(
                     active = true,
                     phaseLabel = "Capturing 0/$frameCount — Hold steady",
                     framesCaptured = 0,
                     totalFrames = frameCount,
+                    isAeb = false,
                 ),
                 errorMessage = null,
             )
@@ -869,16 +1035,13 @@ class CameraController(
                     set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_OFF)
                     set(CaptureRequest.SENSOR_SENSITIVITY, burstIso)
                     set(CaptureRequest.SENSOR_EXPOSURE_TIME, burstExpNs)
-                    // Lock focus at current distance so lens doesn't hunt mid-burst
                     set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_OFF)
                     if (caps.hasAutoFocus) {
                         val focusDist = (controls.focusDistance ?: lastMeteredFocusDist)
                             .coerceIn(0f, caps.minFocusDistance)
                         set(CaptureRequest.LENS_FOCUS_DISTANCE, focusDist)
                     }
-                    // Lock WB consistently across all frames
                     set(CaptureRequest.CONTROL_AWB_LOCK, true)
-                    // Disable HAL noise reduction / edge enhancement (raw sensor burst)
                     set(CaptureRequest.NOISE_REDUCTION_MODE, CameraMetadata.NOISE_REDUCTION_MODE_OFF)
                     set(CaptureRequest.EDGE_MODE, CameraMetadata.EDGE_MODE_OFF)
                 }.build()
@@ -886,7 +1049,7 @@ class CameraController(
 
             Log.i(
                 DeviceProfile.LOG_TAG,
-                "Starting Night Burst on ID '${caps.cameraId}': ${frameCount}x RAW, " +
+                "Starting Night Burst on ID '${caps.cameraId}': ${frameCount}x RAW (ltm=$useLtm), " +
                     "ISO=$burstIso, exp=${burstExpNs / 1_000_000.0}ms",
             )
 
@@ -930,7 +1093,7 @@ class CameraController(
             _engineState.update {
                 it.copy(
                     isCapturing = false,
-                    nightProgress = NightProgress(),
+                    burstProgress = BurstProgress(),
                     errorMessage = "Night burst failed: ${e.message}",
                 )
             }
@@ -938,12 +1101,12 @@ class CameraController(
             Log.e(DeviceProfile.LOG_TAG, "Session closed during Night burst", e)
             cancelNightBurstLocked()
             _engineState.update {
-                it.copy(isCapturing = false, nightProgress = NightProgress())
+                it.copy(isCapturing = false, burstProgress = BurstProgress())
             }
         }
     }
 
-    private fun onNightRawImageAvailable(image: android.media.Image) {
+    private fun onNightRawImageAvailable(image: Image) {
         var count = 0
         var target = 8
         var shouldMerge = false
@@ -964,15 +1127,16 @@ class CameraController(
 
         _engineState.update {
             it.copy(
-                nightProgress = NightProgress(
+                burstProgress = BurstProgress(
                     active = true,
                     phaseLabel = if (shouldMerge) {
-                        "Aligning & Merging ${target}x RAW (C++ NEON)..."
+                        "Aligning & Merging ${target}x RAW..."
                     } else {
                         "Capturing $count/$target — Hold steady"
                     },
                     framesCaptured = count,
                     totalFrames = target,
+                    isAeb = false,
                 ),
             )
         }
@@ -989,6 +1153,7 @@ class CameraController(
         val orientation: Int
         val startMs: Long
         val totalFrames: Int
+        val useLtm: Boolean
 
         synchronized(nightLock) {
             resultsSnapshot = nightResults.toList()
@@ -997,11 +1162,11 @@ class CameraController(
             orientation = nightBurstOrientation
             startMs = nightBurstStartMs
             totalFrames = nightReceivedImages
+            useLtm = nightBurstUseLtm
         }
 
         computeScope.launch {
             try {
-                // Read WB gains from first result for tone-mapped preview JPEG
                 val firstResult = resultsSnapshot.firstOrNull()
                 val gains = firstResult?.get(CaptureResult.COLOR_CORRECTION_GAINS)
                 val rGain = gains?.red?.coerceIn(0.8f, 3.5f) ?: 1.6f
@@ -1009,14 +1174,14 @@ class CameraController(
                 val bGain = gains?.blue?.coerceIn(0.8f, 3.5f) ?: 1.6f
 
                 val mergeStart = System.currentTimeMillis()
-                val output = nightProcessor.mergeAndFinish(rGain, gGain, bGain)
+                val output = nightProcessor.mergeAndFinish(rGain, gGain, bGain, useLtm)
                 val mergeMs = System.currentTimeMillis() - mergeStart
 
                 if (output == null) {
                     _engineState.update {
                         it.copy(
                             isCapturing = false,
-                            nightProgress = NightProgress(),
+                            burstProgress = BurstProgress(),
                             errorMessage = "Night merge returned no output",
                         )
                     }
@@ -1029,7 +1194,7 @@ class CameraController(
 
                 _engineState.update {
                     it.copy(
-                        nightProgress = it.nightProgress.copy(phaseLabel = "Saving Night DNG + JPG..."),
+                        burstProgress = it.burstProgress.copy(phaseLabel = "Saving Night DNG + JPG..."),
                     )
                 }
 
@@ -1047,25 +1212,302 @@ class CameraController(
                 _engineState.update {
                     it.copy(
                         isCapturing = false,
-                        nightProgress = NightProgress(),
+                        burstProgress = BurstProgress(),
                         lastSavedMedia = saved,
                         statusMessage = String.format(
                             java.util.Locale.US,
-                            "Night %dF saved (merge %.1fs, total %.1fs)",
+                            "Night %dF %s saved (%.1fs)",
                             totalFrames,
-                            mergeMs / 1000.0,
+                            if (useLtm) "LTM" else "Filmic",
                             totalSec,
                         ),
                         errorMessage = null,
                     )
                 }
+                Log.i(
+                    DeviceProfile.LOG_TAG,
+                    "Night merge complete: merge=${mergeMs}ms, total=${totalSec}s",
+                )
             } catch (t: Throwable) {
                 Log.e(DeviceProfile.LOG_TAG, "Night Mode merge/save failed", t)
                 _engineState.update {
                     it.copy(
                         isCapturing = false,
-                        nightProgress = NightProgress(),
+                        burstProgress = BurstProgress(),
                         errorMessage = "Night merge failed: ${t.message}",
+                    )
+                }
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Phase 3 AEB: 3-Frame (-2, 0, +2 EV) RAW Bracketing Burst
+    // -----------------------------------------------------------------------
+
+    private fun triggerAebBurstInternal() {
+        val device = cameraDevice ?: return
+        val session = captureSession ?: return
+        val caps = activeCapabilities ?: return
+        val chars = activeCharacteristics ?: return
+        val rawReader = rawImageReader
+        val jpegReader = jpegImageReader
+        val rawSize = caps.rawSize
+        if (rawReader == null || rawSize == null || jpegReader == null) {
+            _engineState.update { it.copy(errorMessage = "RAW_SENSOR unavailable for AEB") }
+            return
+        }
+
+        val controls = _manualControls.value
+        val baseIso = (controls.iso ?: lastMeteredIso).coerceIn(caps.isoRange.lower, caps.isoRange.upper)
+        val baseExpNs = (controls.exposureTimeNs ?: lastMeteredExpNs)
+            .coerceIn(caps.exposureTimeRangeNs.lower, caps.exposureTimeRangeNs.upper)
+
+        // Compute (-2 EV = 0.25x, 0 EV = 1.0x, +2 EV = 4.0x) exposure pairs
+        val brackets = listOf(0.25, 1.0, 4.0).map { mult ->
+            val maxExp = if (controls.isManualExposure) {
+                caps.exposureTimeRangeNs.upper
+            } else {
+                minOf(caps.exposureTimeRangeNs.upper, DeviceProfile.AEB_MAX_EXP_NS)
+            }
+            val desiredExp = (baseExpNs * mult).toLong()
+            val clampedExp = desiredExp.coerceIn(caps.exposureTimeRangeNs.lower, maxExp)
+            val remainingMult = if (clampedExp > 0L) (baseExpNs * mult) / clampedExp.toDouble() else 1.0
+            val clampedIso = (baseIso * remainingMult).roundToInt()
+                .coerceIn(caps.isoRange.lower, caps.isoRange.upper)
+            clampedIso to clampedExp
+        }
+
+        val orientation = computeJpegOrientation(
+            sensorOrientation = caps.sensorOrientation,
+            deviceOrientation = deviceOrientationDeg,
+            isFront = caps.lensFacing == CameraCharacteristics.LENS_FACING_FRONT,
+        )
+
+        synchronized(aebLock) {
+            aebActive = true
+            aebRawBuffers.clear()
+            aebResults.clear()
+            aebCenterJpeg = null
+            aebRawSize = rawSize
+            aebCameraId = caps.cameraId
+            aebChars = chars
+            aebOrientation = orientation
+        }
+
+        _engineState.update {
+            it.copy(
+                isCapturing = true,
+                burstProgress = BurstProgress(
+                    active = true,
+                    phaseLabel = "AEB Capturing 0/3 (-2, 0, +2 EV)...",
+                    framesCaptured = 0,
+                    totalFrames = 3,
+                    isAeb = true,
+                ),
+                errorMessage = null,
+            )
+        }
+
+        try {
+            val requests = brackets.mapIndexed { idx, (iso, expNs) ->
+                device.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
+                    addTarget(rawReader.surface)
+                    if (idx == 1) {
+                        addTarget(jpegReader.surface)
+                        set(CaptureRequest.JPEG_ORIENTATION, orientation)
+                        set(CaptureRequest.JPEG_QUALITY, 95.toByte())
+                    }
+                    set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_OFF)
+                    set(CaptureRequest.SENSOR_SENSITIVITY, iso)
+                    set(CaptureRequest.SENSOR_EXPOSURE_TIME, expNs)
+                    set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_OFF)
+                    if (caps.hasAutoFocus) {
+                        val focusDist = (controls.focusDistance ?: lastMeteredFocusDist)
+                            .coerceIn(0f, caps.minFocusDistance)
+                        set(CaptureRequest.LENS_FOCUS_DISTANCE, focusDist)
+                    }
+                    set(CaptureRequest.CONTROL_AWB_LOCK, true)
+                }.build()
+            }
+
+            Log.i(
+                DeviceProfile.LOG_TAG,
+                "Starting AEB 3x RAW burst on ID '${caps.cameraId}': $brackets",
+            )
+
+            session.captureBurst(
+                requests,
+                object : CameraCaptureSession.CaptureCallback() {
+                    override fun onCaptureCompleted(
+                        session: CameraCaptureSession,
+                        request: CaptureRequest,
+                        result: TotalCaptureResult,
+                    ) {
+                        var shouldSave = false
+                        synchronized(aebLock) {
+                            if (!aebActive) return
+                            aebResults.add(result)
+                            if (aebResults.size >= 3 && aebRawBuffers.size >= 3 && aebCenterJpeg != null) {
+                                aebActive = false
+                                shouldSave = true
+                            }
+                        }
+                        if (shouldSave) launchAebSave()
+                    }
+
+                    override fun onCaptureFailed(
+                        session: CameraCaptureSession,
+                        request: CaptureRequest,
+                        failure: CaptureFailure,
+                    ) {
+                        Log.w(DeviceProfile.LOG_TAG, "AEB frame failed: ${failure.reason}")
+                    }
+                },
+                cameraHandler,
+            )
+        } catch (e: CameraAccessException) {
+            Log.e(DeviceProfile.LOG_TAG, "AEB captureBurst failed", e)
+            cancelAebLocked()
+            _engineState.update {
+                it.copy(
+                    isCapturing = false,
+                    burstProgress = BurstProgress(),
+                    errorMessage = "AEB failed: ${e.message}",
+                )
+            }
+        } catch (e: IllegalStateException) {
+            Log.e(DeviceProfile.LOG_TAG, "Session closed during AEB", e)
+            cancelAebLocked()
+            _engineState.update { it.copy(isCapturing = false, burstProgress = BurstProgress()) }
+        }
+    }
+
+    private fun onAebRawImageAvailable(image: Image) {
+        var count = 0
+        var shouldSave = false
+        try {
+            val plane = image.planes[0]
+            val rowBytes = image.width * 2
+            val packed = ByteBuffer.allocateDirect(rowBytes * image.height)
+            val src = plane.buffer.duplicate()
+            if (plane.rowStride == rowBytes) {
+                src.rewind()
+                packed.put(src)
+            } else {
+                val rowScratch = ByteArray(rowBytes)
+                for (y in 0 until image.height) {
+                    src.position(y * plane.rowStride)
+                    src.get(rowScratch, 0, rowBytes)
+                    packed.put(rowScratch)
+                }
+            }
+            packed.rewind()
+
+            synchronized(aebLock) {
+                if (!aebActive) return
+                aebRawBuffers.add(packed)
+                count = aebRawBuffers.size
+                if (aebResults.size >= 3 && aebRawBuffers.size >= 3 && aebCenterJpeg != null) {
+                    aebActive = false
+                    shouldSave = true
+                }
+            }
+        } finally {
+            image.close()
+        }
+
+        _engineState.update {
+            it.copy(
+                burstProgress = BurstProgress(
+                    active = true,
+                    phaseLabel = if (shouldSave) "Saving 3x AEB DNG..." else "AEB Captured $count/3...",
+                    framesCaptured = count,
+                    totalFrames = 3,
+                    isAeb = true,
+                ),
+            )
+        }
+        if (shouldSave) launchAebSave()
+    }
+
+    private fun onAebJpegImageAvailable(image: Image) {
+        var shouldSave = false
+        try {
+            val buf = image.planes[0].buffer
+            val bytes = ByteArray(buf.remaining())
+            buf.get(bytes)
+            synchronized(aebLock) {
+                if (!aebActive) return
+                aebCenterJpeg = bytes
+                if (aebResults.size >= 3 && aebRawBuffers.size >= 3) {
+                    aebActive = false
+                    shouldSave = true
+                }
+            }
+        } finally {
+            image.close()
+        }
+        if (shouldSave) launchAebSave()
+    }
+
+    private fun launchAebSave() {
+        val buffers: List<ByteBuffer>
+        val results: List<TotalCaptureResult>
+        val centerJpeg: ByteArray?
+        val cameraId: String
+        val chars: CameraCharacteristics
+        val orientation: Int
+        val rawSize: Size
+
+        synchronized(aebLock) {
+            buffers = aebRawBuffers.toList()
+            results = aebResults.toList()
+            centerJpeg = aebCenterJpeg
+            cameraId = aebCameraId
+            chars = aebChars ?: return
+            orientation = aebOrientation
+            rawSize = aebRawSize
+            aebRawBuffers.clear()
+            aebResults.clear()
+            aebCenterJpeg = null
+        }
+
+        ioScope.launch {
+            try {
+                val count = minOf(buffers.size, results.size, aebEvTags.size)
+                val payloads = List(count) { idx ->
+                    MediaStoreSaver.AebFramePayload(
+                        evTag = aebEvTags[idx],
+                        rawSize = rawSize,
+                        rawBuffer = buffers[idx],
+                        captureResult = results[idx],
+                    )
+                }
+                val saved = MediaStoreSaver.saveAebBracket(
+                    context = appContext,
+                    cameraId = cameraId,
+                    characteristics = chars,
+                    frames = payloads,
+                    centerJpegBytes = centerJpeg,
+                    jpegOrientation = orientation,
+                )
+                _engineState.update {
+                    it.copy(
+                        isCapturing = false,
+                        burstProgress = BurstProgress(),
+                        lastSavedMedia = saved ?: it.lastSavedMedia,
+                        statusMessage = "Saved 3x AEB RAW (-2, 0, +2 EV)",
+                        errorMessage = null,
+                    )
+                }
+            } catch (t: Throwable) {
+                Log.e(DeviceProfile.LOG_TAG, "AEB save failed", t)
+                _engineState.update {
+                    it.copy(
+                        isCapturing = false,
+                        burstProgress = BurstProgress(),
+                        errorMessage = "AEB save failed: ${t.message}",
                     )
                 }
             }
@@ -1077,6 +1519,15 @@ class CameraController(
             nightBurstActive = false
             nightProcessor.cancel()
             nightResults.clear()
+        }
+    }
+
+    private fun cancelAebLocked() {
+        synchronized(aebLock) {
+            aebActive = false
+            aebRawBuffers.clear()
+            aebResults.clear()
+            aebCenterJpeg = null
         }
     }
 
@@ -1135,6 +1586,7 @@ class CameraController(
 
     private fun closeSessionOnlyInternal() {
         cancelNightBurstLocked()
+        cancelAebLocked()
         try {
             captureSession?.stopRepeating()
         } catch (_: Throwable) {
@@ -1161,6 +1613,12 @@ class CameraController(
         }
         rawImageReader = null
 
+        try {
+            analysisImageReader?.close()
+        } catch (_: Throwable) {
+        }
+        analysisImageReader = null
+
         framePairer.clearPending()
     }
 
@@ -1184,7 +1642,7 @@ class CameraController(
                     isCameraOpen = false,
                     isCapturing = false,
                     longExposureMs = 0L,
-                    nightProgress = NightProgress(),
+                    burstProgress = BurstProgress(),
                 )
             }
         } finally {

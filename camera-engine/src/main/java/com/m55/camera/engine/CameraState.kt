@@ -1,5 +1,6 @@
 package com.m55.camera.engine
 
+import android.graphics.Bitmap
 import android.net.Uri
 import android.util.Size
 
@@ -11,6 +12,7 @@ enum class CameraLens(val cameraId: String, val label: String) {
 enum class CaptureMode(val label: String) {
     PHOTO("PHOTO"),
     NIGHT("NIGHT"),
+    AEB("AEB"),
 }
 
 enum class CaptureFormat(val label: String) {
@@ -62,22 +64,31 @@ data class SavedMediaInfo(
     val savedAtMs: Long,
 )
 
-data class NightProgress(
+data class BurstProgress(
     val active: Boolean = false,
     val phaseLabel: String = "",
     val framesCaptured: Int = 0,
     val totalFrames: Int = 8,
+    val isAeb: Boolean = false,
+)
+
+data class PreviewAnalysisState(
+    val histogramBins: FloatArray? = null,
+    val peakingBitmap: Bitmap? = null,
+    val frameId: Long = 0L,
 )
 
 data class CameraEngineState(
     val activeLens: CameraLens = CameraLens.MAIN,
     val captureMode: CaptureMode = CaptureMode.PHOTO,
     val nightFrameCount: Int = 8,
+    val localToneMappingEnabled: Boolean = true,
     val captureFormat: CaptureFormat = CaptureFormat.RAW_AND_JPEG,
     val isCameraOpen: Boolean = false,
     val isCapturing: Boolean = false,
     val longExposureMs: Long = 0L,
-    val nightProgress: NightProgress = NightProgress(),
+    val burstProgress: BurstProgress = BurstProgress(),
+    val thermalState: ThermalGuardState = ThermalGuardState(),
     val previewSize: Size = DeviceProfile.PREFERRED_PREVIEW_SIZE,
     val capabilities: LensCapabilities? = null,
     val telemetry: LiveTelemetry = LiveTelemetry(),

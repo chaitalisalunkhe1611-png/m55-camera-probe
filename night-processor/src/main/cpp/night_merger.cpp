@@ -55,7 +55,6 @@ double computeSharpnessScore(const uint16_t* raw, int width, int height) {
 
     double sumSq = 0.0;
     int64_t count = 0;
-    // Step by 4 pixels (2 Bayer quads) for speed; G0 is at (even y, even x) in GBRG
     for (int y = y0 + 2; y < y1 - 2; y += 4) {
         const uint16_t* rowC = raw + y * width;
         const uint16_t* rowU = raw + (y - 2) * width;
@@ -94,7 +93,6 @@ void downsampleBayerToHalfGray(
 #if M55_HAS_NEON
             const uint16x8_t vBlack = vdupq_n_u16(static_cast<uint16_t>(blackLevel));
             for (; hx + 8 <= hw; hx += 8) {
-                // Load 16 uint16 pixels from each row as de-interleaved even/odd pairs
                 uint16x8x2_t p0 = vld2q_u16(r0 + hx * 2);
                 uint16x8x2_t p1 = vld2q_u16(r1 + hx * 2);
                 uint16x8_t s0 = vaddq_u16(p0.val[0], p0.val[1]);
@@ -296,8 +294,258 @@ void alignFrameTiles(
     for (auto& th : threads) th.join();
 }
 
-// Fast half-res GBRG demosaic + white balance + filmic S-curve + sRGB gamma into RGBA8888
-void renderPreviewRgba(
+// ---------------------------------------------------------------------------
+// Phase 3: Luminance-Domain 4-Level Laplacian Exposure Fusion (HDR+ LTM)
+// ---------------------------------------------------------------------------
+
+inline float linearToSrgb(float x) {
+    float c = std::clamp(x, 0.0f, 1.0f);
+    return (c <= 0.0031308f) ? (12.92f * c) : (1.055f * std::pow(c, 1.0f / 2.4f) - 0.055f);
+}
+
+inline float filmicTone(float x) {
+    float e = std::max(0.0f, x);
+    float m = (e * (2.51f * e + 0.03f)) / (e * (2.43f * e + 0.59f) + 0.14f);
+    return std::clamp(m, 0.0f, 1.0f);
+}
+
+void downsampleFloat2x(const float* src, int sw, int sh, float* dst, int dw, int dh) {
+    auto worker = [&](int tIdx) {
+        const int yStart = (dh * tIdx) / kNumThreads;
+        const int yEnd = (dh * (tIdx + 1)) / kNumThreads;
+        for (int y = yStart; y < yEnd; ++y) {
+            const int sy0 = y * 2;
+            const int sy1 = std::min(sy0 + 1, sh - 1);
+            const float* r0 = src + static_cast<size_t>(sy0) * sw;
+            const float* r1 = src + static_cast<size_t>(sy1) * sw;
+            float* out = dst + static_cast<size_t>(y) * dw;
+            for (int x = 0; x < dw; ++x) {
+                const int sx0 = x * 2;
+                const int sx1 = std::min(sx0 + 1, sw - 1);
+                out[x] = 0.25f * (r0[sx0] + r0[sx1] + r1[sx0] + r1[sx1]);
+            }
+        }
+    };
+    std::vector<std::thread> threads;
+    threads.reserve(kNumThreads);
+    for (int t = 0; t < kNumThreads; ++t) threads.emplace_back(worker, t);
+    for (auto& th : threads) th.join();
+}
+
+void upsampleFloatBilinear(const float* src, int sw, int sh, float* dst, int dw, int dh) {
+    auto worker = [&](int tIdx) {
+        const int yStart = (dh * tIdx) / kNumThreads;
+        const int yEnd = (dh * (tIdx + 1)) / kNumThreads;
+        const float scaleX = static_cast<float>(sw) / static_cast<float>(dw);
+        const float scaleY = static_cast<float>(sh) / static_cast<float>(dh);
+        for (int y = yStart; y < yEnd; ++y) {
+            float fy = (static_cast<float>(y) + 0.5f) * scaleY - 0.5f;
+            int y0 = std::clamp(static_cast<int>(std::floor(fy)), 0, sh - 1);
+            int y1 = std::min(y0 + 1, sh - 1);
+            float wy = std::clamp(fy - static_cast<float>(y0), 0.0f, 1.0f);
+            const float* r0 = src + static_cast<size_t>(y0) * sw;
+            const float* r1 = src + static_cast<size_t>(y1) * sw;
+            float* out = dst + static_cast<size_t>(y) * dw;
+            for (int x = 0; x < dw; ++x) {
+                float fx = (static_cast<float>(x) + 0.5f) * scaleX - 0.5f;
+                int x0 = std::clamp(static_cast<int>(std::floor(fx)), 0, sw - 1);
+                int x1 = std::min(x0 + 1, sw - 1);
+                float wx = std::clamp(fx - static_cast<float>(x0), 0.0f, 1.0f);
+                float top = r0[x0] + (r0[x1] - r0[x0]) * wx;
+                float bot = r1[x0] + (r1[x1] - r1[x0]) * wx;
+                out[x] = top + (bot - top) * wy;
+            }
+        }
+    };
+    std::vector<std::thread> threads;
+    threads.reserve(kNumThreads);
+    for (int t = 0; t < kNumThreads; ++t) threads.emplace_back(worker, t);
+    for (auto& th : threads) th.join();
+}
+
+void renderPreviewLocalToneMap(
+    const uint16_t* mergedRaw,
+    int width,
+    int height,
+    int blackLevel,
+    int whiteLevel,
+    float rGain,
+    float gGain,
+    float bGain,
+    uint8_t* outRgba
+) {
+    const int pw = width / 2;
+    const int ph = height / 2;
+    const size_t n0 = static_cast<size_t>(pw) * ph;
+    const float invRange = 1.0f / static_cast<float>(std::max(1, whiteLevel - blackLevel));
+
+    // Level 0 virtual exposures (luminance domain): short (highlight-safe) & long (shadow-lift)
+    std::vector<float> eShort0(n0);
+    std::vector<float> eLong0(n0);
+    std::vector<float> wShort0(n0);
+
+    {
+        auto worker = [&](int tIdx) {
+            const int yStart = (ph * tIdx) / kNumThreads;
+            const int yEnd = (ph * (tIdx + 1)) / kNumThreads;
+            for (int py = yStart; py < yEnd; ++py) {
+                const uint16_t* r0 = mergedRaw + (py * 2) * width;
+                const uint16_t* r1 = r0 + width;
+                const size_t rowOff = static_cast<size_t>(py) * pw;
+                for (int px = 0; px < pw; ++px) {
+                    const int x = px * 2;
+                    float g0 = std::max(0.0f, static_cast<float>(r0[x]) - blackLevel) * invRange;
+                    float b  = std::max(0.0f, static_cast<float>(r0[x + 1]) - blackLevel) * invRange * bGain;
+                    float r  = std::max(0.0f, static_cast<float>(r1[x]) - blackLevel) * invRange * rGain;
+                    float g1 = std::max(0.0f, static_cast<float>(r1[x + 1]) - blackLevel) * invRange;
+                    float g  = 0.5f * (g0 + g1) * gGain;
+
+                    float lum = 0.2126f * r + 0.7152f * g + 0.0722f * b;
+
+                    // Short exposure (1.15x) preserves highlights; long exposure (3.4x) lifts night shadows
+                    float sVal = linearToSrgb(filmicTone(lum * 1.15f));
+                    float lVal = linearToSrgb(filmicTone(lum * 3.40f));
+
+                    // Mertens well-exposedness Gaussian weight centered at 0.50 (sigma = 0.22)
+                    float ds = sVal - 0.50f;
+                    float dl = lVal - 0.50f;
+                    float ws = std::exp(-(ds * ds) / 0.0968f) + 1e-4f;
+                    float wl = std::exp(-(dl * dl) / 0.0968f) + 1e-4f;
+                    // Extra protection for bright highlights so lamps don't blow out
+                    if (lum > 0.35f) ws *= 1.8f;
+
+                    eShort0[rowOff + px] = sVal;
+                    eLong0[rowOff + px] = lVal;
+                    wShort0[rowOff + px] = ws / (ws + wl);
+                }
+            }
+        };
+        std::vector<std::thread> threads;
+        threads.reserve(kNumThreads);
+        for (int t = 0; t < kNumThreads; ++t) threads.emplace_back(worker, t);
+        for (auto& th : threads) th.join();
+    }
+
+    // 4-level Gaussian pyramid dimensions
+    constexpr int kLevels = 4;
+    int lw[kLevels], lh[kLevels];
+    lw[0] = pw;
+    lh[0] = ph;
+    for (int k = 1; k < kLevels; ++k) {
+        lw[k] = std::max(1, lw[k - 1] / 2);
+        lh[k] = std::max(1, lh[k - 1] / 2);
+    }
+
+    std::vector<float> gS[kLevels], gL[kLevels], gW[kLevels];
+    gS[0] = std::move(eShort0);
+    gL[0] = std::move(eLong0);
+    gW[0] = std::move(wShort0);
+
+    for (int k = 1; k < kLevels; ++k) {
+        const size_t nk = static_cast<size_t>(lw[k]) * lh[k];
+        gS[k].resize(nk);
+        gL[k].resize(nk);
+        gW[k].resize(nk);
+        downsampleFloat2x(gS[k - 1].data(), lw[k - 1], lh[k - 1], gS[k].data(), lw[k], lh[k]);
+        downsampleFloat2x(gL[k - 1].data(), lw[k - 1], lh[k - 1], gL[k].data(), lw[k], lh[k]);
+        downsampleFloat2x(gW[k - 1].data(), lw[k - 1], lh[k - 1], gW[k].data(), lw[k], lh[k]);
+    }
+
+    // Blend coarsest base level
+    std::vector<float> fused(static_cast<size_t>(lw[kLevels - 1]) * lh[kLevels - 1]);
+    {
+        const size_t nb = fused.size();
+        const float* sB = gS[kLevels - 1].data();
+        const float* lB = gL[kLevels - 1].data();
+        const float* wB = gW[kLevels - 1].data();
+        for (size_t i = 0; i < nb; ++i) {
+            float w = wB[i];
+            fused[i] = w * sB[i] + (1.0f - w) * lB[i];
+        }
+    }
+
+    // Collapse Laplacian pyramid from level kLevels-2 down to 0
+    for (int k = kLevels - 2; k >= 0; --k) {
+        const size_t nk = static_cast<size_t>(lw[k]) * lh[k];
+        std::vector<float> upFused(nk);
+        std::vector<float> upS(nk);
+        std::vector<float> upL(nk);
+        upsampleFloatBilinear(fused.data(), lw[k + 1], lh[k + 1], upFused.data(), lw[k], lh[k]);
+        upsampleFloatBilinear(gS[k + 1].data(), lw[k + 1], lh[k + 1], upS.data(), lw[k], lh[k]);
+        upsampleFloatBilinear(gL[k + 1].data(), lw[k + 1], lh[k + 1], upL.data(), lw[k], lh[k]);
+
+        const float* curS = gS[k].data();
+        const float* curL = gL[k].data();
+        const float* curW = gW[k].data();
+        // Slight local contrast boost on fine detail band (k == 0)
+        const float detailGain = (k == 0) ? 1.08f : 1.0f;
+
+        auto worker = [&](int tIdx) {
+            const size_t start = (nk * tIdx) / kNumThreads;
+            const size_t end = (nk * (tIdx + 1)) / kNumThreads;
+            for (size_t i = start; i < end; ++i) {
+                float lapS = curS[i] - upS[i];
+                float lapL = curL[i] - upL[i];
+                float w = curW[i];
+                float lapFused = (w * lapS + (1.0f - w) * lapL) * detailGain;
+                upFused[i] = std::clamp(upFused[i] + lapFused, 0.0f, 1.0f);
+            }
+        };
+        std::vector<std::thread> threads;
+        threads.reserve(kNumThreads);
+        for (int t = 0; t < kNumThreads; ++t) threads.emplace_back(worker, t);
+        for (auto& th : threads) th.join();
+
+        fused = std::move(upFused);
+        gS[k + 1].clear();
+        gL[k + 1].clear();
+        gW[k + 1].clear();
+    }
+
+    // Reconstruct color RGB from fused sRGB luminance while preserving natural chromaticity
+    auto colorWorker = [&](int tIdx) {
+        const int yStart = (ph * tIdx) / kNumThreads;
+        const int yEnd = (ph * (tIdx + 1)) / kNumThreads;
+        for (int py = yStart; py < yEnd; ++py) {
+            const uint16_t* r0 = mergedRaw + (py * 2) * width;
+            const uint16_t* r1 = r0 + width;
+            const float* fRow = fused.data() + static_cast<size_t>(py) * pw;
+            uint8_t* dst = outRgba + static_cast<size_t>(py) * pw * 4;
+            for (int px = 0; px < pw; ++px) {
+                const int x = px * 2;
+                float g0 = std::max(0.0f, static_cast<float>(r0[x]) - blackLevel) * invRange;
+                float b  = std::max(0.0f, static_cast<float>(r0[x + 1]) - blackLevel) * invRange * bGain;
+                float r  = std::max(0.0f, static_cast<float>(r1[x]) - blackLevel) * invRange * rGain;
+                float g1 = std::max(0.0f, static_cast<float>(r1[x + 1]) - blackLevel) * invRange;
+                float g  = 0.5f * (g0 + g1) * gGain;
+
+                float lumLin = 0.2126f * r + 0.7152f * g + 0.0722f * b;
+                float targetSrgb = fRow[px];
+                // Invert sRGB roughly (pow 2.2) to get target linear luminance ratio
+                float targetLin = std::pow(targetSrgb, 2.2f);
+                float ratio = (lumLin > 1e-5f) ? (targetLin / lumLin) : 0.0f;
+                // Cap gain in extreme dark noise floor to avoid chroma speckle
+                ratio = std::min(ratio, 4.5f);
+
+                float rOut = linearToSrgb(r * ratio);
+                float gOut = linearToSrgb(g * ratio);
+                float bOut = linearToSrgb(b * ratio);
+
+                dst[px * 4 + 0] = static_cast<uint8_t>(std::clamp(rOut * 255.0f + 0.5f, 0.0f, 255.0f));
+                dst[px * 4 + 1] = static_cast<uint8_t>(std::clamp(gOut * 255.0f + 0.5f, 0.0f, 255.0f));
+                dst[px * 4 + 2] = static_cast<uint8_t>(std::clamp(bOut * 255.0f + 0.5f, 0.0f, 255.0f));
+                dst[px * 4 + 3] = 255;
+            }
+        }
+    };
+    std::vector<std::thread> threads;
+    threads.reserve(kNumThreads);
+    for (int t = 0; t < kNumThreads; ++t) threads.emplace_back(colorWorker, t);
+    for (auto& th : threads) th.join();
+}
+
+// Fast global filmic fallback (Phase 2 curve, selectable via LTM toggle)
+void renderPreviewGlobalFilmic(
     const uint16_t* mergedRaw,
     int width,
     int height,
@@ -312,19 +560,11 @@ void renderPreviewRgba(
     const int ph = height / 2;
     const float invRange = 1.0f / static_cast<float>(std::max(1, whiteLevel - blackLevel));
 
-    // Precompute sRGB gamma + subtle filmic highlight rolloff LUT (4096 entries)
     constexpr int kLutSize = 4096;
     uint8_t gammaLut[kLutSize];
     for (int i = 0; i < kLutSize; ++i) {
         float x = static_cast<float>(i) / static_cast<float>(kLutSize - 1);
-        // Gentle shadow lift + ACES-like filmic shoulder
-        float exposed = x * 1.45f;
-        float mapped = (exposed * (2.51f * exposed + 0.03f)) /
-                       (exposed * (2.43f * exposed + 0.59f) + 0.14f);
-        mapped = std::clamp(mapped, 0.0f, 1.0f);
-        float srgb = (mapped <= 0.0031308f)
-                         ? (12.92f * mapped)
-                         : (1.055f * std::pow(mapped, 1.0f / 2.4f) - 0.055f);
+        float srgb = linearToSrgb(filmicTone(x * 1.45f));
         gammaLut[i] = static_cast<uint8_t>(std::clamp(srgb * 255.0f + 0.5f, 0.0f, 255.0f));
     }
 
@@ -337,9 +577,6 @@ void renderPreviewRgba(
             uint8_t* dst = outRgba + static_cast<size_t>(py) * pw * 4;
             for (int px = 0; px < pw; ++px) {
                 int x = px * 2;
-                // SM-M556B ID 0 & ID 1 Bayer CFA is GBRG:
-                // Row 0: G0, B
-                // Row 1: R,  G1
                 float g0 = std::max(0.0f, static_cast<float>(r0[x]) - blackLevel) * invRange;
                 float b  = std::max(0.0f, static_cast<float>(r0[x + 1]) - blackLevel) * invRange;
                 float r  = std::max(0.0f, static_cast<float>(r1[x]) - blackLevel) * invRange;
@@ -431,7 +668,6 @@ Java_com_m55_camera_night_NightBurstProcessor_nativeAddFrame(
         }
     }
 
-    // Score only first 3 frames to pick sharpest reference with minimal shutter lag
     double score = 0.0;
     if (session->frames.size() < 3) {
         score = computeSharpnessScore(frame.data(), w, h);
@@ -451,7 +687,8 @@ Java_com_m55_camera_night_NightBurstProcessor_nativeMergeAndFinish(
     jobject outPreviewRgbaBuffer,
     jfloat rGain,
     jfloat gGain,
-    jfloat bGain
+    jfloat bGain,
+    jboolean useLocalToneMapping
 ) {
     auto* session = reinterpret_cast<BurstSession*>(handle);
     if (!session) return -1;
@@ -475,7 +712,6 @@ Java_com_m55_camera_night_NightBurstProcessor_nativeMergeAndFinish(
     const int h = session->height;
     const size_t numPixels = static_cast<size_t>(w) * h;
 
-    // 1. Pick sharpest reference frame among first 3 frames
     int refIdx = 0;
     const int refCandidates = std::min(3, numFrames);
     for (int i = 1; i < refCandidates; ++i) {
@@ -487,16 +723,22 @@ Java_com_m55_camera_night_NightBurstProcessor_nativeMergeAndFinish(
     if (numFrames == 1) {
         std::memcpy(outRaw, session->frames[0].data(), numPixels * sizeof(uint16_t));
         if (outRgba) {
-            renderPreviewRgba(
-                outRaw, w, h, session->blackLevel, session->whiteLevel,
-                rGain, gGain, bGain, outRgba
-            );
+            if (useLocalToneMapping) {
+                renderPreviewLocalToneMap(
+                    outRaw, w, h, session->blackLevel, session->whiteLevel,
+                    rGain, gGain, bGain, outRgba
+                );
+            } else {
+                renderPreviewGlobalFilmic(
+                    outRaw, w, h, session->blackLevel, session->whiteLevel,
+                    rGain, gGain, bGain, outRgba
+                );
+            }
         }
         delete session;
         return 0;
     }
 
-    // 2. Build reference pyramid + align all alternate frames
     const Pyramid refPyr = buildPyramid(
         session->frames[refIdx].data(), w, h, session->blackLevel
     );
@@ -513,7 +755,6 @@ Java_com_m55_camera_night_NightBurstProcessor_nativeMergeAndFinish(
         alignFrameTiles(refPyr, altPyr, tilesX, tilesY, allShifts[f]);
     }
 
-    // 3. Robust noise-adaptive temporal merge (4 threads)
     const uint16_t* refData = session->frames[refIdx].data();
     const float tau = std::max(14.0f, session->noiseSigma * 2.6f);
     const float invTau = 1.0f / tau;
@@ -522,7 +763,7 @@ Java_com_m55_camera_night_NightBurstProcessor_nativeMergeAndFinish(
     auto mergeWorker = [&](int tIdx) {
         const int tyStart = (tilesY * tIdx) / kNumThreads;
         const int tyEnd = (tilesY * (tIdx + 1)) / kNumThreads;
-        const int fullTile = kTileSizeHalf * 2;  // 32x32 full-res Bayer pixels
+        const int fullTile = kTileSizeHalf * 2;
 
         for (int ty = tyStart; ty < tyEnd; ++ty) {
             const int y0 = ty * fullTile;
@@ -532,7 +773,6 @@ Java_com_m55_camera_night_NightBurstProcessor_nativeMergeAndFinish(
                 const int x1 = std::min(x0 + fullTile, w);
                 const size_t tileIdx = static_cast<size_t>(ty) * tilesX + tx;
 
-                // Precompute per-frame robust tile weight for this 32x32 block
                 float tileWeights[16];
                 int shiftX[16];
                 int shiftY[16];
@@ -544,7 +784,7 @@ Java_com_m55_camera_night_NightBurstProcessor_nativeMergeAndFinish(
                         continue;
                     }
                     const Shift2D s = allShifts[f][tileIdx];
-                    const int dxFull = s.dx * 2;  // Strictly even -> preserves GBRG Bayer phase
+                    const int dxFull = s.dx * 2;
                     const int dyFull = s.dy * 2;
                     shiftX[f] = dxFull;
                     shiftY[f] = dyFull;
@@ -555,7 +795,6 @@ Java_com_m55_camera_night_NightBurstProcessor_nativeMergeAndFinish(
                         continue;
                     }
 
-                    // Measure tile L1 difference on subsampled 2x2 grid for ghost rejection
                     const uint16_t* altData = session->frames[f].data();
                     int64_t diffSum = 0;
                     int samples = 0;
@@ -571,10 +810,9 @@ Java_com_m55_camera_night_NightBurstProcessor_nativeMergeAndFinish(
                     float meanDiff = samples > 0 ? (static_cast<float>(diffSum) / samples) : 999.0f;
                     float ratio = meanDiff * invTau;
                     float r2 = ratio * ratio;
-                    tileWeights[f] = 1.0f / (1.0f + r2 * r2);  // Smooth Tukey/Wiener falloff
+                    tileWeights[f] = 1.0f / (1.0f + r2 * r2);
                 }
 
-                // Accumulate pixels in tile with per-pixel outlier clamping to avoid seam/ghost edges
                 const float pixelTau = tau * 1.8f;
                 const float invPixelTau = 1.0f / pixelTau;
                 for (int y = y0; y < y1; ++y) {
@@ -614,16 +852,23 @@ Java_com_m55_camera_night_NightBurstProcessor_nativeMergeAndFinish(
     for (auto& th : threads) th.join();
 
     if (outRgba) {
-        renderPreviewRgba(
-            outRaw, w, h, session->blackLevel, session->whiteLevel,
-            rGain, gGain, bGain, outRgba
-        );
+        if (useLocalToneMapping) {
+            renderPreviewLocalToneMap(
+                outRaw, w, h, session->blackLevel, session->whiteLevel,
+                rGain, gGain, bGain, outRgba
+            );
+        } else {
+            renderPreviewGlobalFilmic(
+                outRaw, w, h, session->blackLevel, session->whiteLevel,
+                rGain, gGain, bGain, outRgba
+            );
+        }
     }
 
     __android_log_print(
         ANDROID_LOG_INFO, kLogTag,
-        "Merged %d RAW frames (%dx%d), refIdx=%d",
-        numFrames, w, h, refIdx
+        "Merged %d RAW frames (%dx%d), refIdx=%d, ltm=%d",
+        numFrames, w, h, refIdx, useLocalToneMapping ? 1 : 0
     );
 
     delete session;
@@ -638,6 +883,139 @@ Java_com_m55_camera_night_NightBurstProcessor_nativeCancelBurst(
 ) {
     auto* session = reinterpret_cast<BurstSession*>(handle);
     delete session;
+}
+
+// ---------------------------------------------------------------------------
+// Phase 3: Real-Time Preview Y-Plane Analyzer (64-Bin Luma Histogram + Sobel Peaking)
+// ---------------------------------------------------------------------------
+
+JNIEXPORT jboolean JNICALL
+Java_com_m55_camera_night_PreviewAnalyzer_nativeAnalyzeYPlane(
+    JNIEnv* env,
+    jobject,
+    jobject yDirectBuffer,
+    jint width,
+    jint height,
+    jint rowStride,
+    jint pixelStride,
+    jint sensorOrientation,
+    jboolean isFront,
+    jboolean computeHistogram,
+    jboolean computePeaking,
+    jint peakingThreshold,
+    jfloatArray outHist64,
+    jobject outPeakRgbaBuffer,
+    jint peakW,
+    jint peakH
+) {
+    if (!yDirectBuffer || width < 4 || height < 4) return JNI_FALSE;
+    auto* yData = static_cast<const uint8_t*>(env->GetDirectBufferAddress(yDirectBuffer));
+    const jlong yCap = env->GetDirectBufferCapacity(yDirectBuffer);
+    if (!yData || yCap <= 0) return JNI_FALSE;
+
+    const int pStride = std::max(1, static_cast<int>(pixelStride));
+
+    // 1. 64-bin Luma Histogram (subsampled by 2x2 for <0.2ms execution)
+    if (computeHistogram && outHist64 != nullptr) {
+        uint32_t bins[64] = {0};
+        uint32_t maxBin = 1;
+        for (int y = 0; y < height; y += 2) {
+            const size_t rowOff = static_cast<size_t>(y) * static_cast<size_t>(rowStride);
+            if (rowOff + static_cast<size_t>(width - 1) * pStride >= static_cast<size_t>(yCap)) {
+                break;
+            }
+            const uint8_t* row = yData + rowOff;
+            for (int x = 0; x < width; x += 2) {
+                uint8_t luma = row[x * pStride];
+                uint32_t c = ++bins[luma >> 2];
+                if (c > maxBin) maxBin = c;
+            }
+        }
+        float norm[64];
+        const float invMax = 1.0f / static_cast<float>(maxBin);
+        for (int i = 0; i < 64; ++i) {
+            norm[i] = static_cast<float>(bins[i]) * invMax;
+        }
+        env->SetFloatArrayRegion(outHist64, 0, 64, norm);
+    }
+
+    // 2. Portrait-oriented Sobel Focus Peaking mask (120x160 RGBA8888)
+    if (computePeaking && outPeakRgbaBuffer != nullptr && peakW > 4 && peakH > 4) {
+        auto* outRgba = static_cast<uint8_t*>(env->GetDirectBufferAddress(outPeakRgbaBuffer));
+        const jlong outCap = env->GetDirectBufferCapacity(outPeakRgbaBuffer);
+        const size_t needed = static_cast<size_t>(peakW) * peakH * 4;
+        if (!outRgba || static_cast<size_t>(outCap) < needed) {
+            return JNI_TRUE;
+        }
+
+        const int thresh = std::max(24, static_cast<int>(peakingThreshold));
+        const int maxYIdx = static_cast<int>(yCap) - 1;
+
+        auto sampleY = [&](int sx, int sy) -> int {
+            int cx = std::clamp(sx, 0, width - 1);
+            int cy = std::clamp(sy, 0, height - 1);
+            int idx = cy * rowStride + cx * pStride;
+            if (idx < 0 || idx > maxYIdx) return 0;
+            return static_cast<int>(yData[idx]);
+        };
+
+        for (int py = 0; py < peakH; ++py) {
+            const float v = (static_cast<float>(py) + 0.5f) / static_cast<float>(peakH);
+            uint8_t* dstRow = outRgba + static_cast<size_t>(py) * peakW * 4;
+            for (int px = 0; px < peakW; ++px) {
+                float u = (static_cast<float>(px) + 0.5f) / static_cast<float>(peakW);
+                if (isFront) u = 1.0f - u;
+
+                float su, sv;
+                if (sensorOrientation == 90) {
+                    su = v;
+                    sv = 1.0f - u;
+                } else if (sensorOrientation == 270) {
+                    su = 1.0f - v;
+                    sv = u;
+                } else if (sensorOrientation == 180) {
+                    su = 1.0f - u;
+                    sv = 1.0f - v;
+                } else {
+                    su = u;
+                    sv = v;
+                }
+
+                const int sx = std::clamp(static_cast<int>(su * width), 1, width - 2);
+                const int sy = std::clamp(static_cast<int>(sv * height), 1, height - 2);
+
+                // 3x3 Sobel gradient magnitude |Gx| + |Gy|
+                int tl = sampleY(sx - 1, sy - 1);
+                int tc = sampleY(sx,     sy - 1);
+                int tr = sampleY(sx + 1, sy - 1);
+                int ml = sampleY(sx - 1, sy);
+                int mr = sampleY(sx + 1, sy);
+                int bl = sampleY(sx - 1, sy + 1);
+                int bc = sampleY(sx,     sy + 1);
+                int br = sampleY(sx + 1, sy + 1);
+
+                int gx = -tl + tr - 2 * ml + 2 * mr - bl + br;
+                int gy = -tl - 2 * tc - tr + bl + 2 * bc + br;
+                int mag = (gx < 0 ? -gx : gx) + (gy < 0 ? -gy : gy);
+
+                if (mag >= thresh) {
+                    int alpha = std::clamp((mag - thresh) * 2 + 120, 120, 235);
+                    // Crisp neon focus-peaking green/cyan highlight
+                    dstRow[px * 4 + 0] = 40;
+                    dstRow[px * 4 + 1] = 255;
+                    dstRow[px * 4 + 2] = 140;
+                    dstRow[px * 4 + 3] = static_cast<uint8_t>(alpha);
+                } else {
+                    dstRow[px * 4 + 0] = 0;
+                    dstRow[px * 4 + 1] = 0;
+                    dstRow[px * 4 + 2] = 0;
+                    dstRow[px * 4 + 3] = 0;
+                }
+            }
+        }
+    }
+
+    return JNI_TRUE;
 }
 
 }  // extern "C"

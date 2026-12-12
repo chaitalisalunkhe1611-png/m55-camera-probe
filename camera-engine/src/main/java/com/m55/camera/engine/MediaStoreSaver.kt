@@ -25,6 +25,13 @@ object MediaStoreSaver {
 
     private const val RELATIVE_DIR = "Pictures/M55Camera"
 
+    data class AebFramePayload(
+        val evTag: String,
+        val rawSize: Size,
+        val rawBuffer: ByteBuffer,
+        val captureResult: TotalCaptureResult,
+    )
+
     fun savePairedFrame(
         context: Context,
         frame: FramePairer.PairedFrame,
@@ -77,7 +84,6 @@ object MediaStoreSaver {
         val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
         val baseName = "M55_ID${cameraId}_NIGHT_${frameCount}F_$stamp"
 
-        // 1. Save merged 12.5MP Adobe DNG
         saveDngBuffer(
             context = context,
             displayName = "$baseName.dng",
@@ -88,7 +94,6 @@ object MediaStoreSaver {
             jpegOrientation = jpegOrientation,
         )
 
-        // 2. Encode & save tone-mapped preview JPEG (rotated upright)
         val rawBmp = Bitmap.createBitmap(
             mergeOutput.previewSize.width,
             mergeOutput.previewSize.height,
@@ -128,6 +133,56 @@ object MediaStoreSaver {
             hasDng = true,
             savedAtMs = System.currentTimeMillis(),
         )
+    }
+
+    fun saveAebBracket(
+        context: Context,
+        cameraId: String,
+        characteristics: CameraCharacteristics,
+        frames: List<AebFramePayload>,
+        centerJpegBytes: ByteArray?,
+        jpegOrientation: Int,
+    ): SavedMediaInfo? {
+        val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+        val baseName = "M55_ID${cameraId}_AEB_$stamp"
+
+        for (item in frames) {
+            saveDngBuffer(
+                context = context,
+                displayName = "${baseName}_${item.evTag}.dng",
+                characteristics = characteristics,
+                captureResult = item.captureResult,
+                rawSize = item.rawSize,
+                rawBuffer = item.rawBuffer,
+                jpegOrientation = jpegOrientation,
+            )
+        }
+
+        val jpegUri = if (centerJpegBytes != null) {
+            saveJpeg(
+                context = context,
+                displayName = "${baseName}_0EV.jpg",
+                jpegBytes = centerJpegBytes,
+            )
+        } else {
+            null
+        }
+
+        Log.i(
+            DeviceProfile.LOG_TAG,
+            "Saved AEB bracket $baseName (${frames.size}x DNG, centerJPG=${centerJpegBytes != null})",
+        )
+
+        return if (jpegUri != null) {
+            SavedMediaInfo(
+                jpegUri = jpegUri,
+                displayName = "${baseName}_0EV.jpg",
+                hasDng = true,
+                savedAtMs = System.currentTimeMillis(),
+            )
+        } else {
+            queryLatestSavedPhoto(context)
+        }
     }
 
     private fun saveJpeg(

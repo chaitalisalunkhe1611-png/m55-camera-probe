@@ -6,6 +6,7 @@ import com.m55.camera.engine.CameraController
 import com.m55.camera.engine.CameraEngineState
 import com.m55.camera.engine.CaptureMode
 import com.m55.camera.engine.ManualControlsState
+import com.m55.camera.engine.PreviewAnalysisState
 import com.m55.camera.engine.WhiteBalanceMode
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -23,18 +24,26 @@ enum class ManualTab(val label: String) {
 data class HudOverlayState(
     val showGrid: Boolean = true,
     val showLevel: Boolean = true,
+    val showHistogram: Boolean = false,
+    val showFocusPeaking: Boolean = false,
+    val showPresetsBar: Boolean = false,
     val selectedTab: ManualTab? = null,
     val rollDegrees: Float = 0f,
 )
 
 class CameraViewModel(appContext: Context) {
     private val controller = CameraController(appContext)
+    private val presetRepo = ProPresetRepository(appContext)
 
     val engineState: StateFlow<CameraEngineState> = controller.engineState
     val manualControls: StateFlow<ManualControlsState> = controller.manualControls
+    val previewAnalysis: StateFlow<PreviewAnalysisState> = controller.previewAnalysis
 
     private val _hudState = MutableStateFlow(HudOverlayState())
     val hudState: StateFlow<HudOverlayState> = _hudState.asStateFlow()
+
+    private val _presets = MutableStateFlow(presetRepo.loadAll())
+    val presets: StateFlow<List<ProPreset>> = _presets.asStateFlow()
 
     fun onResumeWithPermission() = controller.start()
 
@@ -60,6 +69,8 @@ class CameraViewModel(appContext: Context) {
 
     fun toggleNightFrameCount() = controller.toggleNightFrameCount()
 
+    fun toggleLocalToneMapping() = controller.toggleLocalToneMapping()
+
     fun toggleCaptureFormat() = controller.toggleCaptureFormat()
 
     fun toggleAeAfLock() = controller.toggleAeAfLock()
@@ -72,6 +83,47 @@ class CameraViewModel(appContext: Context) {
 
     fun toggleLevel() {
         _hudState.update { it.copy(showLevel = !it.showLevel) }
+    }
+
+    fun toggleHistogram() {
+        val next = !_hudState.value.showHistogram
+        _hudState.update { it.copy(showHistogram = next) }
+        controller.setAnalysisFlags(next, _hudState.value.showFocusPeaking)
+    }
+
+    fun toggleFocusPeaking() {
+        val next = !_hudState.value.showFocusPeaking
+        _hudState.update { it.copy(showFocusPeaking = next) }
+        controller.setAnalysisFlags(_hudState.value.showHistogram, next)
+    }
+
+    fun togglePresetsBar() {
+        _hudState.update { it.copy(showPresetsBar = !it.showPresetsBar) }
+    }
+
+    fun applyPreset(preset: ProPreset) {
+        controller.applyPreset(
+            name = preset.name,
+            mode = preset.captureMode,
+            format = preset.captureFormat,
+            controls = preset.controls,
+        )
+        _hudState.update { it.copy(showPresetsBar = false) }
+    }
+
+    fun saveCurrentAsPreset(name: String) {
+        val eng = engineState.value
+        val man = manualControls.value
+        _presets.value = presetRepo.saveCustomPreset(
+            name = name,
+            captureMode = eng.captureMode,
+            captureFormat = eng.captureFormat,
+            controls = man,
+        )
+    }
+
+    fun deletePreset(id: String) {
+        _presets.value = presetRepo.deleteCustomPreset(id)
     }
 
     fun selectManualTab(tab: ManualTab) {

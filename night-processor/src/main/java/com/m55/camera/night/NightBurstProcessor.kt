@@ -43,9 +43,6 @@ class NightBurstProcessor : AutoCloseable {
         )
     }
 
-    /**
-     * Copies RAW_SENSOR plane into native memory and closes [image] immediately.
-     */
     @Synchronized
     fun addFrameAndClose(image: Image): Int {
         return try {
@@ -62,6 +59,7 @@ class NightBurstProcessor : AutoCloseable {
         rGain: Float,
         gGain: Float,
         bGain: Float,
+        useLocalToneMapping: Boolean = true,
     ): MergeOutput? {
         val handle = nativeHandle
         if (handle == 0L || width <= 0 || height <= 0) return null
@@ -82,6 +80,7 @@ class NightBurstProcessor : AutoCloseable {
             rGain = rGain,
             gGain = gGain,
             bGain = bGain,
+            useLocalToneMapping = useLocalToneMapping,
         )
         if (refIdx < 0) return null
 
@@ -128,6 +127,7 @@ class NightBurstProcessor : AutoCloseable {
         rGain: Float,
         gGain: Float,
         bGain: Float,
+        useLocalToneMapping: Boolean,
     ): Int
 
     private external fun nativeCancelBurst(handle: Long)

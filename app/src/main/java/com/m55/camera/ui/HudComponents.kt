@@ -1,33 +1,57 @@
 package com.m55.camera.ui
 
+import android.graphics.Bitmap
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.drawscope.Fill
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.rotate
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.m55.camera.ProPreset
 import com.m55.camera.engine.FocusReticleState
 import com.m55.camera.engine.LiveTelemetry
+import com.m55.camera.engine.ThermalGuardState
 import com.m55.camera.ui.theme.HudPill
+import com.m55.camera.ui.theme.HudSurface
+import com.m55.camera.ui.theme.NightCyan
 import com.m55.camera.ui.theme.ProAmber
 import com.m55.camera.ui.theme.ProGreen
+import com.m55.camera.ui.theme.ProRed
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
@@ -74,7 +98,7 @@ fun HudToggleChip(
             .background(bg, RoundedCornerShape(6.dp))
             .border(1.dp, borderColor, RoundedCornerShape(6.dp))
             .clickable(onClick = onClick)
-            .padding(horizontal = 9.dp, vertical = 5.dp),
+            .padding(horizontal = 8.dp, vertical = 4.dp),
         contentAlignment = Alignment.Center,
     ) {
         Text(
@@ -90,13 +114,14 @@ fun HudToggleChip(
 @Composable
 fun TelemetryStrip(
     telemetry: LiveTelemetry,
+    thermal: ThermalGuardState,
     modifier: Modifier = Modifier,
 ) {
     Row(
         modifier = modifier
             .background(HudPill, RoundedCornerShape(8.dp))
             .padding(horizontal = 10.dp, vertical = 5.dp),
-        horizontalArrangement = Arrangement.spacedBy(10.dp),
+        horizontalArrangement = Arrangement.spacedBy(9.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Text(
@@ -125,7 +150,165 @@ fun TelemetryStrip(
             fontFamily = FontFamily.Monospace,
             fontWeight = FontWeight.Medium,
         )
+        if (thermal.isThrottled || thermal.batteryTempC >= 39.0f) {
+            val tColor = if (thermal.burstBlocked) ProRed else ProAmber
+            Text(
+                text = "${thermal.statusLabel} ${thermal.batteryTempC.roundToInt()}C",
+                color = tColor,
+                fontSize = 10.sp,
+                fontFamily = FontFamily.Monospace,
+                fontWeight = FontWeight.Bold,
+            )
+        }
     }
+}
+
+@Composable
+fun LumaHistogramOverlay(
+    bins: FloatArray?,
+    modifier: Modifier = Modifier,
+) {
+    if (bins == null || bins.isEmpty()) return
+    val shadowClip = bins.first() > 0.75f
+    val highlightClip = bins.last() > 0.75f
+
+    Box(
+        modifier = modifier
+            .width(126.dp)
+            .height(54.dp)
+            .background(Color.Black.copy(alpha = 0.62f), RoundedCornerShape(6.dp))
+            .border(1.dp, Color.White.copy(alpha = 0.22f), RoundedCornerShape(6.dp))
+            .padding(4.dp),
+    ) {
+        Canvas(modifier = Modifier.fillMaxSize()) {
+            val n = bins.size
+            val stepX = size.width / (n - 1).coerceAtLeast(1)
+            val path = Path().apply {
+                moveTo(0f, size.height)
+                for (i in 0 until n) {
+                    val x = i * stepX
+                    val y = size.height * (1f - bins[i].coerceIn(0f, 1f))
+                    lineTo(x, y)
+                }
+                lineTo(size.width, size.height)
+                close()
+            }
+            drawPath(path = path, color = Color.White.copy(alpha = 0.32f), style = Fill)
+            drawPath(path = path, color = Color.White.copy(alpha = 0.85f), style = Stroke(width = 1.2.dp.toPx()))
+
+            if (shadowClip) {
+                drawCircle(color = NightCyan, radius = 3.dp.toPx(), center = Offset(4.dp.toPx(), 4.dp.toPx()))
+            }
+            if (highlightClip) {
+                drawCircle(color = ProRed, radius = 3.dp.toPx(), center = Offset(size.width - 4.dp.toPx(), 4.dp.toPx()))
+            }
+        }
+    }
+}
+
+@Composable
+fun FocusPeakingOverlay(
+    bitmap: Bitmap?,
+    modifier: Modifier = Modifier,
+) {
+    if (bitmap == null) return
+    Image(
+        bitmap = bitmap.asImageBitmap(),
+        contentDescription = null,
+        contentScale = ContentScale.FillBounds,
+        modifier = modifier.fillMaxSize(),
+    )
+}
+
+@Composable
+fun PresetsStrip(
+    presets: List<ProPreset>,
+    onApply: (ProPreset) -> Unit,
+    onDelete: (String) -> Unit,
+    onRequestSaveDialog: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .background(HudSurface)
+            .padding(horizontal = 10.dp, vertical = 6.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            HudToggleChip(
+                label = "+ SAVE",
+                active = true,
+                activeColor = ProGreen,
+                onClick = onRequestSaveDialog,
+            )
+            presets.forEach { preset ->
+                Row(
+                    modifier = Modifier
+                        .background(HudPill, RoundedCornerShape(6.dp))
+                        .border(1.dp, ProAmber.copy(alpha = 0.45f), RoundedCornerShape(6.dp))
+                        .clickable { onApply(preset) }
+                        .padding(horizontal = 8.dp, vertical = 4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = preset.name,
+                        color = Color.White,
+                        fontSize = 11.sp,
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.Medium,
+                    )
+                    if (!preset.builtIn) {
+                        Text(
+                            text = "x",
+                            color = ProRed,
+                            fontSize = 11.sp,
+                            fontFamily = FontFamily.Monospace,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.clickable { onDelete(preset.id) },
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun SavePresetDialog(
+    onDismiss: () -> Unit,
+    onConfirm: (String) -> Unit,
+) {
+    var name by remember { mutableStateOf("") }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Save Pro Preset", fontFamily = FontFamily.Monospace, fontSize = 15.sp) },
+        text = {
+            OutlinedTextField(
+                value = name,
+                onValueChange = { name = it },
+                label = { Text("Preset name (e.g. Sunset RAW)") },
+                singleLine = true,
+            )
+        },
+        confirmButton = {
+            TextButton(onClick = { onConfirm(name) }) {
+                Text("Save", color = ProAmber)
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Cancel")
+            }
+        },
+    )
 }
 
 @Composable

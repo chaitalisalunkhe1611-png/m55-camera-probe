@@ -26,6 +26,9 @@ object DeviceProfile {
 
     // Conservative handheld Night Mode ceiling (1/15s) to prevent hand-shake blur
     const val NIGHT_HANDHELD_MAX_EXP_NS = 66_666_666L
+
+    // AEB +2 EV max handheld shutter before pushing ISO (1/4s)
+    const val AEB_MAX_EXP_NS = 250_000_000L
 }
 
 data class LensCapabilities(
@@ -34,6 +37,7 @@ data class LensCapabilities(
     val lensFacing: Int,
     val sensorOrientation: Int,
     val previewSize: Size,
+    val analysisSize: Size?,
     val jpegSize: Size,
     val rawSize: Size?,
     val isoRange: Range<Int>,
@@ -56,12 +60,14 @@ data class LensCapabilities(
             val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
             val jpegSizes = map?.getOutputSizes(ImageFormat.JPEG).orEmpty()
             val rawSizes = map?.getOutputSizes(ImageFormat.RAW_SENSOR).orEmpty()
+            val yuvSizes = map?.getOutputSizes(ImageFormat.YUV_420_888).orEmpty()
             val previewSizes = map?.getOutputSizes(android.view.SurfaceHolder::class.java).orEmpty()
 
             val largestJpeg = jpegSizes.maxByOrNull { it.width.toLong() * it.height.toLong() }
                 ?: Size(4080, 3060)
             val largestRaw = rawSizes.maxByOrNull { it.width.toLong() * it.height.toLong() }
             val chosenPreview = choose4x3PreviewSize(previewSizes)
+            val chosenAnalysis = chooseAnalysisYuvSize(yuvSizes)
 
             val isoRange = chars.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)
                 ?: Range(DeviceProfile.DEFAULT_MIN_ISO, DeviceProfile.DEFAULT_MAX_ISO)
@@ -96,6 +102,7 @@ data class LensCapabilities(
                     ?: CameraCharacteristics.LENS_FACING_BACK,
                 sensorOrientation = chars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90,
                 previewSize = chosenPreview,
+                analysisSize = chosenAnalysis,
                 jpegSize = largestJpeg,
                 rawSize = largestRaw,
                 isoRange = isoRange,
@@ -126,6 +133,17 @@ data class LensCapabilities(
             return matching.maxByOrNull { it.width * it.height }
                 ?: sizes.filter { it.width <= 1920 }.maxByOrNull { it.width * it.height }
                 ?: DeviceProfile.PREFERRED_PREVIEW_SIZE
+        }
+
+        private fun chooseAnalysisYuvSize(sizes: Array<out Size>): Size? {
+            if (sizes.isEmpty()) return null
+            val targetRatio = 4.0 / 3.0
+            val matching = sizes.filter { s ->
+                val ratio = s.width.toDouble() / s.height.toDouble()
+                kotlin.math.abs(ratio - targetRatio) < 0.03 && s.width in 320..640
+            }
+            return matching.minByOrNull { it.width * it.height }
+                ?: sizes.filter { it.width in 320..640 }.minByOrNull { it.width * it.height }
         }
     }
 }

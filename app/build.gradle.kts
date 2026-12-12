@@ -12,8 +12,8 @@ android {
         applicationId = "com.m55.camera"
         minSdk = 34
         targetSdk = 36
-        versionCode = 2
-        versionName = "2.0-phase2-night"
+        versionCode = 3
+        versionName = "3.0.0-final"
     }
 
     buildTypes {

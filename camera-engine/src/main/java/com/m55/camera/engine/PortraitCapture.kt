@@ -21,12 +21,19 @@ internal object PortraitCapture {
     private val processing = AtomicBoolean(false)
     // Called only on the save worker. ImageDecoder honours EXIF as well as physically rotated JPEGs.
     fun render(jpeg: ByteBuffer, aperture: Float): Bitmap? {
-        val bitmap = ImageDecoder.decodeBitmap(ImageDecoder.createSource(jpeg.duplicate())) { decoder, info, _ ->
-            val size = info.size
-            require(size.width in 1..4080 && size.height in 1..4080 && size.width * size.height <= 4080 * 3060)
-            decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
-            decoder.isMutableRequired = true
-            decoder.setTargetColorSpace(ColorSpace.get(ColorSpace.Named.SRGB))
+        // Reserve before full-size decoding, including across Activity recreation.
+        if (!processing.compareAndSet(false, true)) return null
+        val bitmap = try {
+            ImageDecoder.decodeBitmap(ImageDecoder.createSource(jpeg.duplicate())) { decoder, info, _ ->
+                val size = info.size
+                require(size.width in 1..4080 && size.height in 1..4080 && size.width * size.height <= 4080 * 3060)
+                decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+                decoder.isMutableRequired = true
+                decoder.setTargetColorSpace(ColorSpace.get(ColorSpace.Named.SRGB))
+            }
+        } catch (failure: Throwable) {
+            processing.set(false)
+            throw failure
         }
         var keep = false
         try {
@@ -38,12 +45,13 @@ internal object PortraitCapture {
     }
 
     private fun segmentAndBlur(bitmap: Bitmap, aperture: Float): Boolean {
-        val options = SelfieSegmenterOptions.Builder()
-            .setDetectorMode(SelfieSegmenterOptions.SINGLE_IMAGE_MODE)
-            .build()
         // Tasks.await timing out does not cancel inference; retain the lane until it completes.
-        if (!processing.compareAndSet(false, true)) return false
-        val segmenter = try { Segmentation.getClient(options) } catch (failure: Throwable) {
+        val segmenter = try {
+            val options = SelfieSegmenterOptions.Builder()
+                .setDetectorMode(SelfieSegmenterOptions.SINGLE_IMAGE_MODE)
+                .build()
+            Segmentation.getClient(options)
+        } catch (failure: Throwable) {
             processing.set(false)
             throw failure
         }

@@ -1,17 +1,28 @@
-# M55 Camera — Phase 3 (V2/V3 Polish — Final)
+# M55 Camera
 
-Dedicated pure Camera2 + C++20/ARM64 NEON camera application built specifically for **Samsung Galaxy M55 5G (`SM-M556B`)** running Android 16 (SDK 36).
+A Camera2 + Kotlin/Compose + C++20/NEON camera for **Samsung Galaxy M55 5G SM-M556B, Android 16**. Only public ID `0` (rear AF) and `1` (front fixed focus) are used. The app does not need root, storage permission or network access to take a portrait. The device dump is evidence, not an invitation to probe private cameras. See [capability decisions](docs/m55-capabilities.md) and the [engineering audit and device checks](docs/m55-validation.md).
 
-## Features Included (Phases 1–3 Complete)
-- **Phase 1 (MVP):** Pure Camera2 12.5MP JPEG + 10-bit `GBRG` RAW DNG capture on proven public IDs `0` (Main) and `1` (Front), full manual ISO (`100–6400`), shutter (`1/43000s–6.18s`), manual focus (`0.0–10.0` diopters), EV compensation, Kelvin/preset WB, tap-to-focus, AE/AF lock, rule-of-thirds grid, and horizon level.
-- **Phase 2 (V2 Night Mode):** Native C++20/ARM64 NEON (`:night-processor`) 6-frame / 8-frame RAW burst capture, sharpest-reference selection, 3-level pyramid `16x16` L1/SAD tile alignment (preserving `GBRG` Bayer phase), Tukey/Wiener ghost-rejecting temporal merge, and merged 12.5MP `.dng` + `.jpg` output.
-- **Phase 3 (V2/V3 Polish — Final):**
-  - **Live 64-Bin Luma Histogram (`HIST`)** with shadow/highlight clipping dots computed natively from the YUV preview stream.
-  - **Real-Time Sobel Focus Peaking (`PEAK`)** rendered in native C++ at portrait viewfinder orientation.
-  - **3-Frame Exposure Bracketing (`AEB`)** capturing `-2 EV`, `0 EV`, and `+2 EV` RAW DNGs (+ `0 EV` preview JPEG) in one burst for Lightroom/Darktable HDR.
-  - **4-Level Laplacian Local Tone Mapping (`LTM ON` / `FILMIC`)** in C++20 for Night Mode preview JPEGs (HDR+ style exposure fusion lifting shadows while protecting highlights).
-  - **Pro Presets (`PRESETS`)** with built-in SM-M556B profiles (`Astro 6s`, `Street 1/500`, `Night Handheld`) plus save/delete custom presets.
-  - **Thermal & Battery Guard** via `PowerManager.getCurrentThermalStatus()` automatically throttling Night bursts to `4F` at `>= MODERATE` thermal state.
+| Mode | Shutter output |
+|---|---|
+| PHOTO | 4080×3060 JPEG, optionally paired with a 4080×3072 rear or 4096×3072 front DNG |
+| NIGHT | 6 or 8 native RAW frames (4 when warm), tile-aligned, merged to a full-size DNG and a half-linear-resolution LTM/filmic JPEG |
+| AEB | Three DNGs targeting −2/0/+2 EV, plus a centre JPEG. Actual EV is limited by the available shutter and ISO range. |
+| PORTRAIT | Person segmentation and simulated ƒ/1.4–ƒ/8 disc blur on the saved JPEG; optional untouched original. The preview is **not** blurred. |
+| VIDEO | Regular Camera2 recorder session, MP4, H.264 or H.265 where verified. The mic starts muted; tap **MUTED** to request/enable audio. |
+| PRO VIDEO | Video with live manual exposure, 180° quick shutter, Kelvin WB, rear manual focus, bitrate tiers and audio peak meter |
 
-## Build (GitHub Actions)
-Push to `main` to trigger `.github/workflows/build-apk.yml` (Gradle 8.13, AGP 8.13.0, JDK 17, NDK r27 `arm64-v8a`, 16 KB page-aligned).
+Photos go to `Pictures/M55Camera/`; clips go to `Movies/M55Camera/`. Tap the last thumbnail to open it. Scroll the tool rows for **HIST**, **PEAK**, **ZEBRA**, grid, level, and still presets. Analysis can be disabled automatically if the HAL rejects the extra stream. Pinch in JPEG-only Photo, Portrait or video; RAW modes intentionally retain the full field of view. Use the shutter or either volume key. Still timers cycle off/3/10 s; tap again to cancel. Stop video with the square, or use the separate pause/resume button. Leaving the foreground ends a recording.
+
+**Capabilities are not forced.** The supplied dump allows regular 30 fps, not 60, on both public cameras and exposes no EIS ON. The app validates supported choices per lens, including the hardware encoder. Only the rear offers torch. No CameraX, vendor noise reduction key, depth camera, alternate camera ID or HDR JPEG path.
+
+## Build
+
+[Build M55 Camera APK](.github/workflows/build-apk.yml) runs on `ubuntu-latest` with JDK 17, Gradle 8.13 (installed directly, no wrapper JAR), AGP 8.13.0, Kotlin 2.1.21, Compose BOM 2025.12.00, SDK/target 36, min 34, NDK 27.0.12077973 and CMake 3.22.1. The only packaged ABI is `arm64-v8a`. The ML Kit selfie model comes from Google Maven, not a checked-in model or AAR. All launcher resources are XML.
+
+```sh
+python3 tools/verify.py
+gradle :app:assembleDebug :camera-engine:testDebugUnitTest lintDebug
+python3 tools/verify.py app/build/outputs/apk/debug/app-debug.apk
+```
+
+The workflow also runs native host regression tests, validates the packaged ELF segments and `zipalign -c -P 16`, and uploads `app-debug-apk` on success. Do not add the generated APK, models, native libraries, SDK or Gradle caches to Git.

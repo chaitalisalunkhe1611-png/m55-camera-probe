@@ -1,5 +1,7 @@
 # Camera App Design Specification — Samsung Galaxy M55 5G (SM-M556B)
 
+> **Archived pre-probe design.** The optional probes and guesses below are historical, not shipping instructions. The verified constraints and feature gates in [M55 capability decisions](docs/m55-capabilities.md) supersede them.
+
 **Target Device:** Samsung Galaxy M55 5G (`SM-M556B`, board `taro`, SoC Qualcomm Snapdragon 7 Gen 1 `SM7450`, ~7 GB RAM, Android 16 / SDK 36, One UI `80500`)  
 **Source of Truth:** Local `dumpsys media.camera` & `getprop` (`report_full_redacted.txt`, `camera_profile_M55.md`) + verified Android/Samsung/academic documentation.  
 **Design Philosophy:** Single-device engineering. Prioritise real photographic quality, deterministic manual control, and thermal/memory stability on SM-M556B over cross-device portability.

@@ -1,311 +1,194 @@
 package com.m55.camera.engine
 
+import android.content.ContentUris
 import android.content.ContentValues
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Matrix
-import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CaptureResult
 import android.hardware.camera2.DngCreator
 import android.hardware.camera2.TotalCaptureResult
-import android.net.Uri
-import android.os.Environment
 import android.provider.MediaStore
+import android.provider.MediaStore.MediaColumns
 import android.util.Log
-import android.util.Size
 import androidx.exifinterface.media.ExifInterface
-import com.m55.camera.night.NightBurstProcessor
-import java.io.ByteArrayOutputStream
+import java.io.FileOutputStream
 import java.io.IOException
+import java.io.OutputStream
 import java.nio.ByteBuffer
+import java.nio.channels.Channels
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
-object MediaStoreSaver {
+internal const val PHOTO_DIR = "Pictures/M55Camera/"
+internal const val MOVIE_DIR = "Movies/M55Camera/"
+internal fun mediaName(id: String, tag: String): String {
+    val stamp = SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(Date())
+    return "M55_ID${id}_${tag}_$stamp"
+}
 
-    private const val RELATIVE_DIR = "Pictures/M55Camera"
+/** Stage the whole shot before publishing. A failed write/update rolls back even a partially published bracket. */
+internal class PendingMedia(context: Context) : AutoCloseable {
+    private val resolver = context.contentResolver
+    private val staged = mutableListOf<SavedMediaInfo>()
 
-    data class AebFramePayload(
-        val evTag: String,
-        val rawSize: Size,
-        val rawBuffer: ByteBuffer,
-        val captureResult: TotalCaptureResult,
-    )
-
-    fun savePairedFrame(
-        context: Context,
-        frame: FramePairer.PairedFrame,
-    ): SavedMediaInfo {
-        val stamp = SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(Date())
-        val baseName = "M55_ID${frame.meta.cameraId}_$stamp"
-
-        val jpegUri = saveJpeg(
-            context = context,
-            displayName = "$baseName.jpg",
-            jpegBytes = frame.jpegBytes,
-        )
-
-        var savedDng = false
-        val raw = frame.rawPayload
-        if (raw != null) {
-            saveDngBuffer(
-                context = context,
-                displayName = "$baseName.dng",
-                characteristics = frame.meta.characteristics,
-                captureResult = frame.captureResult,
-                rawSize = raw.size,
-                rawBuffer = raw.buffer,
-                jpegOrientation = frame.meta.jpegOrientation,
-            )
-            savedDng = true
-        }
-
-        Log.i(
-            DeviceProfile.LOG_TAG,
-            "Saved capture $baseName (JPEG=${frame.jpegBytes.size / 1024} KB, DNG=$savedDng)",
-        )
-        return SavedMediaInfo(
-            jpegUri = jpegUri,
-            displayName = "$baseName.jpg",
-            hasDng = savedDng,
-            savedAtMs = System.currentTimeMillis(),
-        )
-    }
-
-    fun saveNightMerge(
-        context: Context,
-        cameraId: String,
-        characteristics: CameraCharacteristics,
-        referenceResult: TotalCaptureResult,
-        mergeOutput: NightBurstProcessor.MergeOutput,
-        jpegOrientation: Int,
-        frameCount: Int,
-    ): SavedMediaInfo {
-        val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
-        val baseName = "M55_ID${cameraId}_NIGHT_${frameCount}F_$stamp"
-
-        saveDngBuffer(
-            context = context,
-            displayName = "$baseName.dng",
-            characteristics = characteristics,
-            captureResult = referenceResult,
-            rawSize = mergeOutput.rawSize,
-            rawBuffer = mergeOutput.mergedRawBuffer,
-            jpegOrientation = jpegOrientation,
-        )
-
-        val rawBmp = Bitmap.createBitmap(
-            mergeOutput.previewSize.width,
-            mergeOutput.previewSize.height,
-            Bitmap.Config.ARGB_8888,
-        )
-        mergeOutput.previewRgbaBuffer.rewind()
-        rawBmp.copyPixelsFromBuffer(mergeOutput.previewRgbaBuffer)
-
-        val finalBmp = if (jpegOrientation != 0) {
-            val matrix = Matrix().apply { postRotate(jpegOrientation.toFloat()) }
-            Bitmap.createBitmap(rawBmp, 0, 0, rawBmp.width, rawBmp.height, matrix, true).also {
-                rawBmp.recycle()
-            }
-        } else {
-            rawBmp
-        }
-
-        val jpegBytes = ByteArrayOutputStream().use { baos ->
-            finalBmp.compress(Bitmap.CompressFormat.JPEG, 95, baos)
-            finalBmp.recycle()
-            baos.toByteArray()
-        }
-
-        val jpegUri = saveJpeg(
-            context = context,
-            displayName = "$baseName.jpg",
-            jpegBytes = jpegBytes,
-        )
-
-        Log.i(
-            DeviceProfile.LOG_TAG,
-            "Saved Night Mode $baseName (DNG + preview JPG ${jpegBytes.size / 1024} KB)",
-        )
-        return SavedMediaInfo(
-            jpegUri = jpegUri,
-            displayName = "$baseName.jpg",
-            hasDng = true,
-            savedAtMs = System.currentTimeMillis(),
-        )
-    }
-
-    fun saveAebBracket(
-        context: Context,
-        cameraId: String,
-        characteristics: CameraCharacteristics,
-        frames: List<AebFramePayload>,
-        centerJpegBytes: ByteArray?,
-        jpegOrientation: Int,
-    ): SavedMediaInfo? {
-        val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
-        val baseName = "M55_ID${cameraId}_AEB_$stamp"
-
-        for (item in frames) {
-            saveDngBuffer(
-                context = context,
-                displayName = "${baseName}_${item.evTag}.dng",
-                characteristics = characteristics,
-                captureResult = item.captureResult,
-                rawSize = item.rawSize,
-                rawBuffer = item.rawBuffer,
-                jpegOrientation = jpegOrientation,
-            )
-        }
-
-        val jpegUri = if (centerJpegBytes != null) {
-            saveJpeg(
-                context = context,
-                displayName = "${baseName}_0EV.jpg",
-                jpegBytes = centerJpegBytes,
-            )
-        } else {
-            null
-        }
-
-        Log.i(
-            DeviceProfile.LOG_TAG,
-            "Saved AEB bracket $baseName (${frames.size}x DNG, centerJPG=${centerJpegBytes != null})",
-        )
-
-        return if (jpegUri != null) {
-            SavedMediaInfo(
-                jpegUri = jpegUri,
-                displayName = "${baseName}_0EV.jpg",
-                hasDng = true,
-                savedAtMs = System.currentTimeMillis(),
-            )
-        } else {
-            queryLatestSavedPhoto(context)
-        }
-    }
-
-    private fun saveJpeg(
-        context: Context,
-        displayName: String,
-        jpegBytes: ByteArray,
-    ): Uri {
-        val resolver = context.contentResolver
+    fun create(name: String, type: String): SavedMediaInfo {
+        val movie = type == "video/mp4"
+        val collection = if (movie) MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+            else MediaStore.Images.Media.EXTERNAL_CONTENT_URI
         val values = ContentValues().apply {
-            put(MediaStore.Images.Media.DISPLAY_NAME, displayName)
-            put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
-            put(MediaStore.Images.Media.RELATIVE_PATH, RELATIVE_DIR)
-            put(MediaStore.Images.Media.IS_PENDING, 1)
+            put(MediaColumns.DISPLAY_NAME, name)
+            put(MediaColumns.MIME_TYPE, type)
+            put(MediaColumns.RELATIVE_PATH, if (movie) MOVIE_DIR else PHOTO_DIR)
+            put(MediaColumns.IS_PENDING, 1)
         }
-        val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
-            ?: throw IOException("MediaStore insert returned null for $displayName")
+        val uri = resolver.insert(collection, values) ?: throw IOException("Cannot create $name")
+        return SavedMediaInfo(uri, name, type, System.currentTimeMillis()).also { staged.add(it) }
+    }
 
-        try {
-            resolver.openOutputStream(uri)?.use { out ->
-                out.write(jpegBytes)
-                out.flush()
-            } ?: throw IOException("Failed to open OutputStream for $displayName")
+    fun write(name: String, type: String, body: (OutputStream) -> Unit): SavedMediaInfo {
+        val item = create(name, type)
+        val stream = resolver.openOutputStream(item.uri) ?: throw IOException("Cannot write $name")
+        stream.use { body(it); it.flush() }
+        return item
+    }
 
-            val done = ContentValues().apply {
-                put(MediaStore.Images.Media.IS_PENDING, 0)
+    fun publish() {
+        val done = ContentValues().apply { put(MediaColumns.IS_PENDING, 0) }
+        for (item in staged) {
+            if (resolver.update(item.uri, done, null, null) != 1) throw IOException("Cannot publish ${item.displayName}")
+        }
+        staged.clear()
+    }
+
+    override fun close() {
+        for (item in staged) {
+            runCatching { check(resolver.delete(item.uri, null, null) > 0) }
+                .onFailure { Log.e(DeviceProfile.LOG_TAG, "MediaStore rollback failed for ${item.displayName}", it) }
+        }
+        staged.clear()
+    }
+}
+
+internal data class SavedShot(val media: SavedMediaInfo, val message: String)
+
+internal object MediaStoreSaver {
+    fun save(context: Context, shot: StillCapture, frames: List<StillFrame>): SavedShot {
+        require(frames.size == shot.count)
+        val base = mediaName(shot.caps.cameraId, shot.mode.label)
+        return PendingMedia(context).use { batch ->
+            val saved = when (shot.mode) {
+                CaptureMode.PHOTO -> {
+                    val frame = frames.single()
+                    val raw = frame.raw as? RawFrame.Packed
+                    if (raw != null) batch.dng(base, shot, frame.result, raw.bytes)
+                    val jpeg = batch.original(base, checkNotNull(frame.jpeg))
+                    SavedShot(jpeg, if (raw == null) "Saved JPG" else "Saved RAW + JPG")
+                }
+                CaptureMode.AEB -> {
+                    val tags = listOf("M2EV", "0EV", "P2EV")
+                    frames.forEachIndexed { i, frame ->
+                        batch.dng("${base}_${tags[i]}", shot, frame.result, (frame.raw as RawFrame.Packed).bytes)
+                    }
+                    val jpeg = batch.original("${base}_0EV", checkNotNull(frames[1].jpeg))
+                    SavedShot(jpeg, "Saved AEB · 3 DNG + JPG")
+                }
+                CaptureMode.NIGHT -> batch.night(base, shot, frames)
+                CaptureMode.PORTRAIT -> batch.portrait(base, shot.portrait, checkNotNull(frames.single().jpeg))
+                else -> error("Unexpected still mode")
             }
-            resolver.update(uri, done, null, null)
-            return uri
-        } catch (t: Throwable) {
-            resolver.delete(uri, null, null)
-            throw t
+            batch.publish()
+            saved
         }
     }
 
-    private fun saveDngBuffer(
-        context: Context,
-        displayName: String,
-        characteristics: CameraCharacteristics,
-        captureResult: TotalCaptureResult,
-        rawSize: Size,
-        rawBuffer: ByteBuffer,
-        jpegOrientation: Int,
-    ): Uri {
-        val resolver = context.contentResolver
-        val values = ContentValues().apply {
-            put(MediaStore.Images.Media.DISPLAY_NAME, displayName)
-            put(MediaStore.Images.Media.MIME_TYPE, "image/x-adobe-dng")
-            put(MediaStore.Images.Media.RELATIVE_PATH, RELATIVE_DIR)
-            put(MediaStore.Images.Media.IS_PENDING, 1)
+    private fun PendingMedia.dng(base: String, shot: StillCapture, result: TotalCaptureResult, data: ByteBuffer) {
+        val size = checkNotNull(shot.caps.rawSize)
+        require(data.isDirect && data.remaining() == size.width * size.height * 2)
+        write("$base.dng", "image/x-adobe-dng") { out ->
+            DngCreator(shot.characteristics, result).use { creator ->
+                creator.setOrientation(degreesToExifOrientation(shot.orientation))
+                creator.writeByteBuffer(out, size, data.slice(), 0L)
+            }
         }
-        val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
-            ?: throw IOException("MediaStore insert returned null for $displayName")
+    }
 
-        var dngCreator: DngCreator? = null
+    private fun PendingMedia.original(base: String, data: ByteBuffer) = write("$base.jpg", "image/jpeg") { out ->
+        val channel = if (out is FileOutputStream) out.channel else Channels.newChannel(out)
+        val source = data.duplicate()
+        while (source.hasRemaining()) {
+            if (channel.write(source) <= 0) throw IOException("Short JPEG write")
+        }
+    }
+
+    private fun PendingMedia.jpeg(base: String, bitmap: Bitmap) = write("$base.jpg", "image/jpeg") { out ->
+        if (!bitmap.compress(Bitmap.CompressFormat.JPEG, 95, out)) throw IOException("JPEG encoding failed")
+    }
+
+    private fun PendingMedia.night(base: String, shot: StillCapture, frames: List<StillFrame>): SavedShot {
+        // Native slots are in acquisition order, which need not equal request order.
+        val ordered = frames.sortedBy { (it.raw as RawFrame.Night).slot }
+        val gains = ordered.first().result[CaptureResult.COLOR_CORRECTION_GAINS]
+        val merge = checkNotNull(shot.night?.mergeAndFinish(
+            gains?.red?.coerceIn(0.8f, 3.5f) ?: 1.6f,
+            gains?.let { (it.greenEven + it.greenOdd) * .5f }?.coerceIn(.8f, 1.5f) ?: 1f,
+            gains?.blue?.coerceIn(0.8f, 3.5f) ?: 1.6f, shot.ltm,
+        )) { "Night merge failed" }
+        dng(base, shot, ordered[merge.referenceFrameIndex].result, merge.mergedRawBuffer)
+        val bitmap = Bitmap.createBitmap(merge.previewSize.width, merge.previewSize.height, Bitmap.Config.ARGB_8888)
         try {
-            dngCreator = DngCreator(characteristics, captureResult).apply {
-                setOrientation(degreesToExifOrientation(jpegOrientation))
-            }
-            resolver.openOutputStream(uri)?.use { out ->
-                rawBuffer.rewind()
-                dngCreator.writeByteBuffer(out, rawSize, rawBuffer, 0L)
-                out.flush()
-            } ?: throw IOException("Failed to open OutputStream for $displayName")
-
-            val done = ContentValues().apply {
-                put(MediaStore.Images.Media.IS_PENDING, 0)
-            }
-            resolver.update(uri, done, null, null)
-            return uri
-        } catch (t: Throwable) {
-            resolver.delete(uri, null, null)
-            throw t
-        } finally {
+            bitmap.copyPixelsFromBuffer(merge.previewRgbaBuffer)
+            val upright = if (shot.orientation == 0) bitmap else Bitmap.createBitmap(
+                bitmap, 0, 0, bitmap.width, bitmap.height, Matrix().apply { postRotate(shot.orientation.toFloat()) }, true,
+            )
             try {
-                dngCreator?.close()
-            } catch (_: Throwable) {
+                return SavedShot(jpeg(base, upright), "Saved Night ${shot.count}F · DNG + JPG")
+            } finally {
+                if (upright !== bitmap) upright.recycle()
             }
+        } finally {
+            bitmap.recycle()
         }
     }
 
-    fun degreesToExifOrientation(degrees: Int): Int {
-        return when (((degrees % 360) + 360) % 360) {
-            90 -> ExifInterface.ORIENTATION_ROTATE_90
-            180 -> ExifInterface.ORIENTATION_ROTATE_180
-            270 -> ExifInterface.ORIENTATION_ROTATE_270
-            else -> ExifInterface.ORIENTATION_NORMAL
+    private fun PendingMedia.portrait(base: String, settings: PortraitSettings, source: ByteBuffer): SavedShot {
+        val result = runCatching { PortraitCapture.render(source, settings.aperture) }
+            .onFailure { Log.w(DeviceProfile.LOG_TAG, "Portrait processing failed", it) }
+        val bitmap = result.getOrNull()
+        if (bitmap == null) {
+            val reason = if (result.isSuccess) "No clear person" else "Portrait unavailable"
+            return SavedShot(original("${base}_CLEAN", source), "$reason · saved original")
+        }
+        try {
+            if (settings.saveOriginal) original("${base}_CLEAN", source)
+            return SavedShot(jpeg(base, bitmap), if (settings.saveOriginal) "Saved portrait + original" else "Saved portrait")
+        } finally {
+            bitmap.recycle()
         }
     }
 
-    fun queryLatestSavedPhoto(context: Context): SavedMediaInfo? {
-        val resolver = context.contentResolver
-        val projection = arrayOf(
-            MediaStore.Images.Media._ID,
-            MediaStore.Images.Media.DISPLAY_NAME,
-            MediaStore.Images.Media.DATE_ADDED,
+    fun degreesToExifOrientation(degrees: Int) = when (((degrees % 360) + 360) % 360) {
+        90 -> ExifInterface.ORIENTATION_ROTATE_90
+        180 -> ExifInterface.ORIENTATION_ROTATE_180
+        270 -> ExifInterface.ORIENTATION_ROTATE_270
+        else -> ExifInterface.ORIENTATION_NORMAL
+    }
+
+    fun latest(context: Context): SavedMediaInfo? {
+        val collections = listOf(
+            Triple(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, PHOTO_DIR, "image/jpeg"),
+            Triple(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, MOVIE_DIR, "video/mp4"),
         )
-        val selection = "${MediaStore.Images.Media.RELATIVE_PATH} LIKE ? AND ${MediaStore.Images.Media.MIME_TYPE} = ?"
-        val args = arrayOf("${Environment.DIRECTORY_PICTURES}/M55Camera%", "image/jpeg")
-        val sort = "${MediaStore.Images.Media.DATE_ADDED} DESC"
-
-        resolver.query(
-            MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
-            projection,
-            selection,
-            args,
-            sort,
-        )?.use { cursor ->
-            if (cursor.moveToFirst()) {
-                val id = cursor.getLong(0)
-                val name = cursor.getString(1) ?: "photo.jpg"
-                val added = cursor.getLong(2) * 1000L
-                val uri = Uri.withAppendedPath(
-                    MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
-                    id.toString(),
-                )
-                return SavedMediaInfo(
-                    jpegUri = uri,
-                    displayName = name,
-                    hasDng = false,
-                    savedAtMs = added,
+        val columns = arrayOf(MediaColumns._ID, MediaColumns.DISPLAY_NAME, MediaColumns.DATE_ADDED)
+        val selection = "${MediaColumns.RELATIVE_PATH} = ? AND ${MediaColumns.MIME_TYPE} = ? AND ${MediaColumns.IS_PENDING} = 0"
+        val sort = "${MediaColumns.DATE_ADDED} DESC, ${MediaColumns._ID} DESC"
+        return collections.mapNotNull { (uri, folder, mime) ->
+            context.contentResolver.query(uri, columns, selection, arrayOf(folder, mime), sort)?.use { c ->
+                if (!c.moveToFirst()) null else SavedMediaInfo(
+                    ContentUris.withAppendedId(uri, c.getLong(0)), c.getString(1) ?: "M55", mime, c.getLong(2)*1000L,
                 )
             }
-        }
-        return null
+        }.maxByOrNull { it.savedAtMs }
     }
 }

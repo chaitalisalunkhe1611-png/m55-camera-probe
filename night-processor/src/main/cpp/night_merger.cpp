@@ -5,7 +5,10 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
-#include <thread>
+#include "parallel.hpp"
+#include <memory>
+#include <mutex>
+#include <unordered_map>
 #include <vector>
 
 #if defined(__ARM_NEON) || defined(__aarch64__)
@@ -18,7 +21,8 @@
 namespace {
 
 constexpr const char* kLogTag = "M55NightNative";
-constexpr int kNumThreads = 4;  // Snapdragon 7 Gen 1 has 4 big Cortex-A710 cores
+using m55::kNumThreads;
+constexpr int kMaxFrames = 8;
 constexpr int kTileSizeHalf = 16;  // 16x16 on half-res == 32x32 on full-res Bayer
 
 struct Shift2D {
@@ -45,6 +49,18 @@ struct BurstSession {
     std::vector<std::vector<uint16_t>> frames;
     std::vector<double> sharpnessScores;
 };
+
+// Non-reusable tokens, not addresses supplied by the JVM. Removing a session
+// transfers exclusive ownership to merge; late cancel/add calls become no-ops.
+std::mutex burstMutex;
+std::unordered_map<jlong, std::unique_ptr<BurstSession>> bursts;
+jlong nextToken = 1;
+
+std::unique_ptr<BurstSession> takeBurst(jlong token) {
+    std::lock_guard lock(burstMutex);
+    auto item = bursts.extract(token);
+    return item.empty() ? nullptr : std::move(item.mapped());
+}
 
 // Fast center-crop green-channel Laplacian variance for reference frame selection
 double computeSharpnessScore(const uint16_t* raw, int width, int height) {
@@ -112,10 +128,7 @@ void downsampleBayerToHalfGray(
         }
     };
 
-    std::vector<std::thread> threads;
-    threads.reserve(kNumThreads);
-    for (int t = 0; t < kNumThreads; ++t) threads.emplace_back(worker, t);
-    for (auto& th : threads) th.join();
+    m55::parallel(worker);
 }
 
 void boxDownsample2x(const uint16_t* src, int sw, int sh, uint16_t* dst, int dw, int dh) {
@@ -164,7 +177,8 @@ uint32_t patchSad(
     int ay,
     int patchSize
 ) {
-    if (ax < 0 || ay < 0 || ax + patchSize > w || ay + patchSize > h) {
+    if (rx < 0 || ry < 0 || rx + patchSize > w || ry + patchSize > h ||
+        ax < 0 || ay < 0 || ax + patchSize > w || ay + patchSize > h) {
         return UINT32_MAX / 2;
     }
     uint32_t total = 0;
@@ -288,10 +302,7 @@ void alignFrameTiles(
         }
     };
 
-    std::vector<std::thread> threads;
-    threads.reserve(kNumThreads);
-    for (int t = 0; t < kNumThreads; ++t) threads.emplace_back(worker, t);
-    for (auto& th : threads) th.join();
+    m55::parallel(worker);
 }
 
 // ---------------------------------------------------------------------------
@@ -326,10 +337,7 @@ void downsampleFloat2x(const float* src, int sw, int sh, float* dst, int dw, int
             }
         }
     };
-    std::vector<std::thread> threads;
-    threads.reserve(kNumThreads);
-    for (int t = 0; t < kNumThreads; ++t) threads.emplace_back(worker, t);
-    for (auto& th : threads) th.join();
+    m55::parallel(worker);
 }
 
 void upsampleFloatBilinear(const float* src, int sw, int sh, float* dst, int dw, int dh) {
@@ -357,10 +365,7 @@ void upsampleFloatBilinear(const float* src, int sw, int sh, float* dst, int dw,
             }
         }
     };
-    std::vector<std::thread> threads;
-    threads.reserve(kNumThreads);
-    for (int t = 0; t < kNumThreads; ++t) threads.emplace_back(worker, t);
-    for (auto& th : threads) th.join();
+    m55::parallel(worker);
 }
 
 void renderPreviewLocalToneMap(
@@ -420,10 +425,7 @@ void renderPreviewLocalToneMap(
                 }
             }
         };
-        std::vector<std::thread> threads;
-        threads.reserve(kNumThreads);
-        for (int t = 0; t < kNumThreads; ++t) threads.emplace_back(worker, t);
-        for (auto& th : threads) th.join();
+        m55::parallel(worker);
     }
 
     // 4-level Gaussian pyramid dimensions
@@ -491,10 +493,7 @@ void renderPreviewLocalToneMap(
                 upFused[i] = std::clamp(upFused[i] + lapFused, 0.0f, 1.0f);
             }
         };
-        std::vector<std::thread> threads;
-        threads.reserve(kNumThreads);
-        for (int t = 0; t < kNumThreads; ++t) threads.emplace_back(worker, t);
-        for (auto& th : threads) th.join();
+        m55::parallel(worker);
 
         fused = std::move(upFused);
         gS[k + 1].clear();
@@ -538,10 +537,7 @@ void renderPreviewLocalToneMap(
             }
         }
     };
-    std::vector<std::thread> threads;
-    threads.reserve(kNumThreads);
-    for (int t = 0; t < kNumThreads; ++t) threads.emplace_back(colorWorker, t);
-    for (auto& th : threads) th.join();
+    m55::parallel(colorWorker);
 }
 
 // Fast global filmic fallback (Phase 2 curve, selectable via LTM toggle)
@@ -595,10 +591,7 @@ void renderPreviewGlobalFilmic(
         }
     };
 
-    std::vector<std::thread> threads;
-    threads.reserve(kNumThreads);
-    for (int t = 0; t < kNumThreads; ++t) threads.emplace_back(worker, t);
-    for (auto& th : threads) th.join();
+    m55::parallel(worker);
 }
 
 }  // namespace
@@ -615,8 +608,11 @@ Java_com_m55_camera_night_NightBurstProcessor_nativeBeginBurst(
     jint blackLevel,
     jint whiteLevel,
     jfloat noiseSigma
-) {
-    auto* session = new BurstSession();
+) try {
+    if ((width != 4080 && width != 4096) || height != 3072 ||
+        maxFrames < 1 || maxFrames > kMaxFrames || blackLevel < 0 ||
+        whiteLevel <= blackLevel || whiteLevel > 1023 || !std::isfinite(noiseSigma)) return 0;
+    auto session = std::make_unique<BurstSession>();
     session->width = width;
     session->height = height;
     session->maxFrames = maxFrames;
@@ -630,7 +626,13 @@ Java_com_m55_camera_night_NightBurstProcessor_nativeBeginBurst(
         "Begin burst: %dx%d maxFrames=%d black=%d white=%d sigma=%.1f",
         width, height, maxFrames, blackLevel, whiteLevel, session->noiseSigma
     );
-    return reinterpret_cast<jlong>(session);
+    std::lock_guard lock(burstMutex);
+    if (nextToken == INT64_MAX || bursts.size() >= 2) return 0;
+    const jlong token = nextToken++;
+    bursts.emplace(token, std::move(session));
+    return token;
+} catch (...) {
+    return 0;
 }
 
 JNIEXPORT jint JNICALL
@@ -640,32 +642,24 @@ Java_com_m55_camera_night_NightBurstProcessor_nativeAddFrame(
     jlong handle,
     jobject rawDirectBuffer,
     jint rowStrideBytes
-) {
-    auto* session = reinterpret_cast<BurstSession*>(handle);
-    if (!session || !rawDirectBuffer) return -1;
-    if (static_cast<int>(session->frames.size()) >= session->maxFrames) {
-        return static_cast<jint>(session->frames.size());
-    }
-
-    auto* srcBytes = static_cast<const uint8_t*>(env->GetDirectBufferAddress(rawDirectBuffer));
-    const jlong capacity = env->GetDirectBufferCapacity(rawDirectBuffer);
-    if (!srcBytes || capacity <= 0) return -1;
-
+) try {
+    std::lock_guard lock(burstMutex);
+    const auto it = bursts.find(handle);
+    if (it == bursts.end() || !rawDirectBuffer) return -1;
+    auto* session = it->second.get();
+    if (session->frames.size() >= static_cast<size_t>(session->maxFrames)) return -1;
     const int w = session->width;
     const int h = session->height;
-    const size_t rowBytes = static_cast<size_t>(w) * sizeof(uint16_t);
+    const int rowBytes = w * sizeof(uint16_t);
+    const jlong capacity = env->GetDirectBufferCapacity(rawDirectBuffer);
+    if (rowStrideBytes < rowBytes || rowStrideBytes % 2 != 0 ||
+        capacity < static_cast<jlong>(h - 1) * rowStrideBytes + rowBytes) return -1;
+    auto* srcBytes = static_cast<const uint8_t*>(env->GetDirectBufferAddress(rawDirectBuffer));
+    if (!srcBytes) return -1;
     std::vector<uint16_t> frame(static_cast<size_t>(w) * h);
-
-    if (static_cast<size_t>(rowStrideBytes) == rowBytes) {
-        const size_t copyBytes = std::min(static_cast<size_t>(capacity), rowBytes * h);
-        std::memcpy(frame.data(), srcBytes, copyBytes);
-    } else {
-        for (int y = 0; y < h; ++y) {
-            const size_t offset = static_cast<size_t>(y) * static_cast<size_t>(rowStrideBytes);
-            if (offset + rowBytes <= static_cast<size_t>(capacity)) {
-                std::memcpy(frame.data() + static_cast<size_t>(y) * w, srcBytes + offset, rowBytes);
-            }
-        }
+    for (int y = 0; y < h; ++y) {
+        std::memcpy(frame.data() + static_cast<size_t>(y) * w,
+                    srcBytes + static_cast<size_t>(y) * rowStrideBytes, rowBytes);
     }
 
     double score = 0.0;
@@ -676,6 +670,8 @@ Java_com_m55_camera_night_NightBurstProcessor_nativeAddFrame(
     session->frames.push_back(std::move(frame));
 
     return static_cast<jint>(session->frames.size());
+} catch (...) {
+    return -1;
 }
 
 JNIEXPORT jint JNICALL
@@ -689,28 +685,26 @@ Java_com_m55_camera_night_NightBurstProcessor_nativeMergeAndFinish(
     jfloat gGain,
     jfloat bGain,
     jboolean useLocalToneMapping
-) {
-    auto* session = reinterpret_cast<BurstSession*>(handle);
-    if (!session) return -1;
-
+) try {
+    auto session = takeBurst(handle);
+    if (!session || !outMergedRawBuffer || !outPreviewRgbaBuffer) return -1;
     const int numFrames = static_cast<int>(session->frames.size());
-    if (numFrames <= 0 || !outMergedRawBuffer) {
-        delete session;
-        return -1;
+    if (numFrames != session->maxFrames || numFrames < 1 || numFrames > kMaxFrames) return -1;
+    for (float gain : {rGain, gGain, bGain}) {
+        if (!std::isfinite(gain) || gain <= 0.f || gain > 8.f) return -1;
     }
-
-    auto* outRaw = static_cast<uint16_t*>(env->GetDirectBufferAddress(outMergedRawBuffer));
-    auto* outRgba = outPreviewRgbaBuffer
-                        ? static_cast<uint8_t*>(env->GetDirectBufferAddress(outPreviewRgbaBuffer))
-                        : nullptr;
-    if (!outRaw) {
-        delete session;
-        return -1;
-    }
-
     const int w = session->width;
     const int h = session->height;
-    const size_t numPixels = static_cast<size_t>(w) * h;
+    const jlong numPixels = static_cast<jlong>(w) * h;
+    // Preview is half resolution RGBA. Validate signed capacities before conversion.
+    if (env->GetDirectBufferCapacity(outMergedRawBuffer) < numPixels * 2 ||
+        env->GetDirectBufferCapacity(outPreviewRgbaBuffer) < numPixels) return -1;
+    auto* outRaw = static_cast<uint16_t*>(env->GetDirectBufferAddress(outMergedRawBuffer));
+    auto* outRgba = static_cast<uint8_t*>(env->GetDirectBufferAddress(outPreviewRgbaBuffer));
+    if (!outRaw || !outRgba || reinterpret_cast<uintptr_t>(outRaw) % alignof(uint16_t)) return -1;
+    const auto rawAddress = reinterpret_cast<uintptr_t>(outRaw);
+    const auto rgbaAddress = reinterpret_cast<uintptr_t>(outRgba);
+    if (rawAddress < rgbaAddress + numPixels && rgbaAddress < rawAddress + numPixels * 2) return -1;
 
     int refIdx = 0;
     const int refCandidates = std::min(3, numFrames);
@@ -718,25 +712,6 @@ Java_com_m55_camera_night_NightBurstProcessor_nativeMergeAndFinish(
         if (session->sharpnessScores[i] > session->sharpnessScores[refIdx]) {
             refIdx = i;
         }
-    }
-
-    if (numFrames == 1) {
-        std::memcpy(outRaw, session->frames[0].data(), numPixels * sizeof(uint16_t));
-        if (outRgba) {
-            if (useLocalToneMapping) {
-                renderPreviewLocalToneMap(
-                    outRaw, w, h, session->blackLevel, session->whiteLevel,
-                    rGain, gGain, bGain, outRgba
-                );
-            } else {
-                renderPreviewGlobalFilmic(
-                    outRaw, w, h, session->blackLevel, session->whiteLevel,
-                    rGain, gGain, bGain, outRgba
-                );
-            }
-        }
-        delete session;
-        return 0;
     }
 
     const Pyramid refPyr = buildPyramid(
@@ -773,9 +748,9 @@ Java_com_m55_camera_night_NightBurstProcessor_nativeMergeAndFinish(
                 const int x1 = std::min(x0 + fullTile, w);
                 const size_t tileIdx = static_cast<size_t>(ty) * tilesX + tx;
 
-                float tileWeights[16];
-                int shiftX[16];
-                int shiftY[16];
+                float tileWeights[kMaxFrames];
+                int shiftX[kMaxFrames];
+                int shiftY[kMaxFrames];
                 for (int f = 0; f < numFrames; ++f) {
                     if (f == refIdx) {
                         tileWeights[f] = 1.0f;
@@ -800,9 +775,9 @@ Java_com_m55_camera_night_NightBurstProcessor_nativeMergeAndFinish(
                     int samples = 0;
                     for (int y = y0; y < y1; y += 2) {
                         const uint16_t* rRow = refData + static_cast<size_t>(y) * w;
-                        const uint16_t* aRow = altData + static_cast<size_t>(y + dyFull) * w + dxFull;
+                        const uint16_t* aRow = altData + static_cast<size_t>(y + dyFull) * w;
                         for (int x = x0; x < x1; x += 2) {
-                            int d = static_cast<int>(rRow[x]) - static_cast<int>(aRow[x]);
+                            int d = static_cast<int>(rRow[x]) - static_cast<int>(aRow[x + dxFull]);
                             diffSum += (d < 0 ? -d : d);
                             ++samples;
                         }
@@ -846,12 +821,11 @@ Java_com_m55_camera_night_NightBurstProcessor_nativeMergeAndFinish(
         }
     };
 
-    std::vector<std::thread> threads;
-    threads.reserve(kNumThreads);
-    for (int t = 0; t < kNumThreads; ++t) threads.emplace_back(mergeWorker, t);
-    for (auto& th : threads) th.join();
+    m55::parallel(mergeWorker);
 
-    if (outRgba) {
+    // Release up to 192 MiB before allocating the tone-mapping pyramid.
+    session->frames.clear();
+    {
         if (useLocalToneMapping) {
             renderPreviewLocalToneMap(
                 outRaw, w, h, session->blackLevel, session->whiteLevel,
@@ -871,8 +845,9 @@ Java_com_m55_camera_night_NightBurstProcessor_nativeMergeAndFinish(
         numFrames, w, h, refIdx, useLocalToneMapping ? 1 : 0
     );
 
-    delete session;
     return static_cast<jint>(refIdx);
+} catch (...) {
+    return -1;
 }
 
 JNIEXPORT void JNICALL
@@ -881,8 +856,7 @@ Java_com_m55_camera_night_NightBurstProcessor_nativeCancelBurst(
     jobject,
     jlong handle
 ) {
-    auto* session = reinterpret_cast<BurstSession*>(handle);
-    delete session;
+    takeBurst(handle);
 }
 
 // ---------------------------------------------------------------------------
@@ -902,18 +876,21 @@ Java_com_m55_camera_night_PreviewAnalyzer_nativeAnalyzeYPlane(
     jboolean isFront,
     jboolean computeHistogram,
     jboolean computePeaking,
+    jboolean computeZebras,
     jint peakingThreshold,
     jfloatArray outHist64,
     jobject outPeakRgbaBuffer,
     jint peakW,
     jint peakH
 ) {
-    if (!yDirectBuffer || width < 4 || height < 4) return JNI_FALSE;
+    if (!yDirectBuffer || width < 4 || width > 4096 || height < 4 || height > 4096 ||
+        pixelStride < 1 || pixelStride > 4 || rowStride < (width - 1) * pixelStride + 1 ||
+        (computeHistogram && (!outHist64 || env->GetArrayLength(outHist64) < 64))) return JNI_FALSE;
     auto* yData = static_cast<const uint8_t*>(env->GetDirectBufferAddress(yDirectBuffer));
     const jlong yCap = env->GetDirectBufferCapacity(yDirectBuffer);
-    if (!yData || yCap <= 0) return JNI_FALSE;
-
-    const int pStride = std::max(1, static_cast<int>(pixelStride));
+    if (!yData || yCap < static_cast<jlong>(height - 1) * rowStride +
+                          (width - 1) * pixelStride + 1) return JNI_FALSE;
+    const int pStride = pixelStride;
 
     // 1. 64-bin Luma Histogram (subsampled by 2x2 for <0.2ms execution)
     if (computeHistogram && outHist64 != nullptr) {
@@ -939,23 +916,23 @@ Java_com_m55_camera_night_PreviewAnalyzer_nativeAnalyzeYPlane(
         env->SetFloatArrayRegion(outHist64, 0, 64, norm);
     }
 
-    // 2. Portrait-oriented Sobel Focus Peaking mask (120x160 RGBA8888)
-    if (computePeaking && outPeakRgbaBuffer != nullptr && peakW > 4 && peakH > 4) {
+    // 2. Portrait-oriented preview assist mask, premultiplied RGBA8888.
+    if (computePeaking || computeZebras) {
+        if (!outPeakRgbaBuffer || peakW < 4 || peakH < 4 || peakW > 512 || peakH > 512)
+            return JNI_FALSE;
         auto* outRgba = static_cast<uint8_t*>(env->GetDirectBufferAddress(outPeakRgbaBuffer));
         const jlong outCap = env->GetDirectBufferCapacity(outPeakRgbaBuffer);
         const size_t needed = static_cast<size_t>(peakW) * peakH * 4;
-        if (!outRgba || static_cast<size_t>(outCap) < needed) {
-            return JNI_TRUE;
+        if (!outRgba || outCap < static_cast<jlong>(needed)) {
+            return JNI_FALSE;
         }
 
         const int thresh = std::max(24, static_cast<int>(peakingThreshold));
-        const int maxYIdx = static_cast<int>(yCap) - 1;
 
         auto sampleY = [&](int sx, int sy) -> int {
             int cx = std::clamp(sx, 0, width - 1);
             int cy = std::clamp(sy, 0, height - 1);
-            int idx = cy * rowStride + cx * pStride;
-            if (idx < 0 || idx > maxYIdx) return 0;
+            size_t idx = static_cast<size_t>(cy) * rowStride + cx * pStride;
             return static_cast<int>(yData[idx]);
         };
 
@@ -984,6 +961,19 @@ Java_com_m55_camera_night_PreviewAnalyzer_nativeAnalyzeYPlane(
                 const int sx = std::clamp(static_cast<int>(su * width), 1, width - 2);
                 const int sy = std::clamp(static_cast<int>(sv * height), 1, height - 2);
 
+                uint8_t* dst = dstRow + px * 4;
+                const int luma = sampleY(sx, sy);
+                if (computeZebras && (luma <= 16 || luma >= 235) && ((px + py) % 7 < 3)) {
+                    dst[0] = luma >= 235 ? 185 : 32;
+                    dst[1] = luma >= 235 ? 35 : 112;
+                    dst[2] = luma >= 235 ? 32 : 185;
+                    dst[3] = 185;
+                    continue;
+                }
+                if (!computePeaking) {
+                    std::memset(dst, 0, 4);
+                    continue;
+                }
                 // 3x3 Sobel gradient magnitude |Gx| + |Gy|
                 int tl = sampleY(sx - 1, sy - 1);
                 int tc = sampleY(sx,     sy - 1);
@@ -1001,9 +991,9 @@ Java_com_m55_camera_night_PreviewAnalyzer_nativeAnalyzeYPlane(
                 if (mag >= thresh) {
                     int alpha = std::clamp((mag - thresh) * 2 + 120, 120, 235);
                     // Crisp neon focus-peaking green/cyan highlight
-                    dstRow[px * 4 + 0] = 40;
-                    dstRow[px * 4 + 1] = 255;
-                    dstRow[px * 4 + 2] = 140;
+                    dstRow[px * 4 + 0] = alpha * 40 / 255;
+                    dstRow[px * 4 + 1] = alpha;
+                    dstRow[px * 4 + 2] = alpha * 140 / 255;
                     dstRow[px * 4 + 3] = static_cast<uint8_t>(alpha);
                 } else {
                     dstRow[px * 4 + 0] = 0;

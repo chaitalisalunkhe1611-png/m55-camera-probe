@@ -7,13 +7,15 @@ plugins {
 android {
     namespace = "com.m55.camera"
     compileSdk = 36
+    ndkVersion = "27.0.12077973"
 
     defaultConfig {
         applicationId = "com.m55.camera"
         minSdk = 34
         targetSdk = 36
-        versionCode = 3
-        versionName = "3.0.0-final"
+        versionCode = 4
+        versionName = "4.0.0"
+        ndk { abiFilters += "arm64-v8a" }
     }
 
     buildTypes {

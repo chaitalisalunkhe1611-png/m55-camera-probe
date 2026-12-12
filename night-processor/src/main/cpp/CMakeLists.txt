@@ -5,6 +5,8 @@ add_library(
     m55_night
     SHARED
     night_merger.cpp
+    portrait_filter.cpp
+    portrait_jni.cpp
 )
 
 target_compile_features(m55_night PRIVATE cxx_std_20)
@@ -13,4 +15,4 @@ target_compile_features(m55_night PRIVATE cxx_std_20)
 target_link_options(m55_night PRIVATE "-Wl,-z,max-page-size=16384")
 
 find_library(log-lib log)
-target_link_libraries(m55_night PRIVATE ${log-lib})
+target_link_libraries(m55_night PRIVATE ${log-lib} jnigraphics)

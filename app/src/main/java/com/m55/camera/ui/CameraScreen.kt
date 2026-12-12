@@ -2,8 +2,7 @@ package com.m55.camera.ui
 
 import android.content.Intent
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
-import android.net.Uri
+import android.util.Size
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import androidx.compose.foundation.Image
@@ -11,6 +10,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -22,16 +22,19 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -43,6 +46,8 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -51,9 +56,14 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.m55.camera.CameraViewModel
+import com.m55.camera.HudOverlayState
+import com.m55.camera.engine.CameraEngineState
 import com.m55.camera.engine.CameraLens
 import com.m55.camera.engine.CaptureFormat
 import com.m55.camera.engine.CaptureMode
+import com.m55.camera.engine.RecordingStage
+import com.m55.camera.engine.SavedMediaInfo
+import com.m55.camera.engine.ThermalGuardState
 import com.m55.camera.ui.theme.HudPill
 import com.m55.camera.ui.theme.NightCyan
 import com.m55.camera.ui.theme.ProAmber
@@ -61,466 +71,306 @@ import com.m55.camera.ui.theme.ProGreen
 import com.m55.camera.ui.theme.ProRed
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import java.util.Locale
 
 @Composable
 fun CameraScreen(
     viewModel: CameraViewModel,
     hasPermission: Boolean,
     onRequestPermission: () -> Unit,
+    onEnableMic: () -> Unit,
     onOpenSettings: () -> Unit,
 ) {
     if (!hasPermission) {
-        PermissionDeniedScreen(
-            onRequestPermission = onRequestPermission,
-            onOpenSettings = onOpenSettings,
-        )
+        PermissionDeniedScreen(onRequestPermission, onOpenSettings)
         return
     }
+    val state by viewModel.engineState.collectAsStateWithLifecycle()
+    val controls by viewModel.manualControls.collectAsStateWithLifecycle()
+    val hud by viewModel.hudState.collectAsStateWithLifecycle()
+    val mode = state.captureMode
+    var savingPreset by remember { mutableStateOf(false) }
+    if (savingPreset) SavePresetDialog(
+        onDismiss = { savingPreset = false },
+        onConfirm = { viewModel.saveCurrentAsPreset(it); savingPreset = false },
+    )
 
-    val engineState by viewModel.engineState.collectAsStateWithLifecycle()
-    val manualControls by viewModel.manualControls.collectAsStateWithLifecycle()
-    val hudState by viewModel.hudState.collectAsStateWithLifecycle()
-    val previewAnalysis by viewModel.previewAnalysis.collectAsStateWithLifecycle()
-    val presets by viewModel.presets.collectAsStateWithLifecycle()
-    val context = LocalContext.current
-
-    var showSavePresetDialog by remember { mutableStateOf(false) }
-    var thumbnailBitmap by remember { mutableStateOf<Bitmap?>(null) }
-    val lastUri = engineState.lastSavedMedia?.jpegUri
-    LaunchedEffect(lastUri) {
-        thumbnailBitmap = if (lastUri != null) {
-            withContext(Dispatchers.IO) { decodeThumbnail(context, lastUri) }
-        } else {
-            null
-        }
-    }
-
-    val isNightMode = engineState.captureMode == CaptureMode.NIGHT
-    val isAebMode = engineState.captureMode == CaptureMode.AEB
-    val effectiveNightFrames = minOf(engineState.nightFrameCount, engineState.thermalState.maxNightFrames)
-
-    if (showSavePresetDialog) {
-        SavePresetDialog(
-            onDismiss = { showSavePresetDialog = false },
-            onConfirm = { name ->
-                viewModel.saveCurrentAsPreset(name)
-                showSavePresetDialog = false
-            },
-        )
-    }
-
+    // 1080 px @ 450 dpi is only 384 dp. Reserve controls and insets *first*;
+    // the aspect-correct finder fits the remaining space even with both drawers open.
     Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(Color.Black),
+        Modifier.fillMaxSize().background(Color.Black).safeDrawingPadding(),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
-        // Top utility bar (horizontally scrollable so chips never clip on 1080px screens)
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .horizontalScroll(rememberScrollState())
-                .padding(horizontal = 10.dp, vertical = 8.dp),
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            when (engineState.captureMode) {
-                CaptureMode.NIGHT -> {
-                    HudToggleChip(
-                        label = "${effectiveNightFrames}F RAW",
-                        active = true,
-                        activeColor = if (engineState.thermalState.isThrottled) ProAmber else NightCyan,
-                        onClick = viewModel::toggleNightFrameCount,
-                    )
-                    HudToggleChip(
-                        label = if (engineState.localToneMappingEnabled) "LTM ON" else "FILMIC",
-                        active = engineState.localToneMappingEnabled,
-                        activeColor = NightCyan,
-                        onClick = viewModel::toggleLocalToneMapping,
-                    )
-                }
-                CaptureMode.AEB -> {
-                    HudToggleChip(
-                        label = "±2 EV 3F",
-                        active = true,
-                        activeColor = ProGreen,
-                        onClick = {},
-                    )
-                }
-                CaptureMode.PHOTO -> {
-                    HudToggleChip(
-                        label = engineState.captureFormat.label,
-                        active = engineState.captureFormat == CaptureFormat.RAW_AND_JPEG,
-                        onClick = viewModel::toggleCaptureFormat,
-                    )
-                }
-            }
-            HudToggleChip(
-                label = if (manualControls.aeAfLocked) "AE/AF L" else "LOCK",
-                active = manualControls.aeAfLocked,
-                onClick = viewModel::toggleAeAfLock,
-            )
-            HudToggleChip(
-                label = "HIST",
-                active = hudState.showHistogram,
-                activeColor = NightCyan,
-                onClick = viewModel::toggleHistogram,
-            )
-            HudToggleChip(
-                label = "PEAK",
-                active = hudState.showFocusPeaking,
-                activeColor = ProGreen,
-                onClick = viewModel::toggleFocusPeaking,
-            )
-            HudToggleChip(
-                label = "GRID",
-                active = hudState.showGrid,
-                onClick = viewModel::toggleGrid,
-            )
-            HudToggleChip(
-                label = "LVL",
-                active = hudState.showLevel,
-                onClick = viewModel::toggleLevel,
-            )
-            HudToggleChip(
-                label = "PRESETS",
-                active = hudState.showPresetsBar,
-                activeColor = ProAmber,
-                onClick = viewModel::togglePresetsBar,
-            )
+        if (mode.isVideo) VideoSettingsRow(state, viewModel, onEnableMic)
+        key(mode) { Tools(state, hud, controls.aeAfLocked, viewModel) }
+        if (hud.showPresetsBar && mode.hasManualControls && !mode.isVideo && !state.busy) {
+            val presets by viewModel.presets.collectAsStateWithLifecycle()
+            PresetsStrip(presets, viewModel::applyPreset, viewModel::deletePreset, { savingPreset = true })
         }
-
-        if (hudState.showPresetsBar) {
-            PresetsStrip(
-                presets = presets,
-                onApply = viewModel::applyPreset,
-                onDelete = viewModel::deletePreset,
-                onRequestSaveDialog = { showSavePresetDialog = true },
-            )
+        Box(Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) {
+            Viewfinder(state, hud, viewModel, onOpenSettings)
         }
+        if (mode.hasManualControls) {
+            ManualControlsPanel(
+                selectedTab = hud.selectedTab, controls = controls, capabilities = state.capabilities,
+                onSelectTab = viewModel::selectManualTab, onSetIso = viewModel::setIso,
+                onSetShutterNs = viewModel::setExposureTimeNs, onSetFocusDistance = viewModel::setFocusDistance,
+                onSetEvIndex = viewModel::setEvIndex, onSetWbMode = viewModel::setWhiteBalanceMode,
+                onSetWbKelvin = viewModel::setWhiteBalanceKelvin, onResetAll = viewModel::resetAllManual,
+                video = state.video.format?.quality?.takeIf { mode.isVideo },
+            )
+        } else if (mode == CaptureMode.PORTRAIT) {
+            ApertureSlider(state.portrait, !state.busy, viewModel)
+        }
+        ModeStrip(mode, !state.busy, viewModel::setCaptureMode)
+        ShutterRow(state, viewModel)
+    }
+}
 
-        // Live 4:3 Viewfinder (3:4 in portrait)
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .aspectRatio(3f / 4f)
-                .background(Color.Black)
-                .pointerInput(Unit) {
-                    detectTapGestures { offset ->
-                        if (size.width > 0 && size.height > 0) {
-                            viewModel.tapToFocus(
-                                normX = offset.x / size.width.toFloat(),
-                                normY = offset.y / size.height.toFloat(),
-                            )
-                        }
-                    }
-                },
+@Composable
+private fun Tools(state: CameraEngineState, hud: HudOverlayState, locked: Boolean, vm: CameraViewModel) {
+    Row(
+        Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 8.dp, vertical = 4.dp),
+        horizontalArrangement = Arrangement.spacedBy(5.dp, Alignment.CenterHorizontally),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        val mode = state.captureMode
+        when (mode) {
+            CaptureMode.PHOTO -> HudToggleChip(state.captureFormat.label, state.captureFormat == CaptureFormat.RAW_AND_JPEG,
+                vm::toggleCaptureFormat, enabled = !state.busy && state.capabilities?.rawSize != null)
+            CaptureMode.NIGHT -> {
+                val frames = minOf(state.nightFrameCount, state.thermalState.maxNightFrames)
+                HudToggleChip("${frames}F RAW", true, vm::toggleNightFrameCount, enabled = !state.busy,
+                    activeColor = if (state.thermalState.isThrottled) ProAmber else NightCyan)
+                HudToggleChip(if (state.localToneMappingEnabled) "LTM ON" else "FILMIC", state.localToneMappingEnabled,
+                    vm::toggleLocalToneMapping, activeColor = NightCyan, enabled = !state.busy)
+            }
+            CaptureMode.AEB -> Text("±2 EV · 3F", color = ProGreen, fontSize = 12.sp, fontFamily = FontFamily.Monospace)
+            CaptureMode.PORTRAIT -> HudToggleChip(if (state.portrait.saveOriginal) "+ ORIGINAL" else "JPG ONLY",
+                state.portrait.saveOriginal, vm::toggleOriginal, enabled = !state.busy)
+            CaptureMode.PRO_VIDEO -> BitrateChip(state, vm)
+            CaptureMode.VIDEO -> Unit
+        }
+        if (!mode.isVideo) {
+            val timer = state.timerSeconds
+            HudToggleChip(if (timer == 0) "TIMER" else "${timer}s", timer != 0, vm::cycleTimer, enabled = !state.busy)
+        }
+        if (mode.hasManualControls) HudToggleChip(if (locked) "AE/AF L" else "LOCK", locked, vm::toggleAeAfLock)
+        HudToggleChip("HIST", hud.showHistogram, vm::toggleHistogram, activeColor = NightCyan, enabled = state.analysisAvailable)
+        HudToggleChip("PEAK", hud.showFocusPeaking, vm::toggleFocusPeaking, activeColor = ProGreen, enabled = state.analysisAvailable)
+        HudToggleChip("ZEBRA", hud.showZebras, vm::toggleZebras, activeColor = ProRed, enabled = state.analysisAvailable)
+        HudToggleChip("GRID", hud.showGrid, vm::toggleGrid)
+        HudToggleChip("LVL", hud.showLevel, vm::toggleLevel)
+        if (mode.hasManualControls && !mode.isVideo) {
+            HudToggleChip("PRESETS", hud.showPresetsBar, vm::togglePresetsBar, enabled = !state.busy)
+        }
+    }
+}
+
+@Composable
+private fun Viewfinder(state: CameraEngineState, hud: HudOverlayState, vm: CameraViewModel, settings: () -> Unit) {
+    val size = state.previewSize
+    Box(
+        Modifier.aspectRatio(size.height.toFloat() / size.width)
+            .pointerInput(vm) {
+                detectTapGestures { p ->
+                    if (this.size.width > 0 && this.size.height > 0) vm.tapToFocus(p.x / this.size.width, p.y / this.size.height)
+                }
+            }
+            .pointerInput(vm, state.canZoom) {
+                if (state.canZoom) detectTransformGestures { _, _, zoom, _ -> if (zoom != 1f) vm.zoomBy(zoom) }
+            },
+    ) {
+        CameraSurface(size, vm)
+        if (hud.showFocusPeaking || hud.showZebras) AssistLayer(vm)
+        if (hud.showGrid) RuleOfThirdsGrid()
+        if (hud.showLevel) HorizonLevelOverlay(vm)
+        FocusReticleOverlay(state.focusReticle)
+        LiveReadout(state.thermalState, vm, Modifier.align(Alignment.TopCenter).padding(top = 6.dp))
+        if (hud.showHistogram) {
+            LumaHistogramOverlay(vm, Modifier.align(Alignment.TopEnd).padding(top = 40.dp, end = 6.dp))
+        }
+        if (state.video.active) {
+            RecordingReadout(state, vm, Modifier.align(Alignment.TopStart).padding(top = 40.dp, start = 6.dp))
+        }
+        val message = state.errorMessage ?: state.statusMessage
+        Column(
+            Modifier.align(Alignment.BottomCenter).padding(horizontal = 6.dp, vertical = 8.dp),
+            horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
-            val previewW = engineState.previewSize.width
-            val previewH = engineState.previewSize.height
-            AndroidView(
-                modifier = Modifier.fillMaxSize(),
-                factory = { ctx ->
-                    SurfaceView(ctx).apply {
-                        holder.setFixedSize(previewW, previewH)
-                        holder.addCallback(object : SurfaceHolder.Callback {
-                            override fun surfaceCreated(holder: SurfaceHolder) {
-                                viewModel.onSurfaceReady(holder.surface)
-                            }
-
-                            override fun surfaceChanged(
-                                holder: SurfaceHolder,
-                                format: Int,
-                                width: Int,
-                                height: Int,
-                            ) {
-                                viewModel.onSurfaceReady(holder.surface)
-                            }
-
-                            override fun surfaceDestroyed(holder: SurfaceHolder) {
-                                viewModel.onSurfaceDestroyed()
-                            }
-                        })
-                    }
-                },
-                update = { sv ->
-                    sv.holder.setFixedSize(previewW, previewH)
-                },
-            )
-
-            if (hudState.showFocusPeaking) {
-                FocusPeakingOverlay(bitmap = previewAnalysis.peakingBitmap)
+            if (state.zoom > 1f) {
+                Text(String.format(Locale.US, "%.1f×", state.zoom), color = ProAmber, fontSize = 13.sp,
+                    modifier = Modifier.background(HudPill, CircleShape).clickable { vm.zoomBy(1f / state.zoom) }.padding(8.dp))
             }
-            if (hudState.showGrid) {
-                RuleOfThirdsGrid()
+            if (state.captureMode.isVideo && state.thermalState.isThrottled) {
+                Text("Thermal guard · ${state.thermalState.statusLabel}", color = ProAmber, fontSize = 12.sp,
+                    modifier = Modifier.background(HudPill, RoundedCornerShape(5.dp)).padding(5.dp))
             }
-            if (hudState.showLevel) {
-                HorizonLevelOverlay(rollDegrees = hudState.rollDegrees)
-            }
-            FocusReticleOverlay(reticle = engineState.focusReticle)
-
-            TelemetryStrip(
-                telemetry = engineState.telemetry,
-                thermal = engineState.thermalState,
-                modifier = Modifier
-                    .align(Alignment.TopCenter)
-                    .padding(top = 8.dp),
-            )
-
-            if (hudState.showHistogram) {
-                LumaHistogramOverlay(
-                    bins = previewAnalysis.histogramBins,
-                    modifier = Modifier
-                        .align(Alignment.TopEnd)
-                        .padding(top = 38.dp, end = 8.dp),
-                )
-            }
-
-            val bannerText = engineState.errorMessage ?: engineState.statusMessage
-            if (bannerText != null) {
-                Text(
-                    text = bannerText,
-                    color = if (engineState.errorMessage != null) ProRed else Color.White,
-                    fontSize = 11.sp,
-                    fontFamily = FontFamily.Monospace,
-                    modifier = Modifier
-                        .align(Alignment.BottomCenter)
-                        .padding(bottom = 8.dp)
-                        .background(HudPill, RoundedCornerShape(6.dp))
-                        .padding(horizontal = 10.dp, vertical = 4.dp),
-                )
-            }
-
-            // Night Mode / AEB progress overlay
-            if (engineState.burstProgress.active) {
-                val accent = if (engineState.burstProgress.isAeb) ProGreen else NightCyan
-                Box(
-                    modifier = Modifier
-                        .align(Alignment.Center)
-                        .background(Color.Black.copy(alpha = 0.78f), RoundedCornerShape(10.dp))
-                        .border(1.dp, accent.copy(alpha = 0.7f), RoundedCornerShape(10.dp))
-                        .padding(horizontal = 16.dp, vertical = 12.dp),
-                ) {
-                    Text(
-                        text = engineState.burstProgress.phaseLabel,
-                        color = accent,
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.Bold,
-                        fontFamily = FontFamily.Monospace,
-                    )
-                }
-            } else if (engineState.isCapturing && engineState.longExposureMs >= 500L) {
-                Box(
-                    modifier = Modifier
-                        .align(Alignment.Center)
-                        .background(Color.Black.copy(alpha = 0.72f), RoundedCornerShape(10.dp))
-                        .padding(horizontal = 16.dp, vertical = 10.dp),
-                ) {
-                    Text(
-                        text = String.format(
-                            java.util.Locale.US,
-                            "Exposing %.1fs...",
-                            engineState.longExposureMs / 1000.0,
-                        ),
-                        color = ProAmber,
-                        fontSize = 14.sp,
-                        fontWeight = FontWeight.Bold,
-                        fontFamily = FontFamily.Monospace,
-                    )
-                }
+            if (message != null) {
+                val denied = message.startsWith("Microphone denied")
+                Text(if (denied) "$message · Settings" else message,
+                    color = if (state.errorMessage != null) ProRed else Color.White,
+                    fontSize = 11.sp, textAlign = TextAlign.Center, fontFamily = FontFamily.Monospace,
+                    modifier = Modifier.background(HudPill, RoundedCornerShape(6.dp))
+                        .clickable(enabled = denied || !state.ready) { if (denied) settings() else vm.retry() }
+                        .padding(horizontal = 8.dp, vertical = 5.dp))
             }
         }
-
-        Spacer(modifier = Modifier.weight(1f))
-
-        // Manual Pro Controls bar
-        ManualControlsPanel(
-            selectedTab = hudState.selectedTab,
-            controls = manualControls,
-            capabilities = engineState.capabilities,
-            onSelectTab = viewModel::selectManualTab,
-            onSetIso = viewModel::setIso,
-            onSetShutterNs = viewModel::setExposureTimeNs,
-            onSetFocusDistance = viewModel::setFocusDistance,
-            onSetEvIndex = viewModel::setEvIndex,
-            onSetWbMode = viewModel::setWhiteBalanceMode,
-            onSetWbKelvin = viewModel::setWhiteBalanceKelvin,
-            onResetAll = viewModel::resetAllManual,
-        )
-
-        // Mode Switcher Strip (PHOTO / NIGHT / AEB)
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(top = 6.dp),
-            horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.CenterHorizontally),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            HudToggleChip(
-                label = "PHOTO",
-                active = engineState.captureMode == CaptureMode.PHOTO,
-                activeColor = ProAmber,
-                onClick = { viewModel.setCaptureMode(CaptureMode.PHOTO) },
-            )
-            HudToggleChip(
-                label = "NIGHT",
-                active = engineState.captureMode == CaptureMode.NIGHT,
-                activeColor = NightCyan,
-                onClick = { viewModel.setCaptureMode(CaptureMode.NIGHT) },
-            )
-            HudToggleChip(
-                label = "AEB",
-                active = engineState.captureMode == CaptureMode.AEB,
-                activeColor = ProGreen,
-                onClick = { viewModel.setCaptureMode(CaptureMode.AEB) },
-            )
+        val progress = when {
+            state.countdown > 0 -> "${state.countdown}"
+            state.burstProgress.active -> state.burstProgress.phaseLabel
+            state.longExposureMs >= 500 -> String.format(Locale.US, "Exposing %.1fs…", state.longExposureMs / 1000f)
+            else -> null
         }
-
-        // Bottom shutter + thumbnail + lens switcher bar
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 24.dp, vertical = 12.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Box(
-                modifier = Modifier
-                    .size(54.dp)
-                    .clip(RoundedCornerShape(8.dp))
-                    .background(Color(0xFF1C1F24))
-                    .border(1.dp, Color.White.copy(alpha = 0.3f), RoundedCornerShape(8.dp))
-                    .clickable(enabled = lastUri != null) {
-                        if (lastUri != null) {
-                            val intent = Intent(Intent.ACTION_VIEW).apply {
-                                setDataAndType(lastUri, "image/jpeg")
-                                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                            }
-                            runCatching { context.startActivity(intent) }
-                        }
-                    },
-                contentAlignment = Alignment.Center,
-            ) {
-                val bmp = thumbnailBitmap
-                if (bmp != null) {
-                    Image(
-                        bitmap = bmp.asImageBitmap(),
-                        contentDescription = "Last photo",
-                        contentScale = ContentScale.Crop,
-                        modifier = Modifier.fillMaxSize(),
-                    )
-                } else {
-                    Text(
-                        text = "IMG",
-                        color = Color.Gray,
-                        fontSize = 10.sp,
-                        fontFamily = FontFamily.Monospace,
-                    )
-                }
-            }
-
-            val shutterRingColor = when {
-                isNightMode -> NightCyan
-                isAebMode -> ProGreen
-                else -> Color.White
-            }
-            val shutterFillColor = when {
-                isNightMode -> NightCyan
-                isAebMode -> ProGreen
-                engineState.captureFormat == CaptureFormat.RAW_AND_JPEG -> ProAmber
-                else -> Color.White
-            }
-            Box(
-                modifier = Modifier
-                    .size(74.dp)
-                    .clip(CircleShape)
-                    .border(3.5.dp, shutterRingColor, CircleShape)
-                    .clickable(enabled = engineState.isCameraOpen && !engineState.isCapturing) {
-                        viewModel.capturePhoto()
-                    },
-                contentAlignment = Alignment.Center,
-            ) {
-                if (engineState.isCapturing) {
-                    CircularProgressIndicator(
-                        color = shutterFillColor,
-                        strokeWidth = 3.dp,
-                        modifier = Modifier.size(40.dp),
-                    )
-                } else {
-                    Box(
-                        modifier = Modifier
-                            .size(58.dp)
-                            .clip(CircleShape)
-                            .background(shutterFillColor),
-                    )
-                }
-            }
-
-            Box(
-                modifier = Modifier
-                    .size(54.dp)
-                    .clip(CircleShape)
-                    .background(HudPill)
-                    .border(1.5.dp, ProAmber.copy(alpha = 0.7f), CircleShape)
-                    .clickable(enabled = !engineState.isCapturing) { viewModel.switchLens() },
-                contentAlignment = Alignment.Center,
-            ) {
-                Text(
-                    text = if (engineState.activeLens == CameraLens.MAIN) "1x" else "FRT",
-                    color = Color.White,
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.Bold,
-                    fontFamily = FontFamily.Monospace,
-                )
+        if (progress != null) {
+            Column(Modifier.align(Alignment.Center).background(Color.Black.copy(alpha = .8f), RoundedCornerShape(12.dp))
+                .padding(12.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                Text(progress, color = accent(state.captureMode),
+                    fontSize = if (state.countdown > 0) 32.sp else 13.sp, fontWeight = FontWeight.Bold)
+                if (state.canCancelCapture) HudToggleChip("CANCEL", false, vm::cancelCapture)
             }
         }
     }
 }
 
 @Composable
-private fun PermissionDeniedScreen(
-    onRequestPermission: () -> Unit,
-    onOpenSettings: () -> Unit,
-) {
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(Color.Black)
-            .padding(24.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.Center,
-    ) {
-        Text(
-            text = "Camera Permission Required",
-            color = Color.White,
-            fontSize = 20.sp,
-            fontWeight = FontWeight.Bold,
-        )
-        Spacer(modifier = Modifier.height(10.dp))
-        Text(
-            text = "M55 Camera needs direct Camera2 access to capture 12.5MP JPEG, RAW DNG, Night Burst, and AEB photos.",
-            color = Color.LightGray,
-            fontSize = 14.sp,
-            textAlign = TextAlign.Center,
-        )
-        Spacer(modifier = Modifier.height(20.dp))
-        Button(onClick = onRequestPermission) {
-            Text("Grant Camera Permission")
+private fun LiveReadout(thermal: ThermalGuardState, vm: CameraViewModel, modifier: Modifier) {
+    val telemetry by vm.telemetry.collectAsStateWithLifecycle()
+    TelemetryStrip(telemetry, thermal, modifier)
+}
+
+@Composable
+private fun CameraSurface(preview: Size, vm: CameraViewModel) {
+    AndroidView(
+        modifier = Modifier.fillMaxSize(),
+        factory = { context ->
+            SurfaceView(context).apply {
+                holder.addCallback(object : SurfaceHolder.Callback {
+                    private var owner = Any()
+                    override fun surfaceCreated(holder: SurfaceHolder) { owner = Any() }
+                    override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
+                        vm.onSurfaceReady(owner, holder.surface, width, height)
+                    }
+                    override fun surfaceDestroyed(holder: SurfaceHolder) = vm.onSurfaceDestroyed(owner)
+                })
+            }
+        },
+        update = { view ->
+            if (view.tag != preview) {
+                view.tag = preview
+                view.holder.setFixedSize(preview.width, preview.height)
+            }
+        },
+    )
+}
+
+private fun accent(mode: CaptureMode) = when (mode) {
+    CaptureMode.NIGHT -> NightCyan
+    CaptureMode.AEB -> ProGreen
+    CaptureMode.VIDEO, CaptureMode.PRO_VIDEO -> ProRed
+    else -> ProAmber
+}
+
+@Composable
+private fun ModeStrip(mode: CaptureMode, enabled: Boolean, onMode: (CaptureMode) -> Unit) {
+    Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 6.dp),
+        horizontalArrangement = Arrangement.spacedBy(2.dp, Alignment.CenterHorizontally)) {
+        CaptureMode.entries.forEach { option ->
+            val active = mode == option
+            val color = if (active) accent(option) else if (enabled) Color.LightGray else Color.Gray
+            Column(
+                Modifier.clickable(enabled = enabled) { onMode(option) }.padding(horizontal = 7.dp, vertical = 8.dp),
+                horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                Text(option.label, color = color, fontSize = 11.sp, fontWeight = FontWeight.Bold,
+                    fontFamily = FontFamily.Monospace, maxLines = 1)
+                Box(Modifier.size(16.dp, 2.dp).background(if (active) color else Color.Transparent, CircleShape))
+            }
         }
-        Spacer(modifier = Modifier.height(10.dp))
-        HudToggleChip(
-            label = "Open App Settings",
-            active = false,
-            onClick = onOpenSettings,
-        )
     }
 }
 
-private fun decodeThumbnail(context: android.content.Context, uri: Uri): Bitmap? {
-    return runCatching {
-        val opts = BitmapFactory.Options().apply { inSampleSize = 16 }
-        context.contentResolver.openInputStream(uri)?.use { input ->
-            BitmapFactory.decodeStream(input, null, opts)
+@Composable
+private fun ShutterRow(state: CameraEngineState, vm: CameraViewModel) {
+    val mode = state.captureMode
+    val active = state.video.active
+    val accent = accent(mode)
+    val canShoot = state.ready && !state.busy && (!mode.isVideo || state.video.format != null)
+    val enabled = active || state.countdown > 0 || canShoot
+    val action = when {
+        active -> "Stop recording"
+        state.countdown > 0 -> "Cancel timer"
+        mode.isVideo -> "Start recording"
+        else -> "Take ${mode.label} photo"
+    }
+    Row(Modifier.fillMaxWidth().padding(horizontal = 25.dp, vertical = 6.dp),
+        horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+        GalleryThumbnail(state.lastSavedMedia, !state.busy)
+        Box(
+            Modifier.size(74.dp).clip(CircleShape).border(3.dp, if (enabled) Color.White else Color.DarkGray, CircleShape)
+                .semantics { contentDescription = action }.clickable(enabled = enabled, onClick = vm::shutter),
+            contentAlignment = Alignment.Center,
+        ) {
+            when {
+                active -> Box(Modifier.size(31.dp).background(ProRed, RoundedCornerShape(6.dp)))
+                state.countdown > 0 -> Text("CANCEL", color = ProAmber, fontSize = 12.sp)
+                state.busy -> CircularProgressIndicator(Modifier.size(40.dp), color = accent, strokeWidth = 3.dp)
+                else -> Box(Modifier.size(58.dp).background(if (enabled) accent else Color.DarkGray, CircleShape))
+            }
         }
-    }.getOrNull()
+        Box(
+            Modifier.size(54.dp).clip(CircleShape).background(HudPill).border(1.dp, accent, CircleShape)
+                .semantics { contentDescription = if (active) "Pause or resume recording" else "Switch lens" }
+                .clickable(enabled = active || !state.busy) { if (active) vm.pauseOrResume() else vm.switchLens() },
+            contentAlignment = Alignment.Center,
+        ) {
+            val label = when {
+                state.video.stage == RecordingStage.PAUSED -> "RESUME"
+                active -> "PAUSE"
+                state.activeLens == CameraLens.MAIN -> "REAR"
+                else -> "FRONT"
+            }
+            Text(label, color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace)
+        }
+    }
+}
+
+@Composable
+private fun GalleryThumbnail(media: SavedMediaInfo?, enabled: Boolean) {
+    val context = LocalContext.current
+    var bitmap by remember(media?.uri) { mutableStateOf<Bitmap?>(null) }
+    LaunchedEffect(media?.uri) {
+        if (media != null) bitmap = withContext(Dispatchers.IO) {
+            runCatching { context.contentResolver.loadThumbnail(media.uri, Size(160, 160), null) }.getOrNull()
+        }
+    }
+    Box(Modifier.size(54.dp).clip(RoundedCornerShape(10.dp)).background(HudPill)
+        .clickable(enabled = enabled && media != null) {
+            if (media != null) {
+                val intent = Intent(Intent.ACTION_VIEW).setDataAndType(media.uri, media.mimeType)
+                    .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                runCatching { context.startActivity(intent) }
+            }
+        }, contentAlignment = Alignment.Center) {
+        val thumbnail = bitmap
+        if (thumbnail != null) {
+            Image(thumbnail.asImageBitmap(), "Last capture", Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
+        } else Text("LAST", color = Color.LightGray, fontSize = 11.sp)
+        if (media?.mimeType == "video/mp4") Text("▶", color = Color.White, fontSize = 20.sp)
+    }
+}
+
+@Composable
+private fun PermissionDeniedScreen(onRequestPermission: () -> Unit, onOpenSettings: () -> Unit) {
+    Column(Modifier.fillMaxSize().background(Color.Black).safeDrawingPadding().verticalScroll(rememberScrollState()).padding(24.dp),
+        horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
+        Text("Camera access required", color = Color.White, fontSize = 20.sp, fontWeight = FontWeight.Bold)
+        Spacer(Modifier.height(12.dp))
+        Text("Allow camera access to take photos and record video. The microphone is optional and off until you enable it.",
+            color = Color.LightGray, fontSize = 14.sp, textAlign = TextAlign.Center)
+        Spacer(Modifier.height(20.dp))
+        Button(onClick = onRequestPermission) { Text("Allow camera") }
+        Spacer(Modifier.height(10.dp))
+        HudToggleChip("Open app settings", false, onOpenSettings)
+    }
 }

@@ -27,6 +27,7 @@ import androidx.compose.ui.unit.sp
 import com.m55.camera.ManualTab
 import com.m55.camera.engine.LensCapabilities
 import com.m55.camera.engine.ManualControlsState
+import com.m55.camera.engine.VideoQuality
 import com.m55.camera.engine.WhiteBalanceMode
 import com.m55.camera.ui.theme.HudSurface
 import com.m55.camera.ui.theme.ProAmber
@@ -48,6 +49,7 @@ fun ManualControlsPanel(
     onSetWbMode: (WhiteBalanceMode) -> Unit,
     onSetWbKelvin: (Int) -> Unit,
     onResetAll: () -> Unit,
+    video: VideoQuality? = null,
     modifier: Modifier = Modifier,
 ) {
     Column(
@@ -61,6 +63,7 @@ fun ManualControlsPanel(
                 tab = selectedTab,
                 controls = controls,
                 caps = capabilities,
+                video = video,
                 onSetIso = onSetIso,
                 onSetShutterNs = onSetShutterNs,
                 onSetFocusDistance = onSetFocusDistance,
@@ -72,7 +75,7 @@ fun ManualControlsPanel(
         }
 
         Row(
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically,
         ) {
@@ -179,6 +182,7 @@ private fun ManualSliderDrawer(
     tab: ManualTab,
     controls: ManualControlsState,
     caps: LensCapabilities,
+    video: VideoQuality?,
     onSetIso: (Int?) -> Unit,
     onSetShutterNs: (Long?) -> Unit,
     onSetFocusDistance: (Float?) -> Unit,
@@ -219,15 +223,15 @@ private fun ManualSliderDrawer(
 
             ManualTab.SHUTTER -> {
                 val minExp = caps.exposureTimeRangeNs.lower.coerceAtLeast(20_000L)
-                val maxExp = caps.exposureTimeRangeNs.upper.coerceAtLeast(minExp + 1L)
+                val maxExp = (video?.frameNs ?: caps.exposureTimeRangeNs.upper).coerceAtLeast(minExp + 1L)
                 val currentExp = controls.exposureTimeNs ?: 16_666_666L.coerceIn(minExp, maxExp)
                 val sliderPos = logToFraction(
                     currentExp.toDouble(),
                     minExp.toDouble(),
                     maxExp.toDouble(),
                 )
-                val shutterPresets = listOf(
-                    "AUTO" to null,
+                val quick = if (video != null) listOf("180° · 1/${video.fps * 2}" to video.halfShutterNs) else emptyList()
+                val shutterPresets = (listOf("AUTO" to null) + quick + listOf(
                     "1/1000" to 1_000_000L,
                     "1/250" to 4_000_000L,
                     "1/60" to 16_666_666L,
@@ -236,7 +240,7 @@ private fun ManualSliderDrawer(
                     "1s" to 1_000_000_000L,
                     "4s" to 4_000_000_000L,
                     "6s" to 6_000_000_000L,
-                ).filter { (_, ns) -> ns == null || ns in minExp..maxExp }
+                )).filter { (_, ns) -> ns == null || ns in minExp..maxExp }.distinctBy { it.second }
 
                 PresetRow(
                     presets = shutterPresets,

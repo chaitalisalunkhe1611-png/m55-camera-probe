@@ -1,7 +1,10 @@
 package com.m55.camera
 
 import android.content.Context
+import android.graphics.Bitmap
 import android.view.Surface
+import com.m55.camera.engine.AnalysisFlags
+import com.m55.camera.engine.VideoQuality
 import com.m55.camera.engine.CameraController
 import com.m55.camera.engine.CameraEngineState
 import com.m55.camera.engine.CaptureMode
@@ -28,7 +31,7 @@ data class HudOverlayState(
     val showFocusPeaking: Boolean = false,
     val showPresetsBar: Boolean = false,
     val selectedTab: ManualTab? = null,
-    val rollDegrees: Float = 0f,
+    val showZebras: Boolean = false,
 )
 
 class CameraViewModel(appContext: Context) {
@@ -38,6 +41,12 @@ class CameraViewModel(appContext: Context) {
     val engineState: StateFlow<CameraEngineState> = controller.engineState
     val manualControls: StateFlow<ManualControlsState> = controller.manualControls
     val previewAnalysis: StateFlow<PreviewAnalysisState> = controller.previewAnalysis
+
+    val telemetry = controller.telemetry
+    val recordingMeter = controller.recordingMeter
+    private val roll = MutableStateFlow(0f)
+    val rollDegrees = roll.asStateFlow()
+    fun copyMaskTo(bitmap: Bitmap) = controller.copyMaskTo(bitmap)
 
     private val _hudState = MutableStateFlow(HudOverlayState())
     val hudState: StateFlow<HudOverlayState> = _hudState.asStateFlow()
@@ -51,21 +60,38 @@ class CameraViewModel(appContext: Context) {
 
     fun onDestroy() = controller.release()
 
-    fun onSurfaceReady(surface: Surface) = controller.onPreviewSurfaceReady(surface)
+    fun onSurfaceReady(owner: Any, surface: Surface, width: Int, height: Int) =
+        controller.onPreviewSurfaceReady(owner, surface, width, height)
 
-    fun onSurfaceDestroyed() = controller.onPreviewSurfaceDestroyed()
+    fun onSurfaceDestroyed(owner: Any) = controller.onPreviewSurfaceDestroyed(owner)
 
     fun onDeviceOrientationChanged(degrees: Int) = controller.updateDeviceOrientation(degrees)
 
     fun onRollDegreesChanged(rollDeg: Float) {
-        _hudState.update { it.copy(rollDegrees = rollDeg) }
+        if (rollDeg.isFinite()) roll.value = rollDeg
     }
 
-    fun capturePhoto() = controller.capturePhoto()
+    fun shutter() = controller.shutter()
+    fun cancelCapture() = controller.cancelCapture()
+    fun retry() = controller.retry()
+    fun zoomBy(factor: Float) = controller.zoomBy(factor)
+    fun cycleTimer() = controller.cycleTimer()
+    fun setVideoQuality(quality: VideoQuality) = controller.setVideoQuality(quality)
+    fun toggleCodec() = controller.toggleCodec()
+    fun toggleEis() = controller.toggleEis()
+    fun toggleTorch() = controller.toggleTorch()
+    fun cycleBitrate() = controller.cycleBitrate()
+    fun microphone(enabled: Boolean, denied: Boolean = false) = controller.microphone(enabled, denied)
+    fun pauseOrResume() = controller.pauseOrResume()
+    fun setAperture(f: Float) = controller.setAperture(f)
+    fun toggleOriginal() = controller.toggleOriginal()
 
     fun switchLens() = controller.switchLens()
 
-    fun setCaptureMode(mode: CaptureMode) = controller.setCaptureMode(mode)
+    fun setCaptureMode(mode: CaptureMode) {
+        _hudState.update { it.copy(showPresetsBar = false, selectedTab = null) }
+        controller.setCaptureMode(mode)
+    }
 
     fun toggleNightFrameCount() = controller.toggleNightFrameCount()
 
@@ -85,17 +111,15 @@ class CameraViewModel(appContext: Context) {
         _hudState.update { it.copy(showLevel = !it.showLevel) }
     }
 
-    fun toggleHistogram() {
-        val next = !_hudState.value.showHistogram
-        _hudState.update { it.copy(showHistogram = next) }
-        controller.setAnalysisFlags(next, _hudState.value.showFocusPeaking)
+    private fun updateAnalysis(transform: (HudOverlayState) -> HudOverlayState) {
+        _hudState.update(transform)
+        val hud = _hudState.value
+        controller.setAnalysisFlags(AnalysisFlags(hud.showHistogram, hud.showFocusPeaking, hud.showZebras))
     }
 
-    fun toggleFocusPeaking() {
-        val next = !_hudState.value.showFocusPeaking
-        _hudState.update { it.copy(showFocusPeaking = next) }
-        controller.setAnalysisFlags(_hudState.value.showHistogram, next)
-    }
+    fun toggleHistogram() = updateAnalysis { it.copy(showHistogram = !it.showHistogram) }
+    fun toggleFocusPeaking() = updateAnalysis { it.copy(showFocusPeaking = !it.showFocusPeaking) }
+    fun toggleZebras() = updateAnalysis { it.copy(showZebras = !it.showZebras) }
 
     fun togglePresetsBar() {
         _hudState.update { it.copy(showPresetsBar = !it.showPresetsBar) }

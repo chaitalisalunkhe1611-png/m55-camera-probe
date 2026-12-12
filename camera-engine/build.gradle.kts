@@ -24,6 +24,10 @@ android {
 dependencies {
     implementation(project(":night-processor"))
     implementation("androidx.core:core-ktx:1.17.0")
+    implementation("com.google.mlkit:segmentation-selfie:16.0.0-beta6") {
+        exclude(group = "androidx.camera")
+    }
+    testImplementation("junit:junit:4.13.2")
     implementation("androidx.exifinterface:exifinterface:1.4.2")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.2")
 }

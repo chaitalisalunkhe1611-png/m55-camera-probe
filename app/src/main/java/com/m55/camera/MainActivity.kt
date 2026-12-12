@@ -11,6 +11,7 @@ import android.hardware.SensorManager
 import android.net.Uri
 import android.os.Bundle
 import android.provider.Settings
+import android.view.KeyEvent
 import android.view.OrientationEventListener
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
@@ -30,6 +31,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
     private lateinit var viewModel: CameraViewModel
     private val hasCameraPermission = mutableStateOf(false)
 
+    private var resumed = false
     private var orientationListener: OrientationEventListener? = null
     private var sensorManager: SensorManager? = null
     private var accelerometer: Sensor? = null
@@ -39,9 +41,13 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         ActivityResultContracts.RequestPermission(),
     ) { granted ->
         hasCameraPermission.value = granted
-        if (granted) {
-            viewModel.onResumeWithPermission()
-        }
+        if (resumed && granted) viewModel.onResumeWithPermission()
+        if (!granted) viewModel.onPause()
+    }
+
+    private val microphoneLauncher = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        // A permission dialog can pause the Activity. Never auto-start a clip in its callback.
+        viewModel.microphone(granted, denied = !granted)
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -71,24 +77,29 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                     onRequestPermission = {
                         permissionLauncher.launch(Manifest.permission.CAMERA)
                     },
+                    onEnableMic = {
+                        if (hasMicPermission()) viewModel.microphone(true)
+                        else microphoneLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                    },
                     onOpenSettings = {
                         val intent = Intent(
                             Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
                             Uri.fromParts("package", packageName, null),
                         )
-                        startActivity(intent)
+                        runCatching { startActivity(intent) }
                     },
                 )
             }
         }
 
-        if (!hasCameraPermission.value) {
+        if (!hasCameraPermission.value && savedInstanceState == null) {
             permissionLauncher.launch(Manifest.permission.CAMERA)
         }
     }
 
     override fun onResume() {
         super.onResume()
+        resumed = true
         hideSystemBars()
         hasCameraPermission.value = isCameraPermissionGranted()
         orientationListener?.enable()
@@ -96,11 +107,13 @@ class MainActivity : ComponentActivity(), SensorEventListener {
             sensorManager?.registerListener(this, it, SensorManager.SENSOR_DELAY_UI)
         }
         if (hasCameraPermission.value) {
+            if (!hasMicPermission() && viewModel.engineState.value.video.microphone) viewModel.microphone(false, denied = true)
             viewModel.onResumeWithPermission()
-        }
+        } else viewModel.onPause()
     }
 
     override fun onPause() {
+        resumed = false
         viewModel.onPause()
         orientationListener?.disable()
         sensorManager?.unregisterListener(this)
@@ -111,6 +124,20 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         viewModel.onDestroy()
         super.onDestroy()
     }
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (resumed && hasCameraPermission.value && hasWindowFocus() &&
+            (event.keyCode == KeyEvent.KEYCODE_VOLUME_UP || event.keyCode == KeyEvent.KEYCODE_VOLUME_DOWN)
+        ) {
+            if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) viewModel.shutter()
+            return true
+        }
+        return super.dispatchKeyEvent(event)
+    }
+
+    private fun hasMicPermission() = ContextCompat.checkSelfPermission(
+        this, Manifest.permission.RECORD_AUDIO,
+    ) == PackageManager.PERMISSION_GRANTED
 
     override fun onSensorChanged(event: SensorEvent) {
         if (event.sensor.type != Sensor.TYPE_ACCELEROMETER) return
@@ -131,7 +158,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
     }
 
     private fun hideSystemBars() {
-        WindowCompat.setDecorFitsSystemWindows(window, true)
+        WindowCompat.setDecorFitsSystemWindows(window, false)
         val controller = WindowInsetsControllerCompat(window, window.decorView)
         controller.systemBarsBehavior =
             WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE

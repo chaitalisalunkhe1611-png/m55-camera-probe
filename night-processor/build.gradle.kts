@@ -17,13 +17,15 @@ android {
 
         externalNativeBuild {
             cmake {
-                cppFlags += listOf("-std=c++20", "-O3", "-fno-exceptions", "-fno-rtti")
+                arguments += "-DANDROID_STL=c++_static"
+                cppFlags += listOf("-std=c++20", "-O3", "-fexceptions", "-fno-rtti")
             }
         }
     }
 
     externalNativeBuild {
         cmake {
+            version = "3.22.1"
             path = file("src/main/cpp/CMakeLists.txt")
         }
     }

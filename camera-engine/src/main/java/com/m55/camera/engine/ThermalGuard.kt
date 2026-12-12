@@ -6,105 +6,59 @@ import android.content.IntentFilter
 import android.os.BatteryManager
 import android.os.PowerManager
 import android.util.Log
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asStateFlow
+import java.util.concurrent.Executor
 
+/** Battery thresholds are conservative app policy, not Samsung thermal limits. */
 data class ThermalGuardState(
     val thermalStatus: Int = PowerManager.THERMAL_STATUS_NONE,
-    val statusLabel: String = "COOL",
-    val isThrottled: Boolean = false,
-    val burstBlocked: Boolean = false,
-    val maxNightFrames: Int = 8,
     val batteryTempC: Float = 0f,
     val batteryPercent: Int = 100,
-)
-
-/**
- * Monitors Android PowerManager thermal status + battery temperature on SM-M556B.
- * Automatically throttles Night Mode bursts to 4 frames at >= THERMAL_STATUS_MODERATE.
- */
-class ThermalGuard(private val appContext: Context) {
-
-    private val powerManager = appContext.getSystemService(Context.POWER_SERVICE) as PowerManager
-    private val _state = MutableStateFlow(readSnapshot(powerManager.currentThermalStatus))
-    val state: StateFlow<ThermalGuardState> = _state.asStateFlow()
-
-    private val listener = PowerManager.OnThermalStatusChangedListener { status ->
-        val snap = readSnapshot(status)
-        _state.value = snap
-        Log.i(
-            DeviceProfile.LOG_TAG,
-            "Thermal status=${snap.statusLabel} ($status), maxNight=${snap.maxNightFrames}, " +
-                "bat=${snap.batteryTempC}C (${snap.batteryPercent}%)",
-        )
+) {
+    val isThrottled get() = thermalStatus >= PowerManager.THERMAL_STATUS_MODERATE || batteryTempC >= 41f
+    val burstBlocked get() = thermalStatus >= PowerManager.THERMAL_STATUS_CRITICAL || batteryTempC >= 45f
+    val maxNightFrames get() = if (isThrottled) 4 else 8
+    val statusLabel get() = when {
+        burstBlocked -> "CRITICAL"
+        thermalStatus >= PowerManager.THERMAL_STATUS_SEVERE || batteryTempC >= 43f -> "HOT"
+        isThrottled || batteryTempC >= 39f -> "WARM"
+        else -> "COOL"
     }
 
-    @Volatile
-    private var registered = false
+    fun blocksVideo(quality: VideoQuality): Boolean = burstBlocked ||
+        (quality.width >= 3840 && (thermalStatus >= PowerManager.THERMAL_STATUS_SEVERE || batteryTempC >= 43f))
+}
 
-    fun start() {
+/** Registration, refresh and notifications all run on the camera queue. */
+internal class ThermalGuard(private val context: Context, private val onChange: (ThermalGuardState) -> Unit) {
+    private val power = context.getSystemService(Context.POWER_SERVICE) as PowerManager
+    private var registered = false
+    private val listener = PowerManager.OnThermalStatusChangedListener { status ->
+        if (registered) onChange(read(status))
+    }
+
+    fun start(executor: Executor) {
         if (registered) return
-        registered = true
-        _state.value = readSnapshot(powerManager.currentThermalStatus)
         runCatching {
-            powerManager.addThermalStatusListener(appContext.mainExecutor, listener)
-        }
+            power.addThermalStatusListener(executor, listener)
+            registered = true
+        }.onFailure { Log.w(DeviceProfile.LOG_TAG, "Thermal listener unavailable; polling", it) }
     }
 
     fun stop() {
         if (!registered) return
         registered = false
-        runCatching {
-            powerManager.removeThermalStatusListener(listener)
-        }
+        runCatching { power.removeThermalStatusListener(listener) }
     }
 
-    fun refresh(): ThermalGuardState {
-        val snap = readSnapshot(powerManager.currentThermalStatus)
-        _state.value = snap
-        return snap
+    fun refresh() = read(runCatching { power.currentThermalStatus }.getOrDefault(PowerManager.THERMAL_STATUS_NONE))
+
+    private fun read(status: Int): ThermalGuardState {
+        val battery = runCatching {
+            context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+        }.getOrNull()
+        val temp = battery?.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, 0) ?: 0
+        val level = battery?.getIntExtra(BatteryManager.EXTRA_LEVEL, 100) ?: 100
+        val scale = battery?.getIntExtra(BatteryManager.EXTRA_SCALE, 100) ?: 100
+        return ThermalGuardState(status, temp / 10f, (level * 100 / scale.coerceAtLeast(1)).coerceIn(0, 100))
     }
-
-    private fun readSnapshot(status: Int): ThermalGuardState {
-        var tempC = 0f
-        var pct = 100
-        runCatching {
-            val intent = appContext.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
-            if (intent != null) {
-                val rawTemp = intent.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, 0)
-                tempC = rawTemp / 10f
-                val level = intent.getIntExtra(BatteryManager.EXTRA_LEVEL, -1)
-                val scale = intent.getIntExtra(BatteryManager.EXTRA_SCALE, 100)
-                if (level >= 0 && scale > 0) {
-                    pct = (level * 100) / scale
-                }
-            }
-        }
-
-        val (label, throttled, blocked, maxFrames) = when {
-            status >= PowerManager.THERMAL_STATUS_CRITICAL -> Quad("CRITICAL", true, true, 4)
-            status == PowerManager.THERMAL_STATUS_SEVERE -> Quad("HOT 4F", true, false, 4)
-            status == PowerManager.THERMAL_STATUS_MODERATE -> Quad("WARM 4F", true, false, 4)
-            status == PowerManager.THERMAL_STATUS_LIGHT -> Quad("LIGHT", false, false, 8)
-            else -> Quad("COOL", false, false, 8)
-        }
-
-        return ThermalGuardState(
-            thermalStatus = status,
-            statusLabel = label,
-            isThrottled = throttled,
-            burstBlocked = blocked,
-            maxNightFrames = maxFrames,
-            batteryTempC = tempC,
-            batteryPercent = pct,
-        )
-    }
-
-    private data class Quad(
-        val label: String,
-        val throttled: Boolean,
-        val blocked: Boolean,
-        val maxFrames: Int,
-    )
 }

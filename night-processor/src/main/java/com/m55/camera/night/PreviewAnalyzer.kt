@@ -4,65 +4,39 @@ import android.graphics.Bitmap
 import android.media.Image
 import java.nio.ByteBuffer
 
-/**
- * Zero-allocation native Y-plane analyzer for real-time 64-bin Luma Histogram
- * and portrait-oriented Sobel Focus Peaking overlay.
- */
+/** The reader thread owns the source image. UI copies a small mask only during draw. */
 class PreviewAnalyzer {
-
-    data class AnalysisResult(
-        val histogramBins: FloatArray?,
-        val peakingBitmap: Bitmap?,
-    )
-
-    private val histScratch = FloatArray(64)
-    private val peakRgbaBuffer: ByteBuffer = ByteBuffer.allocateDirect(PEAK_W * PEAK_H * 4)
+    private val histogram = FloatArray(64)
+    private val rgba = ByteBuffer.allocateDirect(WIDTH * HEIGHT * 4)
+    private var maskValid = false
 
     @Synchronized
-    fun analyzeAndClose(
+    fun analyze(
         image: Image,
         sensorOrientation: Int,
         isFront: Boolean,
         computeHistogram: Boolean,
         computePeaking: Boolean,
-        peakingThreshold: Int = 96,
-    ): AnalysisResult? {
-        return try {
-            if (!computeHistogram && !computePeaking) return null
-            val yPlane = image.planes[0]
-            peakRgbaBuffer.clear()
+        computeZebras: Boolean,
+    ): FloatArray? {
+        val plane = image.planes[0]
+        val mask = computePeaking || computeZebras
+        maskValid = false
+        val ok = nativeAnalyzeYPlane(
+            plane.buffer.slice(), image.width, image.height, plane.rowStride, plane.pixelStride,
+            sensorOrientation, isFront, computeHistogram, computePeaking, computeZebras, 96,
+            histogram, if (mask) rgba else null, WIDTH, HEIGHT,
+        )
+        maskValid = ok && mask
+        return if (ok && computeHistogram) histogram.copyOf() else null
+    }
 
-            val ok = nativeAnalyzeYPlane(
-                yDirectBuffer = yPlane.buffer,
-                width = image.width,
-                height = image.height,
-                rowStride = yPlane.rowStride,
-                pixelStride = yPlane.pixelStride,
-                sensorOrientation = sensorOrientation,
-                isFront = isFront,
-                computeHistogram = computeHistogram,
-                computePeaking = computePeaking,
-                peakingThreshold = peakingThreshold,
-                outHist64 = histScratch,
-                outPeakRgbaBuffer = if (computePeaking) peakRgbaBuffer else null,
-                peakW = PEAK_W,
-                peakH = PEAK_H,
-            )
-            if (!ok) return null
-
-            val histCopy = if (computeHistogram) histScratch.copyOf() else null
-            val peakBmp = if (computePeaking) {
-                peakRgbaBuffer.rewind()
-                Bitmap.createBitmap(PEAK_W, PEAK_H, Bitmap.Config.ARGB_8888).apply {
-                    copyPixelsFromBuffer(peakRgbaBuffer)
-                }
-            } else {
-                null
-            }
-            AnalysisResult(histogramBins = histCopy, peakingBitmap = peakBmp)
-        } finally {
-            image.close()
-        }
+    @Synchronized
+    fun copyMaskTo(bitmap: Bitmap): Boolean {
+        if (!maskValid || bitmap.width != WIDTH || bitmap.height != HEIGHT) return false
+        rgba.rewind()
+        bitmap.copyPixelsFromBuffer(rgba)
+        return true
     }
 
     private external fun nativeAnalyzeYPlane(
@@ -75,6 +49,7 @@ class PreviewAnalyzer {
         isFront: Boolean,
         computeHistogram: Boolean,
         computePeaking: Boolean,
+        computeZebras: Boolean,
         peakingThreshold: Int,
         outHist64: FloatArray,
         outPeakRgbaBuffer: ByteBuffer?,
@@ -83,11 +58,8 @@ class PreviewAnalyzer {
     ): Boolean
 
     companion object {
-        const val PEAK_W = 120
-        const val PEAK_H = 160
-
-        init {
-            System.loadLibrary("m55_night")
-        }
+        const val WIDTH = 120
+        const val HEIGHT = 160
+        init { System.loadLibrary("m55_night") }
     }
 }

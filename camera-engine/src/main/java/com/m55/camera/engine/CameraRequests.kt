@@ -1,0 +1,176 @@
+package com.m55.camera.engine
+
+import android.graphics.Rect
+import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraMetadata as Meta
+import android.hardware.camera2.CaptureRequest
+import android.hardware.camera2.CaptureResult
+import android.hardware.camera2.TotalCaptureResult
+import android.hardware.camera2.params.ColorSpaceTransform
+import android.hardware.camera2.params.MeteringRectangle
+import android.util.Range
+import android.util.Size
+import kotlin.math.roundToInt
+
+internal fun imageOrientation(sensor: Int, physical: Int, front: Boolean): Int {
+    val snapped = ((physical + 45) / 90 * 90) % 360
+    return (sensor + (if (front) -snapped else snapped) + 360) % 360
+}
+
+internal fun ManualControlsState.limited(caps: LensCapabilities, mode: CaptureMode, quality: VideoQuality?): ManualControlsState {
+    if (!mode.hasManualControls) return ManualControlsState()
+    val maxNs = if (mode.isVideo && quality != null) quality.frameNs else caps.exposureTimeRangeNs.upper
+    return copy(
+        iso = iso?.let { caps.isoRange.clamp(it) },
+        exposureTimeNs = exposureTimeNs?.let { caps.exposureTimeRangeNs.clamp(it).coerceAtMost(maxNs) },
+        focusDistance = focusDistance?.takeIf { it.isFinite() && caps.hasAutoFocus }?.coerceIn(0f, caps.minFocusDistance),
+        evIndex = caps.evRange.clamp(evIndex),
+        wbKelvin = wbKelvin.coerceIn(2500, 8500),
+    )
+}
+
+internal data class Exposure(val iso: Int, val ns: Long)
+
+/** Request state is local to one device. Never reuse a previous lens's meter readings or regions. */
+internal class CameraRequests(val caps: LensCapabilities, val chars: CameraCharacteristics) {
+    private var meteredIso = 200
+    private var meteredNs = 16_666_666L
+    private var meteredFocus = 0f
+    private var lockedFocus: Float? = null
+    private var autoTransform: ColorSpaceTransform? = null
+    private var region: MeteringRectangle? = null
+
+    fun clearRegion() { region = null }
+    fun lockFocus(lock: Boolean) { lockedFocus = if (lock) meteredFocus else null }
+
+    fun meterAt(x: Float, y: Float, previewSize: Size) {
+        val sensor = chars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE) ?: return
+        val u = if (caps.lens == CameraLens.FRONT) 1f - x else x
+        val sx = if (caps.sensorOrientation == 90) y else 1f - y
+        val sy = if (caps.sensorOrientation == 90) 1f - u else u
+        // The M55's 16:9 video is centre-cropped from a 4:3 sensor. Camera2's
+        // CONTROL_ZOOM_RATIO coordinates already describe the post-zoom field.
+        val width = sensor.width()
+        val height = minOf(sensor.height(), width * previewSize.height / previewSize.width)
+        val top = sensor.top + (sensor.height() - height) / 2
+        val cx = sensor.left + (sx * width).roundToInt()
+        val cy = top + (sy * height).roundToInt()
+        val dx = width * 8 / 100
+        val dy = height * 8 / 100
+        region = MeteringRectangle(
+            Rect(maxOf(sensor.left, cx-dx), maxOf(top, cy-dy), minOf(sensor.right, cx+dx), minOf(top+height, cy+dy)),
+            MeteringRectangle.METERING_WEIGHT_MAX - 1,
+        )
+    }
+
+    fun observe(result: TotalCaptureResult, push: Boolean): LiveTelemetry? {
+        val iso = result[CaptureResult.SENSOR_SENSITIVITY]
+        val exp = result[CaptureResult.SENSOR_EXPOSURE_TIME]
+        val manual = result.request[CaptureRequest.CONTROL_AE_MODE] == Meta.CONTROL_AE_MODE_OFF
+        if (!manual) {
+            if (iso != null) meteredIso = caps.isoRange.clamp(iso)
+            if (exp != null) meteredNs = caps.exposureTimeRangeNs.clamp(exp)
+        }
+        result[CaptureResult.LENS_FOCUS_DISTANCE]?.takeIf { it.isFinite() }?.let {
+            meteredFocus = it.coerceIn(0f, caps.minFocusDistance)
+        }
+        if (result.request[CaptureRequest.CONTROL_AWB_MODE] != Meta.CONTROL_AWB_MODE_OFF) {
+            result[CaptureResult.COLOR_CORRECTION_TRANSFORM]?.let { autoTransform = it }
+        }
+        if (!push) return null
+        val af = when {
+            !caps.hasAutoFocus -> "FIX"
+            result.request[CaptureRequest.CONTROL_AF_MODE] == Meta.CONTROL_AF_MODE_OFF -> "MF"
+            else -> when (result[CaptureResult.CONTROL_AF_STATE]) {
+                Meta.CONTROL_AF_STATE_FOCUSED_LOCKED, Meta.CONTROL_AF_STATE_PASSIVE_FOCUSED -> "AF OK"
+                Meta.CONTROL_AF_STATE_NOT_FOCUSED_LOCKED -> "AF MISS"
+                Meta.CONTROL_AF_STATE_ACTIVE_SCAN, Meta.CONTROL_AF_STATE_PASSIVE_SCAN -> "AF…"
+                else -> "AF"
+            }
+        }
+        val ae = if (manual) "M" else when (result[CaptureResult.CONTROL_AE_STATE]) {
+            Meta.CONTROL_AE_STATE_CONVERGED -> "AE OK"
+            Meta.CONTROL_AE_STATE_LOCKED -> "AE LOCK"
+            Meta.CONTROL_AE_STATE_SEARCHING -> "AE…"
+            else -> "AE"
+        }
+        return LiveTelemetry(iso ?: meteredIso, exp ?: meteredNs, meteredFocus, af, ae)
+    }
+
+    fun base(controls: ManualControlsState) = Exposure(
+        caps.isoRange.clamp(controls.iso ?: meteredIso),
+        caps.exposureTimeRangeNs.clamp(controls.exposureTimeNs ?: meteredNs),
+    )
+
+    fun apply(
+        b: CaptureRequest.Builder,
+        state: CameraEngineState,
+        controls: ManualControlsState,
+        still: Boolean = false,
+        burst: Exposure? = null,
+        trigger: Int? = null,
+    ) {
+        val video = state.captureMode.isVideo
+        val quality = if (video) state.video.format?.quality else null
+        if (quality != null) {
+            b.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, Range(quality.fps, quality.fps))
+            if (caps.supportsEis) {
+                b.set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE, if (state.video.eis)
+                    Meta.CONTROL_VIDEO_STABILIZATION_MODE_ON else Meta.CONTROL_VIDEO_STABILIZATION_MODE_OFF)
+            }
+            if (caps.hasTorch) {
+                b.set(CaptureRequest.FLASH_MODE, if (state.video.torch) Meta.FLASH_MODE_TORCH else Meta.FLASH_MODE_OFF)
+            }
+        }
+        if (caps.zoomMax > 1f) b.set(CaptureRequest.CONTROL_ZOOM_RATIO, if (state.canZoom) state.zoom else 1f)
+        val manual = controls.isManualExposure || burst != null
+        if (manual) {
+            val exposure = burst ?: base(controls)
+            val ns = when {
+                quality != null -> exposure.ns.coerceAtMost(quality.frameNs)
+                !still -> exposure.ns.coerceAtMost(100_000_000L)
+                else -> exposure.ns
+            }
+            b.set(CaptureRequest.CONTROL_AE_MODE, Meta.CONTROL_AE_MODE_OFF)
+            b.set(CaptureRequest.SENSOR_SENSITIVITY, exposure.iso)
+            b.set(CaptureRequest.SENSOR_EXPOSURE_TIME, ns)
+            if (quality != null) b.set(CaptureRequest.SENSOR_FRAME_DURATION, quality.frameNs)
+        } else {
+            b.set(CaptureRequest.CONTROL_AE_MODE, Meta.CONTROL_AE_MODE_ON)
+            b.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, controls.evIndex)
+            b.set(CaptureRequest.CONTROL_AE_LOCK, controls.aeAfLocked)
+            region?.takeIf { caps.maxAeRegions > 0 }?.let { b.set(CaptureRequest.CONTROL_AE_REGIONS, arrayOf(it)) }
+        }
+
+        val focus = controls.focusDistance ?: lockedFocus ?: meteredFocus.takeIf { burst != null }
+        if (focus != null || !caps.hasAutoFocus) {
+            b.set(CaptureRequest.CONTROL_AF_MODE, Meta.CONTROL_AF_MODE_OFF)
+            if (caps.hasAutoFocus) b.set(CaptureRequest.LENS_FOCUS_DISTANCE, focus)
+        } else {
+            b.set(CaptureRequest.CONTROL_AF_MODE, if (video) Meta.CONTROL_AF_MODE_CONTINUOUS_VIDEO
+                else Meta.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
+            region?.takeIf { caps.maxAfRegions > 0 }?.let { b.set(CaptureRequest.CONTROL_AF_REGIONS, arrayOf(it)) }
+            if (trigger != null) b.set(CaptureRequest.CONTROL_AF_TRIGGER, trigger)
+        }
+        val wb = when (controls.wbMode) {
+            WhiteBalanceMode.AUTO -> Meta.CONTROL_AWB_MODE_AUTO
+            WhiteBalanceMode.DAYLIGHT -> Meta.CONTROL_AWB_MODE_DAYLIGHT
+            WhiteBalanceMode.CLOUDY -> Meta.CONTROL_AWB_MODE_CLOUDY_DAYLIGHT
+            WhiteBalanceMode.TUNGSTEN -> Meta.CONTROL_AWB_MODE_INCANDESCENT
+            WhiteBalanceMode.FLUORESCENT -> Meta.CONTROL_AWB_MODE_FLUORESCENT
+            WhiteBalanceMode.MANUAL -> Meta.CONTROL_AWB_MODE_OFF
+        }
+        b.set(CaptureRequest.CONTROL_AWB_MODE, wb)
+        if (wb == Meta.CONTROL_AWB_MODE_OFF) {
+            b.set(CaptureRequest.COLOR_CORRECTION_MODE, Meta.COLOR_CORRECTION_MODE_TRANSFORM_MATRIX)
+            b.set(CaptureRequest.COLOR_CORRECTION_GAINS, ColorTemperature.kelvinToRggbGains(controls.wbKelvin))
+            // Reuse the lens's last AWB colour matrix, not a matrix from the other sensor.
+            val matrix = autoTransform ?: ColorSpaceTransform(IntArray(18) { i ->
+                if (i % 2 == 1 || i % 8 == 0) 1 else 0
+            })
+            b.set(CaptureRequest.COLOR_CORRECTION_TRANSFORM, matrix)
+        } else if (burst != null) {
+            b.set(CaptureRequest.CONTROL_AWB_LOCK, true)
+        }
+    }
+}

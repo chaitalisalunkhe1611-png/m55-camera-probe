@@ -3,6 +3,7 @@ package com.m55.camera.engine
 import android.graphics.ImageFormat
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraMetadata
+import android.hardware.camera2.CaptureRequest
 import android.util.Range
 import android.util.Size
 
@@ -38,6 +39,11 @@ data class LensCapabilities(
     val sensorOrientation: Int,
     val previewSize: Size,
     val analysisSize: Size?,
+    val videoPreviewSize: Size?,
+    val videoAnalysisSize: Size?,
+    val hasTorch: Boolean,
+    val supportsEis: Boolean,
+    val zoomMax: Float,
     val jpegSize: Size,
     val rawSize: Size?,
     val isoRange: Range<Int>,
@@ -63,9 +69,15 @@ data class LensCapabilities(
             val yuvSizes = map?.getOutputSizes(ImageFormat.YUV_420_888).orEmpty()
             val previewSizes = map?.getOutputSizes(android.view.SurfaceHolder::class.java).orEmpty()
 
-            val largestJpeg = jpegSizes.maxByOrNull { it.width.toLong() * it.height.toLong() }
-                ?: Size(4080, 3060)
-            val largestRaw = rawSizes.maxByOrNull { it.width.toLong() * it.height.toLong() }
+            val jpeg = jpegSizes.firstOrNull { it == Size(4080, 3060) }
+                ?: error("M55 JPEG stream not available")
+            val rawWidth = if (lens == CameraLens.MAIN) 4080 else 4096
+            val raw = rawSizes.firstOrNull { it == Size(rawWidth, 3072) }
+            val videoPreview = previewSizes.filter { it == Size(1280, 720) || it == Size(1920, 1080) }
+                .minByOrNull { it.width }
+            val videoAnalysis = yuvSizes.firstOrNull { it == Size(640, 360) }
+            val zoom = chars.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)
+            val keys = chars.availableCaptureRequestKeys.orEmpty()
             val chosenPreview = choose4x3PreviewSize(previewSizes)
             val chosenAnalysis = chooseAnalysisYuvSize(yuvSizes)
 
@@ -86,7 +98,7 @@ data class LensCapabilities(
 
             val minFocusDist = chars.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 0f
             val afModes = chars.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES) ?: intArrayOf()
-            val hasAf = minFocusDist > 0f && afModes.any {
+            val hasAf = lens == CameraLens.MAIN && minFocusDist > 0f && afModes.any {
                 it == CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_PICTURE ||
                     it == CameraMetadata.CONTROL_AF_MODE_AUTO
             }
@@ -103,13 +115,23 @@ data class LensCapabilities(
                 sensorOrientation = chars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90,
                 previewSize = chosenPreview,
                 analysisSize = chosenAnalysis,
-                jpegSize = largestJpeg,
-                rawSize = largestRaw,
+                videoPreviewSize = videoPreview,
+                videoAnalysisSize = videoAnalysis,
+                hasTorch = lens == CameraLens.MAIN &&
+                    chars.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true && CaptureRequest.FLASH_MODE in keys,
+                supportsEis = CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE in keys &&
+                    chars.get(CameraCharacteristics.CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES)
+                        ?.contains(CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_ON) == true,
+                zoomMax = if (zoom != null && CaptureRequest.CONTROL_ZOOM_RATIO in keys && zoom.contains(1f)) {
+                    zoom.upper.coerceIn(1f, 10f)
+                } else 1f,
+                jpegSize = jpeg,
+                rawSize = raw,
                 isoRange = isoRange,
                 exposureTimeRangeNs = expRange,
                 evRange = evRange,
                 evStep = evStep,
-                minFocusDistance = minFocusDist,
+                minFocusDistance = if (hasAf) minFocusDist.coerceAtMost(10f) else 0f,
                 hasAutoFocus = hasAf,
                 maxAfRegions = chars.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AF) ?: 0,
                 maxAeRegions = chars.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AE) ?: 0,

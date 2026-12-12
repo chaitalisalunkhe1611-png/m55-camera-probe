@@ -32,7 +32,7 @@ class ProPresetRepository(appContext: Context) {
         captureFormat: CaptureFormat,
         controls: ManualControlsState,
     ): List<ProPreset> {
-        val cleanName = name.trim().ifEmpty { "Custom ${System.currentTimeMillis() % 1000}" }
+        val cleanName = name.trim().take(40).ifEmpty { "Custom ${System.currentTimeMillis() % 1000}" }
         val custom = loadCustom().toMutableList()
         custom.add(
             ProPreset(
@@ -55,7 +55,7 @@ class ProPresetRepository(appContext: Context) {
     }
 
     private fun loadCustom(): List<ProPreset> {
-        val raw = prefs.getString(KEY_CUSTOM, null) ?: return emptyList()
+        val raw = runCatching { prefs.getString(KEY_CUSTOM, null) }.getOrNull() ?: return emptyList()
         return runCatching {
             val arr = JSONArray(raw)
             List(arr.length()) { i ->
@@ -69,7 +69,7 @@ class ProPresetRepository(appContext: Context) {
 
                 ProPreset(
                     id = obj.getString("id"),
-                    name = obj.getString("name"),
+                    name = obj.getString("name").take(40),
                     builtIn = false,
                     captureMode = mode,
                     captureFormat = format,

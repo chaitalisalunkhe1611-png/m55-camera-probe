@@ -41,17 +41,18 @@ class NightBurstProcessor : AutoCloseable {
             whiteLevel = whiteLevel,
             noiseSigma = noiseSigma,
         )
+        check(nativeHandle != 0L) { "Cannot allocate Night processing session" }
     }
 
     @Synchronized
-    fun addFrameAndClose(image: Image): Int {
-        return try {
-            if (nativeHandle == 0L) return -1
-            val plane = image.planes[0]
-            nativeAddFrame(nativeHandle, plane.buffer, plane.rowStride)
-        } finally {
-            image.close()
-        }
+    fun addFrame(image: Image): Int {
+        check(nativeHandle != 0L && image.width == width && image.height == height)
+        val plane = image.planes.single()
+        require(plane.pixelStride == 2)
+        // The ImageReader callback owns the Image. A slice exposes exactly remaining() to JNI.
+        val count = nativeAddFrame(nativeHandle, plane.buffer.slice(), plane.rowStride)
+        check(count > 0) { "Invalid or incomplete Night frame" }
+        return count - 1
     }
 
     @Synchronized
@@ -63,8 +64,7 @@ class NightBurstProcessor : AutoCloseable {
     ): MergeOutput? {
         val handle = nativeHandle
         if (handle == 0L || width <= 0 || height <= 0) return null
-        nativeHandle = 0L
-
+        // Keep ownership until all direct allocations succeed. close() can still reclaim it.
         val rawBytes = width * height * 2
         val previewW = width / 2
         val previewH = height / 2
@@ -82,6 +82,7 @@ class NightBurstProcessor : AutoCloseable {
             bGain = bGain,
             useLocalToneMapping = useLocalToneMapping,
         )
+        nativeHandle = 0L // nativeMergeAndFinish consumes the token even on failure
         if (refIdx < 0) return null
 
         mergedRaw.rewind()

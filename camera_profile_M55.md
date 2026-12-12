@@ -10,7 +10,7 @@ Source: `adb shell dumpsys media.camera` and getprop from the phone itself. Valu
 
 ## Camera IDs
 Public to apps (getCameraIdList): ONLY "0" and "1".
-Hidden IDs also exist: 20, 24, 37, 38, 50, 51. Whether a normal app can open them is UNTESTED.
+Other devices visible in the service dump are **not public**. Later on-device probes confirmed that hidden IDs cannot be opened by this app. The non-public rows below are dump context only.
 
 | ID | Role | Active array | Aperture | Focal (mm) | Sensor mm | ISO | Exposure | Focus |
 |----|------|--------------|----------|-----------|-----------|-----|----------|-------|
@@ -34,7 +34,7 @@ Logical camera 24 groups physical cameras 0 and 20.
 - Autofocus modes on ID 0 and 24: OFF, AUTO, MACRO, CONTINUOUS_VIDEO, CONTINUOUS_PICTURE
 - Exposure compensation: -12 to +12 steps of 1/6 EV
 - AE target FPS ranges on ID 0: 10-10, 15-15, 24-24, 10-30, 30-30
-- Ultra HDR (JPEG_R) output is listed on every camera
+- Ultra HDR (JPEG_R) output is listed but disabled by the system property; not usable.
 - High-speed video: 1920x1080 and 1280x720 at 120 fps (ID 0)
 
 ## Maximum output sizes
@@ -49,8 +49,9 @@ Logical camera 24 groups physical cameras 0 and 20.
 - availableOpticalStabilization = [0] (OFF only) and availableVideoStabilizationModes = [0] on every ID. An app using Camera2 cannot switch OIS or EIS on or off.
 - Samsung vendor session keys exist: enableMFNR, HDRVideoMode, EISv3 sections in the vendor tags.
 
-## Open questions for testing on the phone
-1. Can a third-party app open hidden IDs 20, 24, 37 and 51? (The public list only has 0 and 1.)
-2. Does a 50MP capture on ID 37 work and save correctly?
-3. Does OIS run automatically during Camera2 capture even though the mode is not exposed?
-4. Is the vendor MFNR key usable from a third-party app?
+## Later on-device results (supersede the initial probe plan)
+
+- Only public `0` and `1` are used. No 50 MP or hidden-lens switch.
+- Camera extensions were unavailable on both lenses. The vendor noise reduction session flag produced shadow artifacts and is excluded.
+- OIS operation is not inferred from the dump. Public stabilization is OFF only on this firmware.
+- See [the regular video stream and recorder gates](docs/m55-capabilities.md) for the difference between high-speed tuples and achievable regular session frame rates.

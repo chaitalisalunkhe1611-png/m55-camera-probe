@@ -1,1712 +1,879 @@
 package com.m55.camera.engine
 
-import android.annotation.SuppressLint
+import android.Manifest
 import android.content.Context
-import android.graphics.ImageFormat
-import android.graphics.Rect
-import android.hardware.camera2.CameraAccessException
+import android.content.pm.PackageManager
+import android.graphics.Bitmap
 import android.hardware.camera2.CameraCaptureSession
-import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraDevice
-import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CameraMetadata
 import android.hardware.camera2.CaptureFailure
 import android.hardware.camera2.CaptureRequest
-import android.hardware.camera2.CaptureResult
 import android.hardware.camera2.TotalCaptureResult
-import android.hardware.camera2.params.MeteringRectangle
-import android.hardware.camera2.params.OutputConfiguration
 import android.hardware.camera2.params.SessionConfiguration
 import android.media.Image
 import android.media.ImageReader
 import android.os.Handler
 import android.os.HandlerThread
-import android.os.Process
+import android.os.SystemClock
 import android.util.Log
+import android.util.Range
 import android.util.Size
 import android.view.Surface
-import com.m55.camera.night.NightBurstProcessor
 import com.m55.camera.night.PreviewAnalyzer
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.collectLatest
-import kotlinx.coroutines.flow.update
-import kotlinx.coroutines.launch
-import java.nio.ByteBuffer
 import java.util.concurrent.Executor
-import java.util.concurrent.Semaphore
-import java.util.concurrent.TimeUnit
-import kotlin.math.roundToInt
+import java.util.concurrent.Executors
 
-class CameraController(
-    private val appContext: Context,
-) {
-    private val cameraManager =
-        appContext.getSystemService(Context.CAMERA_SERVICE) as CameraManager
+/**
+ * One serialized owner for lifecycle, surfaces, Camera2 callbacks, acquired images and recorder.
+ * No waits on the main thread or blocking locks across callbacks. Only complete, detached
+ * captures cross into the save worker; it has no access to camera resources.
+ */
+class CameraController(private val appContext: Context) {
+    private val engine = MutableStateFlow(CameraEngineState())
+    private val manual = MutableStateFlow(ManualControlsState())
+    private val live = MutableStateFlow(LiveTelemetry())
+    private val analysis = MutableStateFlow(PreviewAnalysisState())
+    private val meter = MutableStateFlow(RecordingMeter())
+    val engineState = engine.asStateFlow()
+    val manualControls = manual.asStateFlow()
+    val telemetry = live.asStateFlow()
+    val previewAnalysis = analysis.asStateFlow()
+    val recordingMeter = meter.asStateFlow()
+    private var state: CameraEngineState
+        get() = engine.value
+        set(value) { engine.value = value }
 
-    private val thermalGuard = ThermalGuard(appContext)
-    private val previewAnalyzer = PreviewAnalyzer()
-
-    private val _engineState = MutableStateFlow(CameraEngineState())
-    val engineState: StateFlow<CameraEngineState> = _engineState.asStateFlow()
-
-    private val _manualControls = MutableStateFlow(ManualControlsState())
-    val manualControls: StateFlow<ManualControlsState> = _manualControls.asStateFlow()
-
-    private val _previewAnalysis = MutableStateFlow(PreviewAnalysisState())
-    val previewAnalysis: StateFlow<PreviewAnalysisState> = _previewAnalysis.asStateFlow()
-
-    private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val computeScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
-    private val openCloseLock = Semaphore(1)
-
-    private var cameraThread: HandlerThread? = null
-    private var cameraHandler: Handler? = null
-    private var imageReaderThread: HandlerThread? = null
-    private var imageReaderHandler: Handler? = null
-
-    @Volatile
-    private var isStarted = false
-
-    @Volatile
-    private var previewSurface: Surface? = null
-
-    @Volatile
-    private var deviceOrientationDeg: Int = 0
-
-    @Volatile
-    private var histogramEnabled: Boolean = false
-
-    @Volatile
-    private var focusPeakingEnabled: Boolean = false
-
-    @Volatile
-    private var analysisSupportedInSession: Boolean = true
-
-    @Volatile
-    private var lastAnalysisMs: Long = 0L
-
-    private var cameraDevice: CameraDevice? = null
-    private var captureSession: CameraCaptureSession? = null
-    private var activeCharacteristics: CameraCharacteristics? = null
-    private var activeCapabilities: LensCapabilities? = null
-    private var jpegImageReader: ImageReader? = null
-    private var rawImageReader: ImageReader? = null
-    private var analysisImageReader: ImageReader? = null
-
-    @Volatile
-    private var activeMeteringRect: MeteringRectangle? = null
-
-    @Volatile
-    private var lastMeteredIso: Int = 200
-
-    @Volatile
-    private var lastMeteredExpNs: Long = 16_666_666L
-
-    @Volatile
-    private var lastMeteredFocusDist: Float = 0f
-
-    @Volatile
-    private var lastTelemetryPushMs: Long = 0L
-
-    // Phase 2 Night Mode burst state (synchronized via nightLock)
-    private val nightLock = Any()
-    private val nightProcessor = NightBurstProcessor()
-    private var nightBurstActive = false
-    private var nightTargetFrames = 8
-    private var nightReceivedImages = 0
-    private var nightResults = mutableListOf<TotalCaptureResult>()
-    private var nightBurstCameraId = DeviceProfile.MAIN_CAMERA_ID
-    private var nightBurstChars: CameraCharacteristics? = null
-    private var nightBurstOrientation = 90
-    private var nightBurstStartMs = 0L
-    private var nightBurstUseLtm = true
-
-    // Phase 3 AEB (-2, 0, +2 EV) state (synchronized via aebLock)
-    private val aebLock = Any()
-    private var aebActive = false
-    private val aebEvTags = listOf("M2EV", "0EV", "P2EV")
-    private val aebRawBuffers = mutableListOf<ByteBuffer>()
-    private var aebRawSize: Size = Size(4080, 3072)
-    private val aebResults = mutableListOf<TotalCaptureResult>()
-    private var aebCenterJpeg: ByteArray? = null
-    private var aebCameraId = DeviceProfile.MAIN_CAMERA_ID
-    private var aebChars: CameraCharacteristics? = null
-    private var aebOrientation = 90
-
-    private val framePairer: FramePairer = FramePairer { paired ->
-        ioScope.launch {
-            try {
-                val saved = MediaStoreSaver.savePairedFrame(appContext, paired)
-                _engineState.update {
-                    it.copy(
-                        isCapturing = false,
-                        longExposureMs = 0L,
-                        lastSavedMedia = saved,
-                        statusMessage = if (saved.hasDng) "Saved RAW + JPG" else "Saved JPG",
-                        errorMessage = null,
-                    )
-                }
-            } catch (t: Throwable) {
-                Log.e(DeviceProfile.LOG_TAG, "Failed to save capture", t)
-                _engineState.update {
-                    it.copy(
-                        isCapturing = false,
-                        longExposureMs = 0L,
-                        errorMessage = "Save failed: ${t.message}",
-                    )
-                }
-            } finally {
-                framePairer.releaseRawPayload(paired.rawPayload)
-            }
-        }
+    private val thread = HandlerThread("M55Camera").apply { start() }
+    private val handler = Handler(thread.looper)
+    private val saves = Executors.newSingleThreadExecutor { Thread(it, "M55Save") }
+    @Volatile private var released = false
+    // Late platform opens must still be closed if the Activity is already destroyed.
+    private val executor = Executor { work ->
+        if (released || !handler.post(work)) appContext.mainExecutor.execute(work)
     }
+    private val connection = CameraConnection(appContext, handler, executor, ::reconcile, ::cameraLost)
+    private val thermalGuard = ThermalGuard(appContext, ::onThermal)
+    private val analyzer = PreviewAnalyzer()
+    private var flags = AnalysisFlags()
+    private var noAnalysis = false
+    private var lastAnalysis = 0L
+    private var lastTelemetry = 0L
+    private var resumed = false
+    private var retries = 0
+    private var retryBlocked = false
+    private var preview: Preview? = null
+    private var requests: CameraRequests? = null
+    private var outputs: SessionOutputs? = null
+    private var draining: SessionOutputs? = null
+    private var acquiring: StillCapture? = null
+    private var recorder: VideoRecorder? = null
+    private var orientation = 0
+    private var videoOrientation = 0
+    private var focusSequence = 0L
+    private var controlsQueued = false
+    private data class Preview(val owner: Any, val surface: Surface, val size: Size)
 
     init {
-        ioScope.launch {
-            val latest = MediaStoreSaver.queryLatestSavedPhoto(appContext)
-            if (latest != null) {
-                _engineState.update { it.copy(lastSavedMedia = latest) }
-            }
-        }
-        ioScope.launch {
-            thermalGuard.state.collectLatest { thermal ->
-                _engineState.update { it.copy(thermalState = thermal) }
+        saves.execute {
+            val latest = runCatching { MediaStoreSaver.latest(appContext) }.getOrNull()
+            post {
+                if (state.lastSavedMedia == null && latest != null) state = state.copy(lastSavedMedia = latest)
             }
         }
     }
 
-    fun updateDeviceOrientation(degrees: Int) {
-        deviceOrientationDeg = ((degrees % 360) + 360) % 360
-    }
-
-    fun setAnalysisFlags(histogram: Boolean, focusPeaking: Boolean) {
-        val prevAny = histogramEnabled || focusPeakingEnabled
-        histogramEnabled = histogram
-        focusPeakingEnabled = focusPeaking
-        val nowAny = histogram || focusPeaking
-        if (!nowAny) {
-            _previewAnalysis.value = PreviewAnalysisState()
-        } else if (!focusPeaking) {
-            _previewAnalysis.update { it.copy(peakingBitmap = null) }
-        } else if (!histogram) {
-            _previewAnalysis.update { it.copy(histogramBins = null) }
-        }
-        if (prevAny != nowAny) {
-            cameraHandler?.post { updateRepeatingPreviewInternal() }
+    private fun post(block: () -> Unit) {
+        if (!released) handler.post {
+            if (!released) block()
         }
     }
 
-    fun start() {
-        if (isStarted) return
-        isStarted = true
-        thermalGuard.start()
-        startThreads()
-        cameraHandler?.post { openActiveCameraInternal() }
+    fun start() = post {
+        if (resumed) return@post
+        resumed = true
+        resetRetry()
+        thermalGuard.start(executor)
+        thermalTick.run()
+        reconcile()
     }
 
-    fun stop() {
-        isStarted = false
+    fun stop() = post { suspendCamera() }
+
+    private fun suspendCamera() {
+        resumed = false
+        resetRetry()
+        handler.removeCallbacks(thermalTick)
         thermalGuard.stop()
-        cancelNightBurstLocked()
-        cancelAebLocked()
-        val handler = cameraHandler
-        if (handler != null) {
-            val latch = Semaphore(0)
-            handler.post {
-                closeCameraInternal()
-                latch.release()
-            }
-            if (!latch.tryAcquire(2500L, TimeUnit.MILLISECONDS)) {
-                Log.w(DeviceProfile.LOG_TAG, "Timed out waiting for camera close on CameraThread")
-            }
+        closeDevice()
+        state = state.copy(video = state.video.copy(torch = false))
+    }
+
+    fun release() = post {
+        suspendCamera()
+        preview = null
+        released = true
+        // Already paired photos are allowed to finish and publish, even after Activity destruction.
+        saves.shutdown()
+        thread.quitSafely()
+    }
+
+    fun onPreviewSurfaceReady(owner: Any, surface: Surface, width: Int, height: Int) = post {
+        if (!surface.isValid || width <= 0 || height <= 0) return@post
+        val next = Preview(owner, surface, Size(width, height))
+        if (preview == next) return@post
+        if (preview != null) {
+            if (state.video.stage != RecordingStage.IDLE) closeDevice() else retireSession()
+        }
+        preview = next
+        resetRetry()
+        reconcile()
+    }
+
+    fun onPreviewSurfaceDestroyed(owner: Any) = post {
+        if (preview?.owner !== owner) return@post
+        preview = null
+        closeDevice()
+    }
+
+    fun updateDeviceOrientation(degrees: Int) = post { orientation = degrees }
+
+    fun retry() = post {
+        if (state.busy) return@post
+        resetRetry()
+        state = state.copy(errorMessage = null)
+        reconcile()
+    }
+
+    private val retryTask = Runnable {
+        retryBlocked = false
+        reconcile()
+    }
+
+    private fun resetRetry() {
+        handler.removeCallbacks(retryTask)
+        retryBlocked = false
+        retries = 0
+    }
+
+    private fun cameraLost(message: String) {
+        if (released) return
+        Log.w(DeviceProfile.LOG_TAG, message)
+        closeDevice()
+        if (!resumed) return
+        retryBlocked = true
+        handler.removeCallbacks(retryTask)
+        if (retries < 3) {
+            state = state.copy(errorMessage = "$message · retrying")
+            handler.postDelayed(retryTask, 500L shl retries++)
         } else {
-            closeCameraInternal()
-        }
-        stopThreads()
-    }
-
-    fun release() {
-        stop()
-        nightProcessor.close()
-        ioScope.cancel()
-        computeScope.cancel()
-    }
-
-    fun onPreviewSurfaceReady(surface: Surface) {
-        previewSurface = surface
-        if (isStarted) {
-            cameraHandler?.post {
-                if (cameraDevice == null) {
-                    openActiveCameraInternal()
-                } else if (captureSession == null) {
-                    createCaptureSessionInternal()
-                }
-            }
+            state = state.copy(errorMessage = "$message · tap to retry")
         }
     }
 
-    fun onPreviewSurfaceDestroyed() {
-        previewSurface = null
-        cameraHandler?.post { closeSessionOnlyInternal() }
+    private fun loadLens(): CameraRequests {
+        requests?.let { return it }
+        val lens = state.activeLens
+        val chars = connection.manager.getCameraCharacteristics(lens.cameraId)
+        val caps = LensCapabilities.fromCharacteristics(lens.cameraId, lens, chars)
+        val format = if (caps.rawSize == null) CaptureFormat.JPEG else state.captureFormat
+        state = state.copy(capabilities = caps, captureFormat = format)
+        return CameraRequests(caps, chars).also { requests = it }
     }
 
-    fun setCaptureMode(mode: CaptureMode) {
-        if (_engineState.value.isCapturing) return
-        _engineState.update {
-            val effectiveNight = minOf(it.nightFrameCount, it.thermalState.maxNightFrames)
-            val msg = when (mode) {
-                CaptureMode.PHOTO -> "Photo Mode"
-                CaptureMode.NIGHT -> "Night Mode (${effectiveNight}x RAW + ${if (it.localToneMappingEnabled) "LTM" else "Filmic"})"
-                CaptureMode.AEB -> "AEB Mode (3x RAW: -2, 0, +2 EV)"
-            }
-            it.copy(
-                captureMode = mode,
-                statusMessage = msg,
-                errorMessage = null,
-            )
+    private fun syncProfile(r: CameraRequests) {
+        val mode = state.captureMode
+        var video = state.video
+        if (mode.isVideo && video.formats.isEmpty()) {
+            val formats = runCatching { VideoProfiles.query(r.chars, r.caps) }
+                .onFailure { Log.e(DeviceProfile.LOG_TAG, "Encoder discovery failed", it) }
+                .getOrDefault(emptyList())
+            video = video.copy(formats = formats, format = formats.firstOrNull())
         }
-    }
-
-    fun toggleNightFrameCount() {
-        if (_engineState.value.isCapturing) return
-        _engineState.update {
-            val next = if (it.nightFrameCount == 8) 6 else 8
-            val capped = minOf(next, it.thermalState.maxNightFrames)
-            val msg = if (capped < next) {
-                "Thermal guard active: capped to ${capped}F"
-            } else {
-                "Night Burst: ${next} frames"
-            }
-            it.copy(nightFrameCount = next, statusMessage = msg)
+        val size = if (mode.isVideo) r.caps.videoPreviewSize ?: r.caps.previewSize else r.caps.previewSize
+        state = state.copy(video = video, previewSize = size)
+        manual.value = manual.value.limited(r.caps, mode, video.format?.quality)
+        if (mode.isVideo && video.format == null) {
+            state = state.copy(errorMessage = "No verified recorder format on this lens")
         }
     }
 
-    fun toggleLocalToneMapping() {
-        if (_engineState.value.isCapturing) return
-        _engineState.update {
-            val next = !it.localToneMappingEnabled
-            it.copy(
-                localToneMappingEnabled = next,
-                statusMessage = if (next) "Local Tone Mapping: ON (4-level HDR+)" else "Local Tone Mapping: OFF (Filmic)",
-            )
-        }
-    }
-
-    fun applyPreset(
-        name: String,
-        mode: CaptureMode,
-        format: CaptureFormat,
-        controls: ManualControlsState,
-    ) {
-        if (_engineState.value.isCapturing) return
-        _manualControls.value = controls
-        _engineState.update {
-            it.copy(
-                captureMode = mode,
-                captureFormat = format,
-                statusMessage = "Preset applied: $name",
-                errorMessage = null,
-            )
-        }
-        cameraHandler?.post { updateRepeatingPreviewInternal() }
-    }
-
-    fun switchLens() {
-        if (_engineState.value.isCapturing) return
-        val nextLens = if (_engineState.value.activeLens == CameraLens.MAIN) {
-            CameraLens.FRONT
-        } else {
-            CameraLens.MAIN
-        }
-        _engineState.update {
-            it.copy(
-                activeLens = nextLens,
-                focusReticle = null,
-                statusMessage = "Switching to ${nextLens.label}",
-                errorMessage = null,
-            )
-        }
-        _manualControls.value = ManualControlsState()
-        activeMeteringRect = null
-        analysisSupportedInSession = true
-
-        if (isStarted) {
-            cameraHandler?.post {
-                closeCameraInternal()
-                openActiveCameraInternal()
-            }
-        }
-    }
-
-    fun toggleCaptureFormat() {
-        val next = if (_engineState.value.captureFormat == CaptureFormat.RAW_AND_JPEG) {
-            CaptureFormat.JPEG
-        } else {
-            CaptureFormat.RAW_AND_JPEG
-        }
-        _engineState.update { it.copy(captureFormat = next) }
-    }
-
-    fun updateManualControls(transform: (ManualControlsState) -> ManualControlsState) {
-        _manualControls.update(transform)
-        cameraHandler?.post { updateRepeatingPreviewInternal() }
-    }
-
-    fun toggleAeAfLock() {
-        _manualControls.update { it.copy(aeAfLocked = !it.aeAfLocked) }
-        val locked = _manualControls.value.aeAfLocked
-        _engineState.update { state ->
-            state.copy(
-                focusReticle = state.focusReticle?.copy(locked = locked),
-                statusMessage = if (locked) "AE/AF Locked" else "AE/AF Unlocked",
-            )
-        }
-        cameraHandler?.post { updateRepeatingPreviewInternal() }
-    }
-
-    fun tapToFocus(normX: Float, normY: Float) {
-        val caps = activeCapabilities ?: return
-        val chars = activeCharacteristics ?: return
-        val activeArray = chars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE) ?: return
-
-        val rect = computeMeteringRect(
-            normX = normX.coerceIn(0f, 1f),
-            normY = normY.coerceIn(0f, 1f),
-            activeArray = activeArray,
-            sensorOrientation = caps.sensorOrientation,
-            isFront = caps.lensFacing == CameraCharacteristics.LENS_FACING_FRONT,
-        )
-        activeMeteringRect = rect
-
-        if (caps.hasAutoFocus && _manualControls.value.focusDistance != null) {
-            _manualControls.update { it.copy(focusDistance = null) }
-        }
-
-        _engineState.update {
-            it.copy(
-                focusReticle = FocusReticleState(
-                    normX = normX.coerceIn(0f, 1f),
-                    normY = normY.coerceIn(0f, 1f),
-                    locked = _manualControls.value.aeAfLocked,
-                    timestampMs = System.currentTimeMillis(),
-                ),
-            )
-        }
-
-        cameraHandler?.post { triggerTapFocusInternal() }
-    }
-
-    fun capturePhoto() {
-        if (_engineState.value.isCapturing) return
-        when (_engineState.value.captureMode) {
-            CaptureMode.NIGHT -> cameraHandler?.post { triggerNightBurstInternal() }
-            CaptureMode.AEB -> cameraHandler?.post { triggerAebBurstInternal() }
-            CaptureMode.PHOTO -> cameraHandler?.post { triggerStillCaptureInternal() }
-        }
-    }
-
-    // -----------------------------------------------------------------------
-    // Internal CameraThread operations
-    // -----------------------------------------------------------------------
-
-    private fun startThreads() {
-        if (cameraThread == null) {
-            cameraThread = HandlerThread(
-                "M55CameraThread",
-                Process.THREAD_PRIORITY_URGENT_DISPLAY,
-            ).apply { start() }
-            cameraHandler = Handler(cameraThread!!.looper)
-        }
-        if (imageReaderThread == null) {
-            imageReaderThread = HandlerThread("M55ImageReaderThread").apply { start() }
-            imageReaderHandler = Handler(imageReaderThread!!.looper)
-        }
-    }
-
-    private fun stopThreads() {
-        cameraThread?.quitSafely()
+    /** The only route to an open or configure. Wait for the actual fixed-size surfaceChanged. */
+    private fun reconcile() {
+        if (released || !resumed || retryBlocked || draining != null || outputs != null) return
+        if (state.video.stage == RecordingStage.STOPPING) finishRecorder(save = true)
         try {
-            cameraThread?.join(1500L)
-        } catch (_: InterruptedException) {
-        }
-        cameraThread = null
-        cameraHandler = null
-
-        imageReaderThread?.quitSafely()
-        try {
-            imageReaderThread?.join(1500L)
-        } catch (_: InterruptedException) {
-        }
-        imageReaderThread = null
-        imageReaderHandler = null
-    }
-
-    @SuppressLint("MissingPermission")
-    private fun openActiveCameraInternal() {
-        if (!isStarted) return
-        val lens = _engineState.value.activeLens
-        val cameraId = lens.cameraId
-
-        if (!openCloseLock.tryAcquire(2500L, TimeUnit.MILLISECONDS)) {
-            Log.e(DeviceProfile.LOG_TAG, "Timeout acquiring openCloseLock for camera ID $cameraId")
-            return
-        }
-
-        try {
-            val chars = cameraManager.getCameraCharacteristics(cameraId)
-            val caps = LensCapabilities.fromCharacteristics(cameraId, lens, chars)
-            activeCharacteristics = chars
-            activeCapabilities = caps
-
-            _engineState.update {
-                it.copy(
-                    capabilities = caps,
-                    previewSize = caps.previewSize,
-                    errorMessage = null,
-                )
+            val r = loadLens()
+            syncProfile(r)
+            val target = preview ?: return
+            if (!target.surface.isValid || target.size != state.previewSize) return
+            val device = connection.ensureOpen(state.activeLens) ?: return
+            if (state.video.stage == RecordingStage.PREPARING && recorder == null) {
+                if (!prepareRecorder(r)) return
             }
-
-            Log.i(
-                DeviceProfile.LOG_TAG,
-                "Opening camera ID '$cameraId' (${lens.label}): preview=${caps.previewSize}, " +
-                    "analysis=${caps.analysisSize}, jpeg=${caps.jpegSize}, raw=${caps.rawSize}",
-            )
-
-            cameraManager.openCamera(
-                cameraId,
-                object : CameraDevice.StateCallback() {
-                    override fun onOpened(camera: CameraDevice) {
-                        Log.i(DeviceProfile.LOG_TAG, "openCamera('$cameraId') SUCCESS")
-                        cameraDevice = camera
-                        openCloseLock.release()
-                        _engineState.update { it.copy(isCameraOpen = true, errorMessage = null) }
-                        if (isStarted && previewSurface != null) {
-                            createCaptureSessionInternal()
-                        }
-                    }
-
-                    override fun onDisconnected(camera: CameraDevice) {
-                        Log.w(DeviceProfile.LOG_TAG, "Camera ID '$cameraId' onDisconnected")
-                        openCloseLock.release()
-                        camera.close()
-                        if (cameraDevice === camera) cameraDevice = null
-                        _engineState.update {
-                            it.copy(
-                                isCameraOpen = false,
-                                isCapturing = false,
-                                burstProgress = BurstProgress(),
-                                errorMessage = "Camera disconnected",
-                            )
-                        }
-                    }
-
-                    override fun onError(camera: CameraDevice, error: Int) {
-                        Log.e(DeviceProfile.LOG_TAG, "Camera ID '$cameraId' onError($error)")
-                        openCloseLock.release()
-                        camera.close()
-                        if (cameraDevice === camera) cameraDevice = null
-                        _engineState.update {
-                            it.copy(
-                                isCameraOpen = false,
-                                isCapturing = false,
-                                burstProgress = BurstProgress(),
-                                errorMessage = "Camera error ($error) on ID $cameraId",
-                            )
-                        }
-                    }
-                },
-                cameraHandler,
-            )
-        } catch (e: CameraAccessException) {
-            openCloseLock.release()
-            Log.e(DeviceProfile.LOG_TAG, "CameraAccessException opening ID '$cameraId'", e)
-            _engineState.update { it.copy(errorMessage = "Camera access error: ${e.message}") }
-        } catch (e: SecurityException) {
-            openCloseLock.release()
-            Log.e(DeviceProfile.LOG_TAG, "SecurityException opening ID '$cameraId'", e)
-            _engineState.update { it.copy(errorMessage = "Camera permission denied") }
-        } catch (e: IllegalArgumentException) {
-            openCloseLock.release()
-            Log.e(DeviceProfile.LOG_TAG, "IllegalArgumentException opening ID '$cameraId'", e)
-            _engineState.update { it.copy(errorMessage = "Invalid camera ID '$cameraId'") }
+            configure(device, target.surface, r)
+        } catch (failure: Throwable) {
+            Log.e(DeviceProfile.LOG_TAG, "Camera setup failed", failure)
+            cameraLost(failure.message ?: "Camera setup failed")
         }
     }
 
-    private fun createCaptureSessionInternal() {
-        val device = cameraDevice ?: return
-        val surface = previewSurface ?: return
-        val caps = activeCapabilities ?: return
-        val irHandler = imageReaderHandler ?: return
-
-        closeSessionOnlyInternal()
-
+    private fun configure(device: CameraDevice, surface: Surface, r: CameraRequests) {
+        val video = state.captureMode.isVideo
+        val analysisSize = when {
+            noAnalysis -> null
+            !video -> r.caps.analysisSize
+            state.video.format?.analysisSupported == true -> r.caps.videoAnalysisSize
+            else -> null
+        }
+        val target = SessionOutputs(surface, video, recorder?.surface, analysisSize)
+        outputs = target
         try {
-            jpegImageReader = ImageReader.newInstance(
-                caps.jpegSize.width,
-                caps.jpegSize.height,
-                ImageFormat.JPEG,
-                4,
-            ).apply {
-                setOnImageAvailableListener({ reader ->
-                    val img = reader.acquireNextImage() ?: return@setOnImageAvailableListener
-                    val isAeb = synchronized(aebLock) { aebActive }
-                    if (isAeb) {
-                        onAebJpegImageAvailable(img)
-                    } else {
-                        framePairer.onJpegImageAvailable(img)
-                    }
-                }, irHandler)
-            }
-
-            val outputs = mutableListOf(
-                OutputConfiguration(surface),
-                OutputConfiguration(jpegImageReader!!.surface),
-            )
-
-            val rawSize = caps.rawSize
-            if (rawSize != null) {
-                rawImageReader = ImageReader.newInstance(
-                    rawSize.width,
-                    rawSize.height,
-                    ImageFormat.RAW_SENSOR,
-                    4,
-                ).apply {
-                    setOnImageAvailableListener({ reader ->
-                        val img = reader.acquireNextImage() ?: return@setOnImageAvailableListener
-                        val isNight = synchronized(nightLock) { nightBurstActive }
-                        val isAeb = synchronized(aebLock) { aebActive }
-                        when {
-                            isNight -> onNightRawImageAvailable(img)
-                            isAeb -> onAebRawImageAvailable(img)
-                            else -> framePairer.onRawImageAvailable(img)
-                        }
-                    }, irHandler)
-                }
-                outputs.add(OutputConfiguration(rawImageReader!!.surface))
-            }
-
-            val analysisSize = caps.analysisSize
-            val includeAnalysis = analysisSupportedInSession && analysisSize != null
-            if (includeAnalysis && analysisSize != null) {
-                analysisImageReader = ImageReader.newInstance(
-                    analysisSize.width,
-                    analysisSize.height,
-                    ImageFormat.YUV_420_888,
-                    2,
-                ).apply {
-                    setOnImageAvailableListener({ reader ->
-                        val img = reader.acquireLatestImage() ?: return@setOnImageAvailableListener
-                        onAnalysisYuvAvailable(img, caps)
-                    }, irHandler)
-                }
-                outputs.add(OutputConfiguration(analysisImageReader!!.surface))
-            }
-
-            val handler = cameraHandler ?: return
-            val executor = Executor { command -> handler.post(command) }
-
-            val sessionConfig = SessionConfiguration(
-                SessionConfiguration.SESSION_REGULAR,
-                outputs,
-                executor,
+            val streams = target.build(r.caps, handler) { reader -> imageAvailable(target, reader) }
+            val config = SessionConfiguration(SessionConfiguration.SESSION_REGULAR, streams, executor,
                 object : CameraCaptureSession.StateCallback() {
                     override fun onConfigured(session: CameraCaptureSession) {
-                        if (cameraDevice == null || !isStarted) {
-                            session.close()
+                        if (released || target !== outputs || device !== connection.device || !resumed) {
+                            runCatching { session.close() }
                             return
                         }
-                        Log.i(
-                            DeviceProfile.LOG_TAG,
-                            "CaptureSession configured for ID '${caps.cameraId}' (analysis=$includeAnalysis)",
-                        )
-                        captureSession = session
-                        updateRepeatingPreviewInternal()
+                        target.session = session
+                        if (!surface.isValid) {
+                            closeDevice()
+                            return
+                        }
+                        if (!repeatPreview(target)) return
+                        if (target.movie != null) startRecorder()
                     }
 
                     override fun onConfigureFailed(session: CameraCaptureSession) {
-                        if (includeAnalysis) {
-                            Log.w(
-                                DeviceProfile.LOG_TAG,
-                                "4-surface session failed on ID '${caps.cameraId}', falling back without YUV analysis",
-                            )
-                            analysisSupportedInSession = false
-                            createCaptureSessionInternal()
-                            return
-                        }
-                        Log.e(
-                            DeviceProfile.LOG_TAG,
-                            "CaptureSession configure FAILED for ID '${caps.cameraId}'",
-                        )
-                        _engineState.update {
-                            it.copy(errorMessage = "Session configuration failed on ID ${caps.cameraId}")
+                        runCatching { session.close() }
+                        if (target === outputs) configurationFailed(target, "Stream combination rejected")
+                    }
+
+                    override fun onClosed(session: CameraCaptureSession) {
+                        if (target === draining) {
+                            draining = null
+                            target.closeReaders()
+                            reconcile()
+                        } else if (target === outputs && target.session === session) {
+                            cameraLost("Preview session closed")
                         }
                     }
                 },
             )
-            device.createCaptureSession(sessionConfig)
-        } catch (e: CameraAccessException) {
-            Log.e(DeviceProfile.LOG_TAG, "CameraAccessException creating session", e)
-            _engineState.update { it.copy(errorMessage = "Session error: ${e.message}") }
-        } catch (e: IllegalStateException) {
-            Log.e(DeviceProfile.LOG_TAG, "IllegalStateException creating session", e)
+            if (video) state.video.format?.quality?.let { q ->
+                val params = device.createCaptureRequest(CameraDevice.TEMPLATE_RECORD)
+                params.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, Range(q.fps, q.fps))
+                config.sessionParameters = params.build()
+            }
+            device.createCaptureSession(config)
+            handler.postDelayed({
+                if (target === outputs && !state.ready) cameraLost("Preview timed out")
+            }, 8_000L)
+        } catch (failure: Throwable) {
+            Log.w(DeviceProfile.LOG_TAG, "Cannot configure camera", failure)
+            configurationFailed(target, "Session configuration failed")
         }
     }
 
-    private fun onAnalysisYuvAvailable(image: Image, caps: LensCapabilities) {
-        val wantHist = histogramEnabled
-        val wantPeak = focusPeakingEnabled
-        val now = System.currentTimeMillis()
-        if ((!wantHist && !wantPeak) || _engineState.value.isCapturing || (now - lastAnalysisMs < 95L)) {
-            image.close()
+    private fun configurationFailed(target: SessionOutputs, message: String) {
+        if (target !== outputs) return
+        val fallback = target.analysisSize != null && !state.video.active
+        if (target.session == null) {
+            outputs = null
+            target.closeReaders()
+        } else retireSession()
+        when {
+            fallback -> {
+                noAnalysis = true
+                state = state.copy(statusMessage = "Preview analysis unavailable for this stream set")
+                reconcile()
+            }
+            recorder != null -> recorderFailed(message)
+            else -> cameraLost(message)
+        }
+    }
+
+    private fun detachRequests() {
+        focusSequence++
+        handler.removeCallbacks(countdownTick)
+        val shot = acquiring
+        acquiring = null
+        if (shot != null) {
+            handler.removeCallbacksAndMessages(shot)
+            shot.close()
+            clearCapture()
+        }
+        state = state.copy(ready = false, countdown = 0, analysisAvailable = false, focusReticle = null)
+        analysis.value = PreviewAnalysisState()
+    }
+
+    /** No new surface set is installed until the previous session drains. */
+    private fun retireSession() {
+        detachRequests()
+        val old = outputs ?: return
+        outputs = null
+        if (old.session == null) {
+            // Camera2 has no cancel-configure API. Invalidate the device and any late callbacks.
+            connection.close()
+            old.closeReaders()
             return
         }
-        lastAnalysisMs = now
+        draining = old
+        old.stop()
+        handler.postDelayed({
+            if (draining === old) {
+                Log.w(DeviceProfile.LOG_TAG, "Session drain timed out; reopening device")
+                connection.close()
+                draining = null
+                old.closeReaders()
+                reconcile()
+            }
+        }, 2_500L)
+    }
 
-        val result = previewAnalyzer.analyzeAndClose(
-            image = image,
-            sensorOrientation = caps.sensorOrientation,
-            isFront = caps.lensFacing == CameraCharacteristics.LENS_FACING_FRONT,
-            computeHistogram = wantHist,
-            computePeaking = wantPeak,
+    /** Pause, loss and destruction must not depend on a callback from an abandoned surface. */
+    private fun closeDevice(saveVideo: Boolean = true) {
+        detachRequests()
+        val current = outputs
+        outputs = null
+        current?.stop()
+        connection.close()
+        current?.closeReaders()
+        draining?.closeReaders()
+        draining = null
+        if (recorder != null || state.video.stage != RecordingStage.IDLE) finishRecorder(saveVideo)
+        live.value = LiveTelemetry()
+    }
+
+    private fun buildLiveRequest(target: SessionOutputs, trigger: Int? = null): CaptureRequest {
+        val device = checkNotNull(connection.device)
+        val template = if (target.video) CameraDevice.TEMPLATE_RECORD else CameraDevice.TEMPLATE_PREVIEW
+        val b = device.createCaptureRequest(template)
+        b.addTarget(target.preview)
+        target.movie?.let { b.addTarget(it) }
+        if (flags.enabled) target.analysis?.let { b.addTarget(it.surface) }
+        checkNotNull(requests).apply(b, state, manual.value, trigger = trigger)
+        return b.build()
+    }
+
+    private fun repeatPreview(target: SessionOutputs): Boolean {
+        val session = target.session ?: return false
+        return try {
+            session.setRepeatingRequest(buildLiveRequest(target), previewCallback, handler)
+            true
+        } catch (failure: Throwable) {
+            Log.e(DeviceProfile.LOG_TAG, "Repeating request rejected", failure)
+            configurationFailed(target, "Preview request rejected")
+            false
+        }
+    }
+
+    private val previewCallback = object : CameraCaptureSession.CaptureCallback() {
+        override fun onCaptureCompleted(session: CameraCaptureSession, request: CaptureRequest, result: TotalCaptureResult) {
+            val target = outputs ?: return
+            if (target.session !== session) return
+            if (!state.ready) {
+                resetRetry()
+                state = state.copy(ready = true, analysisAvailable = target.analysis != null,
+                    errorMessage = state.errorMessage?.takeUnless { it.endsWith("· retrying") })
+            }
+            val now = SystemClock.elapsedRealtime()
+            requests?.observe(result, now - lastTelemetry >= 220L)?.let {
+                lastTelemetry = now
+                live.value = it
+            }
+        }
+
+        override fun onCaptureFailed(session: CameraCaptureSession, request: CaptureRequest, failure: CaptureFailure) {
+            val target = outputs ?: return
+            if (session === target.session && failure.reason != CaptureFailure.REASON_FLUSHED) {
+                configurationFailed(target, "Preview frame failed")
+            }
+        }
+    }
+
+    private fun refreshPreview() {
+        if (controlsQueued) return
+        controlsQueued = true
+        handler.postDelayed({
+            controlsQueued = false
+            outputs?.takeIf { it.session != null && acquiring == null }?.let { repeatPreview(it) }
+        }, 16L)
+    }
+
+    fun setAnalysisFlags(value: AnalysisFlags) = post {
+        val targetChanged = value.enabled != flags.enabled
+        flags = value
+        analysis.value = PreviewAnalysisState()
+        if (targetChanged) refreshPreview()
+    }
+
+    fun copyMaskTo(bitmap: Bitmap) = analyzer.copyMaskTo(bitmap)
+
+    private fun imageAvailable(target: SessionOutputs, reader: ImageReader) {
+        // All reader acquisition, copying and closure (including on teardown) use this queue.
+        if (outputs !== target) return
+        val yuv = reader === target.analysis
+        val shot = acquiring
+        try {
+            val image = if (yuv) reader.acquireLatestImage() else reader.acquireNextImage()
+            image?.use {
+                if (yuv) analyze(it) else shot?.image(it)
+            } ?: return
+            if (!yuv && shot != null) checkCapture(shot)
+        } catch (failure: Throwable) {
+            Log.e(DeviceProfile.LOG_TAG, "Image acquisition failed", failure)
+            if (yuv) {
+                flags = AnalysisFlags()
+                analysis.value = PreviewAnalysisState()
+                state = state.copy(analysisAvailable = false, statusMessage = "Analysis paused")
+                refreshPreview()
+            } else if (shot != null) abortCapture(shot, "Failed to read image")
+        }
+    }
+
+    private fun analyze(image: Image) {
+        val caps = requests?.caps ?: return
+        val now = SystemClock.elapsedRealtime()
+        if (!flags.enabled || state.isCapturing || now - lastAnalysis < 100L) return
+        lastAnalysis = now
+        val bins = analyzer.analyze(image, caps.sensorOrientation, caps.lens == CameraLens.FRONT,
+            flags.histogram, flags.peaking, flags.zebras)
+        analysis.value = PreviewAnalysisState(bins, flags.peaking || flags.zebras, now)
+    }
+
+    companion object {
+        const val MASK_WIDTH = PreviewAnalyzer.WIDTH
+        const val MASK_HEIGHT = PreviewAnalyzer.HEIGHT
+    }
+
+    // All UI actions re-check state *on the camera queue*, not against a stale UI snapshot.
+    fun switchLens() = post {
+        if (state.busy) return@post
+        val next = if (state.activeLens == CameraLens.MAIN) CameraLens.FRONT else CameraLens.MAIN
+        closeDevice()
+        resetRetry()
+        requests = null
+        noAnalysis = false
+        manual.value = ManualControlsState()
+        state = state.copy(
+            activeLens = next, capabilities = null, zoom = 1f, errorMessage = null,
+            statusMessage = next.label, video = VideoState(microphone = state.video.microphone),
         )
-        if (result != null) {
-            _previewAnalysis.value = PreviewAnalysisState(
-                histogramBins = result.histogramBins,
-                peakingBitmap = result.peakingBitmap,
-                frameId = now,
-            )
-        }
+        reconcile()
     }
 
-    private fun applyControlsToRequest(
-        builder: CaptureRequest.Builder,
-        caps: LensCapabilities,
-        isStillCapture: Boolean,
-    ) {
-        val controls = _manualControls.value
+    fun setCaptureMode(mode: CaptureMode) = post {
+        if (state.busy || state.captureMode == mode) return@post
+        changeMode(mode, state.captureFormat, manual.value, mode.label)
+    }
 
-        if (controls.isManualExposure) {
-            builder.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_OFF)
-            val iso = (controls.iso ?: lastMeteredIso)
-                .coerceIn(caps.isoRange.lower, caps.isoRange.upper)
-            val expNs = (controls.exposureTimeNs ?: lastMeteredExpNs)
-                .coerceIn(caps.exposureTimeRangeNs.lower, caps.exposureTimeRangeNs.upper)
-            builder.set(CaptureRequest.SENSOR_SENSITIVITY, iso)
-            builder.set(CaptureRequest.SENSOR_EXPOSURE_TIME, expNs)
-            if (!isStillCapture && expNs > 100_000_000L) {
-                builder.set(CaptureRequest.SENSOR_EXPOSURE_TIME, 100_000_000L)
-            }
-        } else {
-            builder.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_ON)
-            builder.set(
-                CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION,
-                controls.evIndex.coerceIn(caps.evRange.lower, caps.evRange.upper),
-            )
-            builder.set(CaptureRequest.CONTROL_AE_LOCK, controls.aeAfLocked)
+    fun applyPreset(name: String, mode: CaptureMode, format: CaptureFormat, controls: ManualControlsState) = post {
+        if (!state.busy) changeMode(mode, format, controls, "Preset · $name")
+    }
+
+    private fun changeMode(mode: CaptureMode, format: CaptureFormat, controls: ManualControlsState, message: String) {
+        val previous = state.captureMode
+        val rebuild = previous.isVideo != mode.isVideo || (previous.isVideo && previous != mode)
+        if (rebuild) {
+            retireSession()
+            noAnalysis = false
         }
-
-        if (caps.hasAutoFocus) {
-            val manualFocus = controls.focusDistance
-            if (manualFocus != null) {
-                builder.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_OFF)
-                builder.set(
-                    CaptureRequest.LENS_FOCUS_DISTANCE,
-                    manualFocus.coerceIn(0f, caps.minFocusDistance),
-                )
-            } else if (controls.aeAfLocked) {
-                builder.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_AUTO)
-            } else {
-                builder.set(
-                    CaptureRequest.CONTROL_AF_MODE,
-                    CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_PICTURE,
-                )
-            }
-        } else {
-            builder.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_OFF)
+        resetRetry()
+        requests?.clearRegion()
+        focusSequence++
+        state = state.copy(captureMode = mode, captureFormat = format, statusMessage = message,
+            errorMessage = null, focusReticle = null, zoom = 1f,
+            video = state.video.copy(torch = false, bitrate = if (mode == CaptureMode.VIDEO) Bitrate.STANDARD else state.video.bitrate))
+        manual.value = if (!mode.hasManualControls || (mode.isVideo != previous.isVideo)) ManualControlsState() else controls
+        requests?.let {
+            syncProfile(it)
+            it.lockFocus(manual.value.aeAfLocked)
         }
+        if (outputs == null) reconcile() else refreshPreview()
+    }
 
-        val meterRect = activeMeteringRect
-        if (meterRect != null) {
-            if (caps.maxAfRegions > 0 && caps.hasAutoFocus && controls.focusDistance == null) {
-                builder.set(CaptureRequest.CONTROL_AF_REGIONS, arrayOf(meterRect))
-            }
-            if (caps.maxAeRegions > 0 && !controls.isManualExposure) {
-                builder.set(CaptureRequest.CONTROL_AE_REGIONS, arrayOf(meterRect))
-            }
-        }
-
-        when (controls.wbMode) {
-            WhiteBalanceMode.AUTO -> {
-                builder.set(CaptureRequest.CONTROL_AWB_MODE, CameraMetadata.CONTROL_AWB_MODE_AUTO)
-            }
-            WhiteBalanceMode.DAYLIGHT -> {
-                builder.set(CaptureRequest.CONTROL_AWB_MODE, CameraMetadata.CONTROL_AWB_MODE_DAYLIGHT)
-            }
-            WhiteBalanceMode.CLOUDY -> {
-                builder.set(
-                    CaptureRequest.CONTROL_AWB_MODE,
-                    CameraMetadata.CONTROL_AWB_MODE_CLOUDY_DAYLIGHT,
-                )
-            }
-            WhiteBalanceMode.TUNGSTEN -> {
-                builder.set(
-                    CaptureRequest.CONTROL_AWB_MODE,
-                    CameraMetadata.CONTROL_AWB_MODE_INCANDESCENT,
-                )
-            }
-            WhiteBalanceMode.FLUORESCENT -> {
-                builder.set(
-                    CaptureRequest.CONTROL_AWB_MODE,
-                    CameraMetadata.CONTROL_AWB_MODE_FLUORESCENT,
-                )
-            }
-            WhiteBalanceMode.MANUAL -> {
-                builder.set(CaptureRequest.CONTROL_AWB_MODE, CameraMetadata.CONTROL_AWB_MODE_OFF)
-                builder.set(
-                    CaptureRequest.COLOR_CORRECTION_MODE,
-                    CameraMetadata.COLOR_CORRECTION_MODE_TRANSFORM_MATRIX,
-                )
-                builder.set(
-                    CaptureRequest.COLOR_CORRECTION_GAINS,
-                    ColorTemperature.kelvinToRggbGains(controls.wbKelvin),
-                )
+    fun toggleNightFrameCount() = post {
+        if (!state.busy) state = state.copy(nightFrameCount = if (state.nightFrameCount == 8) 6 else 8)
+    }
+    fun toggleLocalToneMapping() = post {
+        if (!state.busy) state = state.copy(localToneMappingEnabled = !state.localToneMappingEnabled)
+    }
+    fun toggleCaptureFormat() = post {
+        if (state.busy || state.captureMode != CaptureMode.PHOTO || requests?.caps?.rawSize == null) return@post
+        val format = if (state.captureFormat == CaptureFormat.JPEG) CaptureFormat.RAW_AND_JPEG else CaptureFormat.JPEG
+        state = state.copy(captureFormat = format, zoom = 1f)
+        refreshPreview()
+    }
+    fun setAperture(value: Float) = post {
+        if (!state.busy && value.isFinite()) state = state.copy(portrait = state.portrait.copy(aperture = value.coerceIn(1.4f, 8f)))
+    }
+    fun toggleOriginal() = post {
+        if (!state.busy) state = state.copy(portrait = state.portrait.copy(saveOriginal = !state.portrait.saveOriginal))
+    }
+    fun zoomBy(factor: Float) = post {
+        val caps = requests?.caps ?: return@post
+        if (state.canZoom && state.ready && !state.isCapturing && factor.isFinite() && factor > 0f) {
+            val ratio = (state.zoom * factor).coerceIn(1f, caps.zoomMax)
+            if (ratio != state.zoom) {
+                requests?.clearRegion()
+                state = state.copy(zoom = ratio, focusReticle = null)
+                refreshPreview()
             }
         }
     }
 
-    private fun updateRepeatingPreviewInternal() {
-        val device = cameraDevice ?: return
-        val session = captureSession ?: return
-        val surface = previewSurface ?: return
-        val caps = activeCapabilities ?: return
+    fun updateManualControls(transform: (ManualControlsState) -> ManualControlsState) = post {
+        val r = requests ?: return@post
+        if (!state.captureMode.hasManualControls || state.isCapturing) return@post
+        val next = transform(manual.value).limited(r.caps, state.captureMode, state.video.format?.quality)
+        if (next.aeAfLocked != manual.value.aeAfLocked) {
+            r.lockFocus(next.aeAfLocked)
+            state = state.copy(focusReticle = state.focusReticle?.copy(locked = next.aeAfLocked))
+        }
+        manual.value = next
+        refreshPreview()
+    }
 
-        try {
-            val builder = device.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
-                addTarget(surface)
-                val analysisReader = analysisImageReader
-                if (analysisReader != null && (histogramEnabled || focusPeakingEnabled)) {
-                    addTarget(analysisReader.surface)
+    fun toggleAeAfLock() = updateManualControls { it.copy(aeAfLocked = !it.aeAfLocked) }
+
+    fun tapToFocus(x: Float, y: Float) = post {
+        val r = requests ?: return@post
+        val target = outputs ?: return@post
+        if (!state.ready || state.isCapturing || !x.isFinite() || !y.isFinite()) return@post
+        val u = x.coerceIn(0f, 1f)
+        val v = y.coerceIn(0f, 1f)
+        r.meterAt(u, v, state.previewSize)
+        manual.value = manual.value.copy(focusDistance = null, aeAfLocked = false)
+        r.lockFocus(false)
+        val sequence = ++focusSequence
+        state = state.copy(focusReticle = FocusReticleState(u, v, false, SystemClock.elapsedRealtime()))
+        if (r.caps.hasAutoFocus) triggerFocus(target, CameraMetadata.CONTROL_AF_TRIGGER_START)
+        refreshPreview()
+        handler.postDelayed({
+            if (sequence == focusSequence && outputs === target && !manual.value.aeAfLocked) {
+                if (r.caps.hasAutoFocus && manual.value.focusDistance == null && acquiring == null) {
+                    triggerFocus(target, CameraMetadata.CONTROL_AF_TRIGGER_CANCEL)
                 }
+                r.clearRegion()
+                state = state.copy(focusReticle = null)
+                refreshPreview()
             }
-            applyControlsToRequest(builder, caps, isStillCapture = false)
-            session.setRepeatingRequest(builder.build(), previewCaptureCallback, cameraHandler)
-        } catch (e: CameraAccessException) {
-            Log.e(DeviceProfile.LOG_TAG, "Failed to update repeating preview", e)
-        } catch (e: IllegalStateException) {
-            Log.w(DeviceProfile.LOG_TAG, "Session closed during preview update")
+        }, 2_500L)
+    }
+
+    private fun triggerFocus(target: SessionOutputs, trigger: Int) {
+        runCatching { target.session?.capture(buildLiveRequest(target, trigger), null, handler) }
+            .onFailure { Log.w(DeviceProfile.LOG_TAG, "AF trigger failed", it) }
+    }
+
+    fun cycleTimer() = post {
+        if (!state.busy) state = state.copy(timerSeconds = when (state.timerSeconds) { 0 -> 3; 3 -> 10; else -> 0 })
+    }
+
+    fun shutter() = post {
+        if (!resumed) return@post
+        when {
+            state.video.active -> stopVideo()
+            state.countdown > 0 -> {
+                handler.removeCallbacks(countdownTick)
+                state = state.copy(countdown = 0)
+            }
+            !state.ready || state.busy -> Unit
+            state.captureMode.isVideo -> beginVideo()
+            state.timerSeconds > 0 -> {
+                state = state.copy(countdown = state.timerSeconds)
+                handler.postDelayed(countdownTick, 1000L)
+            }
+            else -> takeStill()
         }
     }
 
-    private fun triggerTapFocusInternal() {
-        val device = cameraDevice ?: return
-        val session = captureSession ?: return
-        val surface = previewSurface ?: return
-        val caps = activeCapabilities ?: return
-
-        try {
-            val builder = device.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
-                addTarget(surface)
-            }
-            applyControlsToRequest(builder, caps, isStillCapture = false)
-            if (caps.hasAutoFocus && _manualControls.value.focusDistance == null) {
-                builder.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_AUTO)
-                builder.set(
-                    CaptureRequest.CONTROL_AF_TRIGGER,
-                    CameraMetadata.CONTROL_AF_TRIGGER_START,
-                )
-            }
-            if (!_manualControls.value.isManualExposure) {
-                builder.set(
-                    CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER,
-                    CameraMetadata.CONTROL_AE_PRECAPTURE_TRIGGER_START,
-                )
-            }
-            session.capture(builder.build(), previewCaptureCallback, cameraHandler)
-            updateRepeatingPreviewInternal()
-        } catch (e: CameraAccessException) {
-            Log.e(DeviceProfile.LOG_TAG, "Tap-to-focus failed", e)
-        } catch (e: IllegalStateException) {
-            Log.w(DeviceProfile.LOG_TAG, "Session closed during tap-to-focus")
+    private val countdownTick = object : Runnable {
+        override fun run() {
+            if (!resumed || state.countdown == 0) return
+            state = state.copy(countdown = state.countdown - 1)
+            if (state.countdown == 0) takeStill() else handler.postDelayed(this, 1000L)
         }
     }
 
-    // -----------------------------------------------------------------------
-    // Phase 1 Single Still Capture (JPEG or RAW+JPEG)
-    // -----------------------------------------------------------------------
+    private fun outputOrientation(r: CameraRequests) =
+        imageOrientation(r.caps.sensorOrientation, orientation, r.caps.lens == CameraLens.FRONT)
 
-    private fun triggerStillCaptureInternal() {
-        val device = cameraDevice ?: return
-        val session = captureSession ?: return
-        val caps = activeCapabilities ?: return
-        val chars = activeCharacteristics ?: return
-        val jpegReader = jpegImageReader ?: return
-
-        val wantRaw = _engineState.value.captureFormat == CaptureFormat.RAW_AND_JPEG &&
-            rawImageReader != null
-        val jpegOrientation = computeJpegOrientation(
-            sensorOrientation = caps.sensorOrientation,
-            deviceOrientation = deviceOrientationDeg,
-            isFront = caps.lensFacing == CameraCharacteristics.LENS_FACING_FRONT,
-        )
-
-        val expectedExpMs = (_manualControls.value.exposureTimeNs ?: lastMeteredExpNs) / 1_000_000L
-        _engineState.update {
-            it.copy(
-                isCapturing = true,
-                longExposureMs = if (expectedExpMs >= 500L) expectedExpMs else 0L,
-                errorMessage = null,
-            )
-        }
-
+    private fun takeStill() {
+        val r = requests ?: return
+        val device = connection.device ?: return
+        val target = outputs ?: return
+        val session = target.session ?: return
+        if (target.video || state.busy || !state.ready) return
         try {
-            val builder = device.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
-                addTarget(jpegReader.surface)
-                if (wantRaw) {
-                    addTarget(rawImageReader!!.surface)
+            state = state.copy(thermalState = thermalGuard.refresh(), errorMessage = null, statusMessage = null)
+            val shot = StillCapture(state, manual.value, r, outputOrientation(r))
+            acquiring = shot
+            val list = shot.build(device, r, state, checkNotNull(target.jpeg).surface, target.raw?.surface)
+            state = state.copy(isCapturing = true, canCancelCapture = shot.count > 1 || shot.exposureMs >= 500L,
+                longExposureMs = if (shot.count == 1) shot.exposureMs else 0L, burstProgress = progress(shot, 0))
+            analysis.value = PreviewAnalysisState()
+            handler.postAtTime({
+                if (acquiring === shot && shot.pairer.expire(SystemClock.uptimeMillis())) {
+                    abortCapture(shot, "Capture timed out")
                 }
-                set(CaptureRequest.JPEG_ORIENTATION, jpegOrientation)
-                set(CaptureRequest.JPEG_QUALITY, 97.toByte())
-            }
-            applyControlsToRequest(builder, caps, isStillCapture = true)
-
-            val meta = FramePairer.CaptureRequestMeta(
-                cameraId = caps.cameraId,
-                expectRaw = wantRaw,
-                jpegOrientation = jpegOrientation,
-                characteristics = chars,
-            )
-
-            session.capture(
-                builder.build(),
-                object : CameraCaptureSession.CaptureCallback() {
-                    override fun onCaptureStarted(
-                        session: CameraCaptureSession,
-                        request: CaptureRequest,
-                        timestamp: Long,
-                        frameNumber: Long,
-                    ) {
-                        framePairer.onCaptureStarted(timestamp, meta)
-                    }
-
-                    override fun onCaptureCompleted(
-                        session: CameraCaptureSession,
-                        request: CaptureRequest,
-                        result: TotalCaptureResult,
-                    ) {
-                        val ts = result.get(CaptureResult.SENSOR_TIMESTAMP)
-                        if (ts != null) {
-                            framePairer.onCaptureCompleted(ts, result)
-                        } else {
-                            _engineState.update {
-                                it.copy(isCapturing = false, longExposureMs = 0L)
-                            }
-                        }
-                    }
-
-                    override fun onCaptureFailed(
-                        session: CameraCaptureSession,
-                        request: CaptureRequest,
-                        failure: CaptureFailure,
-                    ) {
-                        Log.e(DeviceProfile.LOG_TAG, "Still capture failed: ${failure.reason}")
-                        _engineState.update {
-                            it.copy(
-                                isCapturing = false,
-                                longExposureMs = 0L,
-                                errorMessage = "Capture failed (reason=${failure.reason})",
-                            )
-                        }
-                    }
-                },
-                cameraHandler,
-            )
-        } catch (e: CameraAccessException) {
-            Log.e(DeviceProfile.LOG_TAG, "CameraAccessException on still capture", e)
-            _engineState.update {
-                it.copy(
-                    isCapturing = false,
-                    longExposureMs = 0L,
-                    errorMessage = "Capture failed: ${e.message}",
-                )
-            }
-        } catch (e: IllegalStateException) {
-            Log.e(DeviceProfile.LOG_TAG, "IllegalStateException on still capture", e)
-            _engineState.update { it.copy(isCapturing = false, longExposureMs = 0L) }
+            }, shot, shot.pairer.deadlineMs)
+            val callback = stillCallback(shot)
+            if (list.size == 1) session.capture(list.single(), callback, handler)
+            else session.captureBurst(list, callback, handler)
+        } catch (failure: Throwable) {
+            Log.e(DeviceProfile.LOG_TAG, "Cannot start still capture", failure)
+            val message = failure.message ?: "Capture failed"
+            val shot = acquiring
+            if (shot != null) abortCapture(shot, message) else state = state.copy(errorMessage = message)
         }
     }
 
-    // -----------------------------------------------------------------------
-    // Phase 2/3 Night Mode: Thermal-Guarded RAW Burst -> C++20 NEON + LTM Merge
-    // -----------------------------------------------------------------------
+    private fun stillCallback(shot: StillCapture) = object : CameraCaptureSession.CaptureCallback() {
+        override fun onCaptureCompleted(session: CameraCaptureSession, request: CaptureRequest, result: TotalCaptureResult) {
+            if (acquiring !== shot || session !== outputs?.session) return
+            try {
+                shot.result(request, result)
+                checkCapture(shot)
+            } catch (failure: Throwable) {
+                abortCapture(shot, failure.message ?: "Capture metadata error")
+            }
+        }
+        override fun onCaptureFailed(session: CameraCaptureSession, request: CaptureRequest, failure: CaptureFailure) {
+            abortCapture(shot, "${shot.mode.label} frame failed (${failure.reason})")
+        }
+        override fun onCaptureSequenceAborted(session: CameraCaptureSession, sequenceId: Int) {
+            abortCapture(shot, "Capture interrupted")
+        }
+        override fun onCaptureBufferLost(session: CameraCaptureSession, request: CaptureRequest, target: Surface, frameNumber: Long) {
+            abortCapture(shot, "Camera dropped a frame")
+        }
+    }
 
-    private fun triggerNightBurstInternal() {
-        val device = cameraDevice ?: return
-        val session = captureSession ?: return
-        val caps = activeCapabilities ?: return
-        val chars = activeCharacteristics ?: return
-        val rawReader = rawImageReader
-        val rawSize = caps.rawSize
-        if (rawReader == null || rawSize == null) {
-            _engineState.update { it.copy(errorMessage = "RAW_SENSOR unavailable on this lens") }
+    fun cancelCapture() = post { acquiring?.let { abortCapture(it, null) } }
+
+    private fun abortCapture(shot: StillCapture, failure: String?) {
+        if (acquiring !== shot) return
+        // Invalidate the entire output set: delayed images from an aborted burst have no request tags.
+        retireSession()
+        state = state.copy(errorMessage = failure, statusMessage = if (failure == null) "Capture cancelled" else null)
+        reconcile()
+    }
+
+    private fun progress(shot: StillCapture, captured: Int): BurstProgress {
+        if (shot.count == 1) return BurstProgress()
+        val label = "${shot.mode.label} · $captured/${shot.count} · Hold steady"
+        return BurstProgress(true, label, captured, shot.count, shot.mode == CaptureMode.AEB)
+    }
+
+    private fun checkCapture(shot: StillCapture) {
+        val frames = shot.pairer.takeReady(SystemClock.uptimeMillis())
+        if (frames == null) {
+            state = state.copy(burstProgress = progress(shot, shot.pairer.captured))
             return
         }
+        val label = when (shot.mode) {
+            CaptureMode.NIGHT -> "Aligning ${shot.count} RAW frames…"
+            CaptureMode.AEB -> "Saving 3 DNGs + JPG…"
+            CaptureMode.PORTRAIT -> "Rendering portrait…"
+            else -> "Saving…"
+        }
+        state = state.copy(canCancelCapture = false, longExposureMs = 0L,
+            burstProgress = BurstProgress(shot.mode != CaptureMode.PHOTO, label, shot.count, shot.count, shot.mode == CaptureMode.AEB))
+        handler.removeCallbacksAndMessages(shot)
+        // Transfer ownership only after successful submission. A pause can cancel acquisition,
+        // never free a token under a native merge or start a second large job concurrently.
+        saves.execute {
+            val result = runCatching { shot.use { MediaStoreSaver.save(appContext, it, frames) } }
+            result.exceptionOrNull()?.let { Log.e(DeviceProfile.LOG_TAG, "Still processing failed", it) }
+            post {
+                clearCapture()
+                val saved = result.getOrNull()
+                state = if (saved != null) state.copy(lastSavedMedia = saved.media, statusMessage = saved.message)
+                else state.copy(errorMessage = "Save failed: ${result.exceptionOrNull()?.message ?: "storage unavailable"}")
+                refreshPreview()
+            }
+        }
+        acquiring = null
+    }
 
+    private fun clearCapture() {
+        state = state.copy(isCapturing = false, canCancelCapture = false, longExposureMs = 0L, burstProgress = BurstProgress())
+    }
+
+    fun setVideoQuality(quality: VideoQuality) = post {
+        if (!state.captureMode.isVideo || state.busy || quality !in state.video.qualities) return@post
+        val next = state.video.select(quality, state.video.format?.codec)
+        if (next == state.video) return@post
+        retireSession()
+        noAnalysis = false
+        state = state.copy(video = next, errorMessage = null, statusMessage = quality.label)
+        reconcile()
+    }
+
+    fun toggleCodec() = post {
+        if (!state.captureMode.isVideo || state.busy) return@post
+        val current = state.video.format ?: return@post
+        val codec = state.video.codecs.firstOrNull { it != current.codec } ?: return@post
+        state = state.copy(video = state.video.select(current.quality, codec), errorMessage = null)
+    }
+
+    fun cycleBitrate() = post {
+        if (state.captureMode != CaptureMode.PRO_VIDEO || state.busy) return@post
+        val level = Bitrate.entries[(state.video.bitrate.ordinal + 1) % Bitrate.entries.size]
+        state = state.copy(video = state.video.copy(bitrate = level))
+    }
+
+    fun toggleEis() = post {
+        if (state.captureMode.isVideo && !state.busy && requests?.caps?.supportsEis == true) {
+            state = state.copy(video = state.video.copy(eis = !state.video.eis))
+            refreshPreview()
+        }
+    }
+
+    fun toggleTorch() = post {
+        if (state.captureMode.isVideo && state.ready && requests?.caps?.hasTorch == true) {
+            state = state.copy(video = state.video.copy(torch = !state.video.torch))
+            refreshPreview()
+        }
+    }
+
+    private fun micPermission() = appContext.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+
+    fun microphone(enabled: Boolean, denied: Boolean = false) = post {
+        if (state.busy) return@post
+        val use = enabled && micPermission()
+        state = state.copy(video = state.video.copy(microphone = use),
+            statusMessage = when {
+                use -> "Microphone on"
+                denied -> "Microphone denied · recording muted"
+                else -> "Recording muted"
+            })
+    }
+
+    private fun beginVideo() {
+        val r = requests ?: return
+        val quality = state.video.format?.quality ?: return
         val thermal = thermalGuard.refresh()
-        if (thermal.burstBlocked) {
-            _engineState.update {
-                it.copy(errorMessage = "Thermal guard: device too hot (${thermal.batteryTempC}C) for Night burst")
-            }
+        state = state.copy(thermalState = thermal)
+        if (thermal.blocksVideo(quality)) {
+            state = state.copy(errorMessage = "Too hot for ${quality.label} · cool down first")
             return
         }
+        videoOrientation = outputOrientation(r)
+        val mic = state.video.microphone && micPermission()
+        state = state.copy(video = state.video.copy(stage = RecordingStage.PREPARING, microphone = mic),
+            statusMessage = "Preparing ${quality.label}…", errorMessage = null)
+        retireSession()
+        reconcile()
+    }
 
-        val requestedFrames = _engineState.value.nightFrameCount.coerceIn(4, 8)
-        val frameCount = minOf(requestedFrames, thermal.maxNightFrames)
-        val useLtm = _engineState.value.localToneMappingEnabled
-        val controls = _manualControls.value
-
-        val baseIso = controls.iso ?: lastMeteredIso
-        val baseExpNs = controls.exposureTimeNs ?: lastMeteredExpNs
-        val (burstIso, burstExpNs) = if (controls.isManualExposure) {
-            baseIso.coerceIn(caps.isoRange.lower, caps.isoRange.upper) to
-                baseExpNs.coerceIn(caps.exposureTimeRangeNs.lower, caps.exposureTimeRangeNs.upper)
-        } else {
-            val targetExp = (baseExpNs * 0.71).toLong()
-                .coerceIn(
-                    caps.exposureTimeRangeNs.lower,
-                    minOf(caps.exposureTimeRangeNs.upper, DeviceProfile.NIGHT_HANDHELD_MAX_EXP_NS),
-                )
-            val scale = if (targetExp > 0L) (baseExpNs * 0.71) / targetExp.toDouble() else 1.0
-            val targetIso = (baseIso * scale).roundToInt()
-                .coerceIn(caps.isoRange.lower, caps.isoRange.upper)
-            targetIso to targetExp
-        }
-
-        val orientation = computeJpegOrientation(
-            sensorOrientation = caps.sensorOrientation,
-            deviceOrientation = deviceOrientationDeg,
-            isFront = caps.lensFacing == CameraCharacteristics.LENS_FACING_FRONT,
-        )
-
-        val estNoiseSigma = (6.0f + (burstIso / 400.0f) * 3.5f).coerceIn(8.0f, 36.0f)
-
-        synchronized(nightLock) {
-            nightProcessor.beginBurst(
-                rawSize = rawSize,
-                maxFrames = frameCount,
-                blackLevel = caps.blackLevel,
-                whiteLevel = caps.whiteLevel,
-                noiseSigma = estNoiseSigma,
-            )
-            nightBurstActive = true
-            nightTargetFrames = frameCount
-            nightReceivedImages = 0
-            nightResults.clear()
-            nightBurstCameraId = caps.cameraId
-            nightBurstChars = chars
-            nightBurstOrientation = orientation
-            nightBurstStartMs = System.currentTimeMillis()
-            nightBurstUseLtm = useLtm
-        }
-
-        _engineState.update {
-            it.copy(
-                isCapturing = true,
-                burstProgress = BurstProgress(
-                    active = true,
-                    phaseLabel = "Capturing 0/$frameCount — Hold steady",
-                    framesCaptured = 0,
-                    totalFrames = frameCount,
-                    isAeb = false,
-                ),
-                errorMessage = null,
-            )
-        }
-
-        try {
-            val requests = List(frameCount) {
-                device.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
-                    addTarget(rawReader.surface)
-                    set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_OFF)
-                    set(CaptureRequest.SENSOR_SENSITIVITY, burstIso)
-                    set(CaptureRequest.SENSOR_EXPOSURE_TIME, burstExpNs)
-                    set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_OFF)
-                    if (caps.hasAutoFocus) {
-                        val focusDist = (controls.focusDistance ?: lastMeteredFocusDist)
-                            .coerceIn(0f, caps.minFocusDistance)
-                        set(CaptureRequest.LENS_FOCUS_DISTANCE, focusDist)
-                    }
-                    set(CaptureRequest.CONTROL_AWB_LOCK, true)
-                    set(CaptureRequest.NOISE_REDUCTION_MODE, CameraMetadata.NOISE_REDUCTION_MODE_OFF)
-                    set(CaptureRequest.EDGE_MODE, CameraMetadata.EDGE_MODE_OFF)
-                }.build()
+    private fun prepareRecorder(r: CameraRequests): Boolean {
+        val clip = VideoRecorder(appContext, state.video)
+        recorder = clip
+        return try {
+            clip.prepare(r.caps.cameraId, videoOrientation) { message ->
+                post { if (recorder === clip) recorderFailed(message) }
             }
-
-            Log.i(
-                DeviceProfile.LOG_TAG,
-                "Starting Night Burst on ID '${caps.cameraId}': ${frameCount}x RAW (ltm=$useLtm), " +
-                    "ISO=$burstIso, exp=${burstExpNs / 1_000_000.0}ms",
-            )
-
-            session.captureBurst(
-                requests,
-                object : CameraCaptureSession.CaptureCallback() {
-                    override fun onCaptureCompleted(
-                        session: CameraCaptureSession,
-                        request: CaptureRequest,
-                        result: TotalCaptureResult,
-                    ) {
-                        var shouldMerge = false
-                        synchronized(nightLock) {
-                            if (!nightBurstActive) return
-                            nightResults.add(result)
-                            if (nightResults.size >= nightTargetFrames &&
-                                nightReceivedImages >= nightTargetFrames
-                            ) {
-                                nightBurstActive = false
-                                shouldMerge = true
-                            }
-                        }
-                        if (shouldMerge) {
-                            launchNightMerge()
-                        }
-                    }
-
-                    override fun onCaptureFailed(
-                        session: CameraCaptureSession,
-                        request: CaptureRequest,
-                        failure: CaptureFailure,
-                    ) {
-                        Log.w(DeviceProfile.LOG_TAG, "Night burst frame failed: ${failure.reason}")
-                    }
-                },
-                cameraHandler,
-            )
-        } catch (e: CameraAccessException) {
-            Log.e(DeviceProfile.LOG_TAG, "Night burst captureBurst failed", e)
-            cancelNightBurstLocked()
-            _engineState.update {
-                it.copy(
-                    isCapturing = false,
-                    burstProgress = BurstProgress(),
-                    errorMessage = "Night burst failed: ${e.message}",
-                )
-            }
-        } catch (e: IllegalStateException) {
-            Log.e(DeviceProfile.LOG_TAG, "Session closed during Night burst", e)
-            cancelNightBurstLocked()
-            _engineState.update {
-                it.copy(isCapturing = false, burstProgress = BurstProgress())
-            }
+            true
+        } catch (failure: Throwable) {
+            Log.e(DeviceProfile.LOG_TAG, "Recorder preparation failed", failure)
+            recorderFailed(if (state.video.microphone) "Recording unavailable · try muted" else "Cannot prepare recording")
+            false
         }
     }
 
-    private fun onNightRawImageAvailable(image: Image) {
-        var count = 0
-        var target = 8
-        var shouldMerge = false
-
-        synchronized(nightLock) {
-            if (!nightBurstActive) {
-                image.close()
+    private fun startRecorder() {
+        try {
+            val format = checkNotNull(state.video.format)
+            if (thermalGuard.refresh().blocksVideo(format.quality)) {
+                recorderFailed("Too hot to start recording")
                 return
             }
-            count = nightProcessor.addFrameAndClose(image)
-            nightReceivedImages = count
-            target = nightTargetFrames
-            if (nightReceivedImages >= nightTargetFrames && nightResults.size >= nightTargetFrames) {
-                nightBurstActive = false
-                shouldMerge = true
-            }
-        }
-
-        _engineState.update {
-            it.copy(
-                burstProgress = BurstProgress(
-                    active = true,
-                    phaseLabel = if (shouldMerge) {
-                        "Aligning & Merging ${target}x RAW..."
-                    } else {
-                        "Capturing $count/$target — Hold steady"
-                    },
-                    framesCaptured = count,
-                    totalFrames = target,
-                    isAeb = false,
-                ),
-            )
-        }
-
-        if (shouldMerge) {
-            launchNightMerge()
+            checkNotNull(recorder).start()
+            state = state.copy(video = state.video.copy(stage = RecordingStage.RECORDING), statusMessage = null)
+            meterTick.run()
+        } catch (failure: Throwable) {
+            Log.e(DeviceProfile.LOG_TAG, "Recorder start failed", failure)
+            recorderFailed("Cannot start recording")
         }
     }
 
-    private fun launchNightMerge() {
-        val resultsSnapshot: List<TotalCaptureResult>
-        val cameraId: String
-        val chars: CameraCharacteristics
-        val orientation: Int
-        val startMs: Long
-        val totalFrames: Int
-        val useLtm: Boolean
-
-        synchronized(nightLock) {
-            resultsSnapshot = nightResults.toList()
-            cameraId = nightBurstCameraId
-            chars = nightBurstChars ?: return
-            orientation = nightBurstOrientation
-            startMs = nightBurstStartMs
-            totalFrames = nightReceivedImages
-            useLtm = nightBurstUseLtm
-        }
-
-        computeScope.launch {
-            try {
-                val firstResult = resultsSnapshot.firstOrNull()
-                val gains = firstResult?.get(CaptureResult.COLOR_CORRECTION_GAINS)
-                val rGain = gains?.red?.coerceIn(0.8f, 3.5f) ?: 1.6f
-                val gGain = gains?.let { 0.5f * (it.greenEven + it.greenOdd) }?.coerceIn(0.8f, 1.5f) ?: 1.0f
-                val bGain = gains?.blue?.coerceIn(0.8f, 3.5f) ?: 1.6f
-
-                val mergeStart = System.currentTimeMillis()
-                val output = nightProcessor.mergeAndFinish(rGain, gGain, bGain, useLtm)
-                val mergeMs = System.currentTimeMillis() - mergeStart
-
-                if (output == null) {
-                    _engineState.update {
-                        it.copy(
-                            isCapturing = false,
-                            burstProgress = BurstProgress(),
-                            errorMessage = "Night merge returned no output",
-                        )
-                    }
-                    return@launch
-                }
-
-                val refResult = resultsSnapshot.getOrElse(output.referenceFrameIndex) {
-                    resultsSnapshot.first()
-                }
-
-                _engineState.update {
-                    it.copy(
-                        burstProgress = it.burstProgress.copy(phaseLabel = "Saving Night DNG + JPG..."),
-                    )
-                }
-
-                val saved = MediaStoreSaver.saveNightMerge(
-                    context = appContext,
-                    cameraId = cameraId,
-                    characteristics = chars,
-                    referenceResult = refResult,
-                    mergeOutput = output,
-                    jpegOrientation = orientation,
-                    frameCount = totalFrames,
-                )
-
-                val totalSec = (System.currentTimeMillis() - startMs) / 1000.0
-                _engineState.update {
-                    it.copy(
-                        isCapturing = false,
-                        burstProgress = BurstProgress(),
-                        lastSavedMedia = saved,
-                        statusMessage = String.format(
-                            java.util.Locale.US,
-                            "Night %dF %s saved (%.1fs)",
-                            totalFrames,
-                            if (useLtm) "LTM" else "Filmic",
-                            totalSec,
-                        ),
-                        errorMessage = null,
-                    )
-                }
-                Log.i(
-                    DeviceProfile.LOG_TAG,
-                    "Night merge complete: merge=${mergeMs}ms, total=${totalSec}s",
-                )
-            } catch (t: Throwable) {
-                Log.e(DeviceProfile.LOG_TAG, "Night Mode merge/save failed", t)
-                _engineState.update {
-                    it.copy(
-                        isCapturing = false,
-                        burstProgress = BurstProgress(),
-                        errorMessage = "Night merge failed: ${t.message}",
-                    )
-                }
-            }
-        }
-    }
-
-    // -----------------------------------------------------------------------
-    // Phase 3 AEB: 3-Frame (-2, 0, +2 EV) RAW Bracketing Burst
-    // -----------------------------------------------------------------------
-
-    private fun triggerAebBurstInternal() {
-        val device = cameraDevice ?: return
-        val session = captureSession ?: return
-        val caps = activeCapabilities ?: return
-        val chars = activeCharacteristics ?: return
-        val rawReader = rawImageReader
-        val jpegReader = jpegImageReader
-        val rawSize = caps.rawSize
-        if (rawReader == null || rawSize == null || jpegReader == null) {
-            _engineState.update { it.copy(errorMessage = "RAW_SENSOR unavailable for AEB") }
-            return
-        }
-
-        val controls = _manualControls.value
-        val baseIso = (controls.iso ?: lastMeteredIso).coerceIn(caps.isoRange.lower, caps.isoRange.upper)
-        val baseExpNs = (controls.exposureTimeNs ?: lastMeteredExpNs)
-            .coerceIn(caps.exposureTimeRangeNs.lower, caps.exposureTimeRangeNs.upper)
-
-        // Compute (-2 EV = 0.25x, 0 EV = 1.0x, +2 EV = 4.0x) exposure pairs
-        val brackets = listOf(0.25, 1.0, 4.0).map { mult ->
-            val maxExp = if (controls.isManualExposure) {
-                caps.exposureTimeRangeNs.upper
-            } else {
-                minOf(caps.exposureTimeRangeNs.upper, DeviceProfile.AEB_MAX_EXP_NS)
-            }
-            val desiredExp = (baseExpNs * mult).toLong()
-            val clampedExp = desiredExp.coerceIn(caps.exposureTimeRangeNs.lower, maxExp)
-            val remainingMult = if (clampedExp > 0L) (baseExpNs * mult) / clampedExp.toDouble() else 1.0
-            val clampedIso = (baseIso * remainingMult).roundToInt()
-                .coerceIn(caps.isoRange.lower, caps.isoRange.upper)
-            clampedIso to clampedExp
-        }
-
-        val orientation = computeJpegOrientation(
-            sensorOrientation = caps.sensorOrientation,
-            deviceOrientation = deviceOrientationDeg,
-            isFront = caps.lensFacing == CameraCharacteristics.LENS_FACING_FRONT,
-        )
-
-        synchronized(aebLock) {
-            aebActive = true
-            aebRawBuffers.clear()
-            aebResults.clear()
-            aebCenterJpeg = null
-            aebRawSize = rawSize
-            aebCameraId = caps.cameraId
-            aebChars = chars
-            aebOrientation = orientation
-        }
-
-        _engineState.update {
-            it.copy(
-                isCapturing = true,
-                burstProgress = BurstProgress(
-                    active = true,
-                    phaseLabel = "AEB Capturing 0/3 (-2, 0, +2 EV)...",
-                    framesCaptured = 0,
-                    totalFrames = 3,
-                    isAeb = true,
-                ),
-                errorMessage = null,
-            )
-        }
-
+    fun pauseOrResume() = post {
+        if (!state.video.active) return@post
         try {
-            val requests = brackets.mapIndexed { idx, (iso, expNs) ->
-                device.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
-                    addTarget(rawReader.surface)
-                    if (idx == 1) {
-                        addTarget(jpegReader.surface)
-                        set(CaptureRequest.JPEG_ORIENTATION, orientation)
-                        set(CaptureRequest.JPEG_QUALITY, 95.toByte())
-                    }
-                    set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_OFF)
-                    set(CaptureRequest.SENSOR_SENSITIVITY, iso)
-                    set(CaptureRequest.SENSOR_EXPOSURE_TIME, expNs)
-                    set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_OFF)
-                    if (caps.hasAutoFocus) {
-                        val focusDist = (controls.focusDistance ?: lastMeteredFocusDist)
-                            .coerceIn(0f, caps.minFocusDistance)
-                        set(CaptureRequest.LENS_FOCUS_DISTANCE, focusDist)
-                    }
-                    set(CaptureRequest.CONTROL_AWB_LOCK, true)
-                }.build()
-            }
-
-            Log.i(
-                DeviceProfile.LOG_TAG,
-                "Starting AEB 3x RAW burst on ID '${caps.cameraId}': $brackets",
-            )
-
-            session.captureBurst(
-                requests,
-                object : CameraCaptureSession.CaptureCallback() {
-                    override fun onCaptureCompleted(
-                        session: CameraCaptureSession,
-                        request: CaptureRequest,
-                        result: TotalCaptureResult,
-                    ) {
-                        var shouldSave = false
-                        synchronized(aebLock) {
-                            if (!aebActive) return
-                            aebResults.add(result)
-                            if (aebResults.size >= 3 && aebRawBuffers.size >= 3 && aebCenterJpeg != null) {
-                                aebActive = false
-                                shouldSave = true
-                            }
-                        }
-                        if (shouldSave) launchAebSave()
-                    }
-
-                    override fun onCaptureFailed(
-                        session: CameraCaptureSession,
-                        request: CaptureRequest,
-                        failure: CaptureFailure,
-                    ) {
-                        Log.w(DeviceProfile.LOG_TAG, "AEB frame failed: ${failure.reason}")
-                    }
-                },
-                cameraHandler,
-            )
-        } catch (e: CameraAccessException) {
-            Log.e(DeviceProfile.LOG_TAG, "AEB captureBurst failed", e)
-            cancelAebLocked()
-            _engineState.update {
-                it.copy(
-                    isCapturing = false,
-                    burstProgress = BurstProgress(),
-                    errorMessage = "AEB failed: ${e.message}",
-                )
-            }
-        } catch (e: IllegalStateException) {
-            Log.e(DeviceProfile.LOG_TAG, "Session closed during AEB", e)
-            cancelAebLocked()
-            _engineState.update { it.copy(isCapturing = false, burstProgress = BurstProgress()) }
+            checkNotNull(recorder).pauseOrResume()
+            val stage = if (state.video.stage == RecordingStage.RECORDING) RecordingStage.PAUSED else RecordingStage.RECORDING
+            state = state.copy(video = state.video.copy(stage = stage))
+            handler.removeCallbacks(meterTick)
+            meterTick.run()
+        } catch (failure: Throwable) {
+            Log.w(DeviceProfile.LOG_TAG, "Pause/resume failed", failure)
+            stopVideo("Pause failed · recording stopped")
         }
     }
 
-    private fun onAebRawImageAvailable(image: Image) {
-        var count = 0
-        var shouldSave = false
-        try {
-            val plane = image.planes[0]
-            val rowBytes = image.width * 2
-            val packed = ByteBuffer.allocateDirect(rowBytes * image.height)
-            val src = plane.buffer.duplicate()
-            if (plane.rowStride == rowBytes) {
-                src.rewind()
-                packed.put(src)
-            } else {
-                val rowScratch = ByteArray(rowBytes)
-                for (y in 0 until image.height) {
-                    src.position(y * plane.rowStride)
-                    src.get(rowScratch, 0, rowBytes)
-                    packed.put(rowScratch)
-                }
-            }
-            packed.rewind()
-
-            synchronized(aebLock) {
-                if (!aebActive) return
-                aebRawBuffers.add(packed)
-                count = aebRawBuffers.size
-                if (aebResults.size >= 3 && aebRawBuffers.size >= 3 && aebCenterJpeg != null) {
-                    aebActive = false
-                    shouldSave = true
-                }
-            }
-        } finally {
-            image.close()
-        }
-
-        _engineState.update {
-            it.copy(
-                burstProgress = BurstProgress(
-                    active = true,
-                    phaseLabel = if (shouldSave) "Saving 3x AEB DNG..." else "AEB Captured $count/3...",
-                    framesCaptured = count,
-                    totalFrames = 3,
-                    isAeb = true,
-                ),
-            )
-        }
-        if (shouldSave) launchAebSave()
+    private fun stopVideo(reason: String? = null) {
+        if (!state.video.active) return
+        handler.removeCallbacks(meterTick)
+        state = state.copy(video = state.video.copy(stage = RecordingStage.STOPPING, torch = false),
+            errorMessage = reason, statusMessage = "Finishing video…")
+        retireSession()
+        reconcile() // finishRecorder runs after onClosed, or immediately on pause/device loss
     }
 
-    private fun onAebJpegImageAvailable(image: Image) {
-        var shouldSave = false
-        try {
-            val buf = image.planes[0].buffer
-            val bytes = ByteArray(buf.remaining())
-            buf.get(bytes)
-            synchronized(aebLock) {
-                if (!aebActive) return
-                aebCenterJpeg = bytes
-                if (aebResults.size >= 3 && aebRawBuffers.size >= 3) {
-                    aebActive = false
-                    shouldSave = true
-                }
-            }
-        } finally {
-            image.close()
-        }
-        if (shouldSave) launchAebSave()
+    private fun recorderFailed(message: String) {
+        // Drop every unpublishable file and recorder surface, including asynchronous prepare failures.
+        closeDevice(saveVideo = false)
+        state = state.copy(errorMessage = message, video = state.video.copy(torch = false))
+        reconcile()
     }
 
-    private fun launchAebSave() {
-        val buffers: List<ByteBuffer>
-        val results: List<TotalCaptureResult>
-        val centerJpeg: ByteArray?
-        val cameraId: String
-        val chars: CameraCharacteristics
-        val orientation: Int
-        val rawSize: Size
+    private fun finishRecorder(save: Boolean) {
+        handler.removeCallbacks(meterTick)
+        val clip = recorder
+        recorder = null
+        val result = runCatching { clip?.finish(save) }
+        val media = result.getOrNull()
+        meter.value = RecordingMeter()
+        state = state.copy(video = state.video.copy(stage = RecordingStage.IDLE, torch = false),
+            lastSavedMedia = media ?: state.lastSavedMedia,
+            statusMessage = if (media != null) "Saved video" else null,
+            errorMessage = if (result.isFailure) "Recording could not be saved" else state.errorMessage)
+        result.exceptionOrNull()?.let { Log.w(DeviceProfile.LOG_TAG, "Discarded recording", it) }
+    }
 
-        synchronized(aebLock) {
-            buffers = aebRawBuffers.toList()
-            results = aebResults.toList()
-            centerJpeg = aebCenterJpeg
-            cameraId = aebCameraId
-            chars = aebChars ?: return
-            orientation = aebOrientation
-            rawSize = aebRawSize
-            aebRawBuffers.clear()
-            aebResults.clear()
-            aebCenterJpeg = null
-        }
-
-        ioScope.launch {
-            try {
-                val count = minOf(buffers.size, results.size, aebEvTags.size)
-                val payloads = List(count) { idx ->
-                    MediaStoreSaver.AebFramePayload(
-                        evTag = aebEvTags[idx],
-                        rawSize = rawSize,
-                        rawBuffer = buffers[idx],
-                        captureResult = results[idx],
-                    )
-                }
-                val saved = MediaStoreSaver.saveAebBracket(
-                    context = appContext,
-                    cameraId = cameraId,
-                    characteristics = chars,
-                    frames = payloads,
-                    centerJpegBytes = centerJpeg,
-                    jpegOrientation = orientation,
-                )
-                _engineState.update {
-                    it.copy(
-                        isCapturing = false,
-                        burstProgress = BurstProgress(),
-                        lastSavedMedia = saved ?: it.lastSavedMedia,
-                        statusMessage = "Saved 3x AEB RAW (-2, 0, +2 EV)",
-                        errorMessage = null,
-                    )
-                }
-            } catch (t: Throwable) {
-                Log.e(DeviceProfile.LOG_TAG, "AEB save failed", t)
-                _engineState.update {
-                    it.copy(
-                        isCapturing = false,
-                        burstProgress = BurstProgress(),
-                        errorMessage = "AEB save failed: ${t.message}",
-                    )
-                }
-            }
+    private val meterTick = object : Runnable {
+        override fun run() {
+            val clip = recorder ?: return
+            if (!state.video.active || !resumed) return
+            meter.value = clip.meter()
+            if (state.video.stage == RecordingStage.RECORDING) handler.postDelayed(this, 125L)
         }
     }
 
-    private fun cancelNightBurstLocked() {
-        synchronized(nightLock) {
-            nightBurstActive = false
-            nightProcessor.cancel()
-            nightResults.clear()
+    private val thermalTick = object : Runnable {
+        override fun run() {
+            if (!resumed || released) return
+            onThermal(thermalGuard.refresh())
+            handler.postDelayed(this, 5_000L)
         }
     }
 
-    private fun cancelAebLocked() {
-        synchronized(aebLock) {
-            aebActive = false
-            aebRawBuffers.clear()
-            aebResults.clear()
-            aebCenterJpeg = null
+    private fun onThermal(thermal: ThermalGuardState) {
+        if (!resumed || released) return
+        state = state.copy(thermalState = thermal)
+        val format = state.video.format
+        if (state.video.active && format != null && thermal.blocksVideo(format.quality)) {
+            stopVideo("Thermal guard · recording stopped")
         }
-    }
-
-    private val previewCaptureCallback = object : CameraCaptureSession.CaptureCallback() {
-        override fun onCaptureCompleted(
-            session: CameraCaptureSession,
-            request: CaptureRequest,
-            result: TotalCaptureResult,
-        ) {
-            val iso = result.get(CaptureResult.SENSOR_SENSITIVITY)
-            val expNs = result.get(CaptureResult.SENSOR_EXPOSURE_TIME)
-            val focusDist = result.get(CaptureResult.LENS_FOCUS_DISTANCE)
-            if (iso != null && !_manualControls.value.isManualExposure) {
-                lastMeteredIso = iso
-            }
-            if (expNs != null && !_manualControls.value.isManualExposure) {
-                lastMeteredExpNs = expNs
-            }
-            if (focusDist != null) {
-                lastMeteredFocusDist = focusDist
-            }
-
-            val now = System.currentTimeMillis()
-            if (now - lastTelemetryPushMs < 180L) return
-            lastTelemetryPushMs = now
-
-            val afState = when (result.get(CaptureResult.CONTROL_AF_STATE)) {
-                CaptureResult.CONTROL_AF_STATE_FOCUSED_LOCKED,
-                CaptureResult.CONTROL_AF_STATE_PASSIVE_FOCUSED -> "AF OK"
-                CaptureResult.CONTROL_AF_STATE_ACTIVE_SCAN,
-                CaptureResult.CONTROL_AF_STATE_PASSIVE_SCAN -> "AF..."
-                CaptureResult.CONTROL_AF_STATE_NOT_FOCUSED_LOCKED -> "AF MISS"
-                else -> if (_manualControls.value.focusDistance != null) "MF" else "AF"
-            }
-
-            val aeState = when (result.get(CaptureResult.CONTROL_AE_STATE)) {
-                CaptureResult.CONTROL_AE_STATE_CONVERGED -> "AE OK"
-                CaptureResult.CONTROL_AE_STATE_LOCKED -> "AE LOCK"
-                CaptureResult.CONTROL_AE_STATE_SEARCHING -> "AE..."
-                else -> if (_manualControls.value.isManualExposure) "M" else "AE"
-            }
-
-            _engineState.update {
-                it.copy(
-                    telemetry = LiveTelemetry(
-                        iso = iso ?: it.telemetry.iso,
-                        exposureTimeNs = expNs ?: it.telemetry.exposureTimeNs,
-                        focusDistance = focusDist ?: it.telemetry.focusDistance,
-                        afStateLabel = afState,
-                        aeStateLabel = aeState,
-                    ),
-                )
-            }
+        if (thermal.burstBlocked) acquiring?.takeIf { it.mode == CaptureMode.NIGHT }?.let {
+            abortCapture(it, "Thermal guard · burst cancelled")
         }
-    }
-
-    private fun closeSessionOnlyInternal() {
-        cancelNightBurstLocked()
-        cancelAebLocked()
-        try {
-            captureSession?.stopRepeating()
-        } catch (_: Throwable) {
-        }
-        try {
-            captureSession?.abortCaptures()
-        } catch (_: Throwable) {
-        }
-        try {
-            captureSession?.close()
-        } catch (_: Throwable) {
-        }
-        captureSession = null
-
-        try {
-            jpegImageReader?.close()
-        } catch (_: Throwable) {
-        }
-        jpegImageReader = null
-
-        try {
-            rawImageReader?.close()
-        } catch (_: Throwable) {
-        }
-        rawImageReader = null
-
-        try {
-            analysisImageReader?.close()
-        } catch (_: Throwable) {
-        }
-        analysisImageReader = null
-
-        framePairer.clearPending()
-    }
-
-    private fun closeCameraInternal() {
-        if (!openCloseLock.tryAcquire(2500L, TimeUnit.MILLISECONDS)) {
-            Log.w(DeviceProfile.LOG_TAG, "Timeout acquiring openCloseLock during close")
-        }
-        try {
-            closeSessionOnlyInternal()
-            val id = cameraDevice?.id
-            try {
-                cameraDevice?.close()
-            } catch (_: Throwable) {
-            }
-            if (id != null) {
-                Log.i(DeviceProfile.LOG_TAG, "Closed camera ID '$id'")
-            }
-            cameraDevice = null
-            _engineState.update {
-                it.copy(
-                    isCameraOpen = false,
-                    isCapturing = false,
-                    longExposureMs = 0L,
-                    burstProgress = BurstProgress(),
-                )
-            }
-        } finally {
-            openCloseLock.release()
-        }
-    }
-
-    private fun computeJpegOrientation(
-        sensorOrientation: Int,
-        deviceOrientation: Int,
-        isFront: Boolean,
-    ): Int {
-        val snapped = ((deviceOrientation + 45) / 90 * 90) % 360
-        return if (isFront) {
-            (sensorOrientation - snapped + 360) % 360
-        } else {
-            (sensorOrientation + snapped) % 360
-        }
-    }
-
-    private fun computeMeteringRect(
-        normX: Float,
-        normY: Float,
-        activeArray: Rect,
-        sensorOrientation: Int,
-        isFront: Boolean,
-    ): MeteringRectangle {
-        val u = if (isFront) 1f - normX else normX
-        val v = normY
-
-        val sensorNormX: Float
-        val sensorNormY: Float
-        when (sensorOrientation) {
-            90 -> {
-                sensorNormX = v
-                sensorNormY = 1f - u
-            }
-            270 -> {
-                sensorNormX = 1f - v
-                sensorNormY = u
-            }
-            180 -> {
-                sensorNormX = 1f - u
-                sensorNormY = 1f - v
-            }
-            else -> {
-                sensorNormX = u
-                sensorNormY = v
-            }
-        }
-
-        val cx = (sensorNormX * activeArray.width()).roundToInt()
-        val cy = (sensorNormY * activeArray.height()).roundToInt()
-        val halfW = (activeArray.width() * 0.08f).roundToInt()
-        val halfH = (activeArray.height() * 0.08f).roundToInt()
-
-        val left = (cx - halfW).coerceIn(0, activeArray.width() - 1)
-        val top = (cy - halfH).coerceIn(0, activeArray.height() - 1)
-        val right = (cx + halfW).coerceIn(left + 1, activeArray.width())
-        val bottom = (cy + halfH).coerceIn(top + 1, activeArray.height())
-
-        return MeteringRectangle(
-            Rect(left, top, right, bottom),
-            MeteringRectangle.METERING_WEIGHT_MAX - 1,
-        )
     }
 }

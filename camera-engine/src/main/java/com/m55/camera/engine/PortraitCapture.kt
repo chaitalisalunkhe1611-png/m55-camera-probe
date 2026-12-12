@@ -1,0 +1,76 @@
+package com.m55.camera.engine
+
+import android.graphics.Bitmap
+import android.graphics.ColorSpace
+import android.graphics.ImageDecoder
+import android.os.SystemClock
+import android.util.Log
+import com.google.android.gms.tasks.Tasks
+import com.google.mlkit.vision.common.InputImage
+import com.google.mlkit.vision.segmentation.Segmentation
+import com.google.mlkit.vision.segmentation.selfie.SelfieSegmenterOptions
+import com.m55.camera.night.PortraitProcessor
+import java.nio.ByteBuffer
+import java.util.concurrent.Executor
+import java.util.concurrent.TimeUnit
+import kotlin.math.roundToInt
+
+/** Single-image person segmentation, never a stream attached to a Camera2 session. */
+internal object PortraitCapture {
+    // Called only on the save worker. ImageDecoder honours EXIF as well as physically rotated JPEGs.
+    fun render(jpeg: ByteBuffer, aperture: Float): Bitmap? {
+        val bitmap = ImageDecoder.decodeBitmap(ImageDecoder.createSource(jpeg.duplicate())) { decoder, info, _ ->
+            val size = info.size
+            require(size.width in 1..4080 && size.height in 1..4080 && size.width * size.height <= 4080 * 3060)
+            decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+            decoder.isMutableRequired = true
+            decoder.setTargetColorSpace(ColorSpace.get(ColorSpace.Named.SRGB))
+        }
+        var keep = false
+        try {
+            keep = segmentAndBlur(bitmap, aperture)
+            return bitmap.takeIf { keep }
+        } finally {
+            if (!keep) bitmap.recycle()
+        }
+    }
+
+    private fun segmentAndBlur(bitmap: Bitmap, aperture: Float): Boolean {
+        val options = SelfieSegmenterOptions.Builder()
+            .setDetectorMode(SelfieSegmenterOptions.SINGLE_IMAGE_MODE)
+            .build()
+        val segmenter = Segmentation.getClient(options)
+        var input: Bitmap? = null
+        var deferred = false
+        fun release() {
+            runCatching { segmenter.close() }
+            input?.recycle()
+        }
+        try {
+            val scale = 512f / maxOf(bitmap.width, bitmap.height)
+            val small = Bitmap.createScaledBitmap(
+                bitmap, (bitmap.width * scale).roundToInt(), (bitmap.height * scale).roundToInt(), true,
+            )
+            check(small !== bitmap)
+            input = small
+            val task = segmenter.process(InputImage.fromBitmap(small, 0))
+            val mask = try {
+                Tasks.await(task, 15, TimeUnit.SECONDS)
+            } catch (failure: Exception) {
+                // A timeout is not cancellation: ML Kit may still be reading its input.
+                if (!task.isComplete) {
+                    deferred = true
+                    task.addOnCompleteListener(Executor { it.run() }) { release() }
+                }
+                throw failure
+            }
+            val t0 = SystemClock.elapsedRealtime()
+            val confidence = mask.buffer.apply { rewind() }
+            val rendered = PortraitProcessor.render(bitmap, confidence, mask.width, mask.height, aperture)
+            Log.i(DeviceProfile.LOG_TAG, "Portrait native ${bitmap.width}x${bitmap.height}: ${SystemClock.elapsedRealtime() - t0}ms rendered=$rendered")
+            return rendered
+        } finally {
+            if (!deferred) release()
+        }
+    }
+}

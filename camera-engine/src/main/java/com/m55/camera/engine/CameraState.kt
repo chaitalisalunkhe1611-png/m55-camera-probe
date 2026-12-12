@@ -1,6 +1,5 @@
 package com.m55.camera.engine
 
-import android.graphics.Bitmap
 import android.net.Uri
 import android.util.Size
 
@@ -13,6 +12,12 @@ enum class CaptureMode(val label: String) {
     PHOTO("PHOTO"),
     NIGHT("NIGHT"),
     AEB("AEB"),
+    PORTRAIT("PORTRAIT"),
+    VIDEO("VIDEO"),
+    PRO_VIDEO("PRO VIDEO");
+
+    val isVideo get() = this == VIDEO || this == PRO_VIDEO
+    val hasManualControls get() = this != VIDEO && this != PORTRAIT
 }
 
 enum class CaptureFormat(val label: String) {
@@ -58,9 +63,9 @@ data class FocusReticleState(
 )
 
 data class SavedMediaInfo(
-    val jpegUri: Uri,
+    val uri: Uri,
     val displayName: String,
-    val hasDng: Boolean,
+    val mimeType: String,
     val savedAtMs: Long,
 )
 
@@ -74,9 +79,19 @@ data class BurstProgress(
 
 data class PreviewAnalysisState(
     val histogramBins: FloatArray? = null,
-    val peakingBitmap: Bitmap? = null,
+    val hasMask: Boolean = false,
     val frameId: Long = 0L,
 )
+
+data class AnalysisFlags(
+    val histogram: Boolean = false,
+    val peaking: Boolean = false,
+    val zebras: Boolean = false,
+) {
+    val enabled get() = histogram || peaking || zebras
+}
+
+data class PortraitSettings(val aperture: Float = 2.8f, val saveOriginal: Boolean = false)
 
 data class CameraEngineState(
     val activeLens: CameraLens = CameraLens.MAIN,
@@ -84,16 +99,26 @@ data class CameraEngineState(
     val nightFrameCount: Int = 8,
     val localToneMappingEnabled: Boolean = true,
     val captureFormat: CaptureFormat = CaptureFormat.RAW_AND_JPEG,
-    val isCameraOpen: Boolean = false,
+    val ready: Boolean = false, // Set only after a successful repeating request.
+    val analysisAvailable: Boolean = false,
+    val video: VideoState = VideoState(),
+    val portrait: PortraitSettings = PortraitSettings(),
+    val zoom: Float = 1f,
+    val timerSeconds: Int = 0,
+    val countdown: Int = 0,
+    val canCancelCapture: Boolean = false,
     val isCapturing: Boolean = false,
     val longExposureMs: Long = 0L,
     val burstProgress: BurstProgress = BurstProgress(),
     val thermalState: ThermalGuardState = ThermalGuardState(),
     val previewSize: Size = DeviceProfile.PREFERRED_PREVIEW_SIZE,
     val capabilities: LensCapabilities? = null,
-    val telemetry: LiveTelemetry = LiveTelemetry(),
     val focusReticle: FocusReticleState? = null,
     val lastSavedMedia: SavedMediaInfo? = null,
     val statusMessage: String? = null,
     val errorMessage: String? = null,
-)
+) {
+    val busy get() = isCapturing || countdown > 0 || video.stage != RecordingStage.IDLE
+    val canZoom get() = captureMode.isVideo || captureMode == CaptureMode.PORTRAIT ||
+        (captureMode == CaptureMode.PHOTO && captureFormat == CaptureFormat.JPEG)
+}

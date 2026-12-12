@@ -2,7 +2,6 @@ package com.m55.camera.ui
 
 import android.graphics.Bitmap
 import androidx.compose.foundation.Canvas
-import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -14,6 +13,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
@@ -37,11 +37,14 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Fill
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.rotate
-import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.m55.camera.CameraViewModel
+import com.m55.camera.engine.CameraController
 import com.m55.camera.ProPreset
 import com.m55.camera.engine.FocusReticleState
 import com.m55.camera.engine.LiveTelemetry
@@ -88,21 +91,24 @@ fun HudToggleChip(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
     activeColor: Color = ProAmber,
+    enabled: Boolean = true,
 ) {
     val bg = if (active) activeColor.copy(alpha = 0.22f) else HudPill
     val borderColor = if (active) activeColor else Color.White.copy(alpha = 0.22f)
-    val textColor = if (active) activeColor else Color.White
+    val textColor = if (!enabled) Color.LightGray.copy(alpha = .68f) else if (active) activeColor else Color.White
 
     Box(
         modifier = modifier
             .background(bg, RoundedCornerShape(6.dp))
             .border(1.dp, borderColor, RoundedCornerShape(6.dp))
-            .clickable(onClick = onClick)
+            .heightIn(min = 36.dp)
+            .clickable(enabled = enabled, onClick = onClick)
             .padding(horizontal = 8.dp, vertical = 4.dp),
         contentAlignment = Alignment.Center,
     ) {
         Text(
             text = label,
+            maxLines = 1,
             color = textColor,
             fontSize = 11.sp,
             fontWeight = FontWeight.SemiBold,
@@ -120,8 +126,9 @@ fun TelemetryStrip(
     Row(
         modifier = modifier
             .background(HudPill, RoundedCornerShape(8.dp))
-            .padding(horizontal = 10.dp, vertical = 5.dp),
-        horizontalArrangement = Arrangement.spacedBy(9.dp),
+            .horizontalScroll(rememberScrollState())
+            .padding(horizontal = 8.dp, vertical = 4.dp),
+        horizontalArrangement = Arrangement.spacedBy(7.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Text(
@@ -163,61 +170,39 @@ fun TelemetryStrip(
     }
 }
 
+// Collect once and read only in the draw phase. No root recomposition or repeated
+// SurfaceHolder resize at analysis rate. The single UI bitmap never leaves the UI thread.
 @Composable
-fun LumaHistogramOverlay(
-    bins: FloatArray?,
-    modifier: Modifier = Modifier,
-) {
-    if (bins == null || bins.isEmpty()) return
-    val shadowClip = bins.first() > 0.75f
-    val highlightClip = bins.last() > 0.75f
-
-    Box(
-        modifier = modifier
-            .width(126.dp)
-            .height(54.dp)
-            .background(Color.Black.copy(alpha = 0.62f), RoundedCornerShape(6.dp))
-            .border(1.dp, Color.White.copy(alpha = 0.22f), RoundedCornerShape(6.dp))
-            .padding(4.dp),
-    ) {
-        Canvas(modifier = Modifier.fillMaxSize()) {
-            val n = bins.size
-            val stepX = size.width / (n - 1).coerceAtLeast(1)
-            val path = Path().apply {
-                moveTo(0f, size.height)
-                for (i in 0 until n) {
-                    val x = i * stepX
-                    val y = size.height * (1f - bins[i].coerceIn(0f, 1f))
-                    lineTo(x, y)
-                }
-                lineTo(size.width, size.height)
-                close()
-            }
-            drawPath(path = path, color = Color.White.copy(alpha = 0.32f), style = Fill)
-            drawPath(path = path, color = Color.White.copy(alpha = 0.85f), style = Stroke(width = 1.2.dp.toPx()))
-
-            if (shadowClip) {
-                drawCircle(color = NightCyan, radius = 3.dp.toPx(), center = Offset(4.dp.toPx(), 4.dp.toPx()))
-            }
-            if (highlightClip) {
-                drawCircle(color = ProRed, radius = 3.dp.toPx(), center = Offset(size.width - 4.dp.toPx(), 4.dp.toPx()))
-            }
+fun AssistLayer(viewModel: CameraViewModel) {
+    val analysis = viewModel.previewAnalysis.collectAsStateWithLifecycle()
+    val bitmap = remember { Bitmap.createBitmap(CameraController.MASK_WIDTH, CameraController.MASK_HEIGHT, Bitmap.Config.ARGB_8888) }
+    val image = remember(bitmap) { bitmap.asImageBitmap() }
+    Canvas(Modifier.fillMaxSize()) {
+        if (analysis.value.hasMask && viewModel.copyMaskTo(bitmap)) {
+            drawImage(image, dstSize = IntSize(size.width.roundToInt(), size.height.roundToInt()))
         }
     }
 }
 
 @Composable
-fun FocusPeakingOverlay(
-    bitmap: Bitmap?,
-    modifier: Modifier = Modifier,
-) {
-    if (bitmap == null) return
-    Image(
-        bitmap = bitmap.asImageBitmap(),
-        contentDescription = null,
-        contentScale = ContentScale.FillBounds,
-        modifier = modifier.fillMaxSize(),
-    )
+fun LumaHistogramOverlay(viewModel: CameraViewModel, modifier: Modifier = Modifier) {
+    val analysis = viewModel.previewAnalysis.collectAsStateWithLifecycle()
+    val path = remember { Path() }
+    Canvas(modifier.width(120.dp).height(54.dp)) {
+        val bins = analysis.value.histogramBins ?: return@Canvas
+        drawRect(Color.Black.copy(alpha = .62f))
+        val step = size.width / (bins.size - 1)
+        path.reset()
+        path.moveTo(0f, size.height)
+        bins.forEachIndexed { i, value -> path.lineTo(i * step, size.height * (1f - value)) }
+        path.lineTo(size.width, size.height)
+        path.close()
+        drawPath(path, Color.White.copy(alpha = .32f), style = Fill)
+        drawPath(path, Color.White.copy(alpha = .85f), style = Stroke(width = 1.2.dp.toPx()))
+        val dot = 4.dp.toPx()
+        if (bins.first() > .75f) drawCircle(NightCyan, dot, Offset(dot, dot))
+        if (bins.last() > .75f) drawCircle(ProRed, dot, Offset(size.width - dot, dot))
+    }
 }
 
 @Composable
@@ -293,7 +278,7 @@ fun SavePresetDialog(
         text = {
             OutlinedTextField(
                 value = name,
-                onValueChange = { name = it },
+                onValueChange = { name = it.take(40) },
                 label = { Text("Preset name (e.g. Sunset RAW)") },
                 singleLine = true,
             )
@@ -337,13 +322,14 @@ fun RuleOfThirdsGrid(modifier: Modifier = Modifier) {
 
 @Composable
 fun HorizonLevelOverlay(
-    rollDegrees: Float,
+    viewModel: CameraViewModel,
     modifier: Modifier = Modifier,
 ) {
-    val isLevel = abs(rollDegrees) <= 1.2f
-    val color = if (isLevel) ProGreen else Color.White.copy(alpha = 0.72f)
-
+    val roll = viewModel.rollDegrees.collectAsStateWithLifecycle()
     Canvas(modifier = modifier.fillMaxSize()) {
+        val rollDegrees = roll.value
+        val isLevel = abs(rollDegrees) <= 1.2f
+        val color = if (isLevel) ProGreen else Color.White.copy(alpha = 0.72f)
         val center = Offset(size.width / 2f, size.height / 2f)
         val tickHalf = 46.dp.toPx()
         val gapHalf = 14.dp.toPx()

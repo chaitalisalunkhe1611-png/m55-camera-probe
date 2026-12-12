@@ -19,6 +19,7 @@ import kotlin.math.roundToInt
 /** Single-image person segmentation, never a stream attached to a Camera2 session. */
 internal object PortraitCapture {
     private val processing = AtomicBoolean(false)
+    val inferenceActive get() = processing.get()
     // Called only on the save worker. ImageDecoder honours EXIF as well as physically rotated JPEGs.
     fun render(jpeg: ByteBuffer, aperture: Float): Bitmap? {
         // Reserve before full-size decoding, including across Activity recreation.

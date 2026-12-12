@@ -775,6 +775,10 @@ class CameraController(private val appContext: Context) {
     }
 
     private fun beginVideo() {
+        if (CaptureMemoryLane.busy) {
+            state = state.copy(errorMessage = "Previous capture is still finishing")
+            return
+        }
         val r = requests ?: return
         val quality = state.video.format?.quality ?: return
         val thermal = thermalGuard.refresh()

@@ -59,6 +59,7 @@ internal class StillCapture(
         outputs, SystemClock.uptimeMillis() + exposureMs + 12_000L,
     )
     val night = if (mode == CaptureMode.NIGHT) NightBurstProcessor() else null
+    init { check(CaptureMemoryLane.acquire(this)) { "Previous capture is still finishing" } }
 
     private fun scale(multiplier: Double, ceiling: Long): Exposure {
         val desired = base.ns * multiplier
@@ -128,8 +129,10 @@ internal class StillCapture(
     }
 
     override fun close() {
-        pairer.clear()
-        night?.close()
+        try {
+            pairer.clear()
+            night?.close()
+        } finally { CaptureMemoryLane.release(this) }
     }
 }
 

@@ -150,7 +150,7 @@ private fun Tools(state: CameraEngineState, hud: HudOverlayState, locked: Boolea
                 state.portrait.saveOriginal, vm::toggleOriginal, enabled = !state.busy)
             CaptureMode.PRO_VIDEO -> {
                 BitrateChip(state, vm)
-                HudToggleChip(if (state.video.flat) "FLAT SDR" else "STANDARD", state.video.flat,
+                HudToggleChip(if (state.capabilities?.supportsFlat != true) "FLAT N/A" else if (state.video.flat) "FLAT SDR" else "STANDARD", state.video.flat,
                     vm::toggleFlat, enabled = !state.busy && state.capabilities?.supportsFlat == true)
             }
             CaptureMode.VIDEO -> Unit

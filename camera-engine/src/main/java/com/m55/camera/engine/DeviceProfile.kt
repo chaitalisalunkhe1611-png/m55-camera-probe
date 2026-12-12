@@ -80,7 +80,7 @@ data class LensCapabilities(
             val videoAnalysis = yuvSizes.firstOrNull { it == Size(640, 360) }
             val zoom = chars.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)
             val keys = chars.availableCaptureRequestKeys.orEmpty()
-            val stabilization = chars.get(CameraCharacteristics.CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES).orEmpty()
+            val stabilization = chars.get(CameraCharacteristics.CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES) ?: intArrayOf()
             val eisMode = when {
                 CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE !in keys -> CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_OFF
                 CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_PREVIEW_STABILIZATION in stabilization ->

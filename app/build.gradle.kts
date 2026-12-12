@@ -13,8 +13,8 @@ android {
         applicationId = "com.m55.camera"
         minSdk = 34
         targetSdk = 36
-        versionCode = 4
-        versionName = "4.0.0"
+        versionCode = 5
+        versionName = "4.1.0"
         ndk { abiFilters += "arm64-v8a" }
     }
 

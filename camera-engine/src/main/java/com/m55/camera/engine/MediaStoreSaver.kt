@@ -91,7 +91,7 @@ internal object MediaStoreSaver {
                     }
                     if (raw != null) batch.dng(if (corrected) "${base}_HOTPIX" else base, shot, frame.result, raw.bytes)
                     val jpeg = batch.original(base, checkNotNull(frame.jpeg))
-                    SavedShot(jpeg, if (raw == null) "Saved JPG" else "Saved RAW + JPG")
+                    SavedShot(jpeg, if (corrected) "Saved corrected DNG + original JPG" else if (raw == null) "Saved JPG" else "Saved RAW + JPG")
                 }
                 CaptureMode.AEB -> {
                     val tags = listOf("M2EV", "0EV", "P2EV")

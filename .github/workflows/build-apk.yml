@@ -28,12 +28,14 @@ jobs:
         with:
           gradle-version: '8.13'
 
-      - name: Verify sources and exercise the portable portrait kernel
+      - name: Verify sources and run host native tests
         run: |
           python3 tools/verify.py
           cpp=night-processor/src/main/cpp
           g++ -std=c++20 -pthread -O3 -Wall -Wextra -Werror -I"$cpp" tests/portrait_test.cpp "$cpp/portrait_filter.cpp" -o "$RUNNER_TEMP/portrait-test"
           "$RUNNER_TEMP/portrait-test"
+          g++ -std=c++20 -pthread -O3 -Wall -Wextra -Werror -I"$cpp" -Itests/include -I"$JAVA_HOME/include" -I"$JAVA_HOME/include/linux" tests/night_test.cpp -o "$RUNNER_TEMP/night-test"
+          "$RUNNER_TEMP/night-test"
 
       - name: Install SDK 36, NDK r27 and CMake
         shell: bash
@@ -47,12 +49,17 @@ jobs:
       - name: Compile, test and lint
         shell: bash
         run: |
-          gradle :app:assembleDebug :camera-engine:testDebugUnitTest lintDebug --stacktrace --console=plain 2>&1 | tee build.log
+          set -o pipefail
+          if ! gradle :app:assembleDebug :camera-engine:testDebugUnitTest lintDebug --stacktrace --console=plain --continue 2>&1 | tee build.log; then
+            # Surface the first useful compiler, lint and test diagnostics in Checks without having to download the log.
+            python3 tools/diagnostics.py build.log
+            exit 1
+          fi
 
       - name: Check arm64, 16 KB alignment and exported JNI symbols in APK
         run: |
           apk=app/build/outputs/apk/debug/app-debug.apk
-          python3 tools/verify.py "$apk"
+          python3 tools/verify.py "$apk" || { echo "::error::APK verification failed"; exit 1; }
           "$ANDROID_HOME/build-tools/36.0.0/zipalign" -c -P 16 4 "$apk"
 
       - uses: actions/upload-artifact@v6

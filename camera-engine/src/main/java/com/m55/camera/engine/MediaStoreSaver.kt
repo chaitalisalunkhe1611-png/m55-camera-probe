@@ -12,6 +12,7 @@ import android.provider.MediaStore
 import android.provider.MediaStore.MediaColumns
 import android.util.Log
 import androidx.exifinterface.media.ExifInterface
+import com.m55.camera.night.RawCorrections
 import java.io.FileOutputStream
 import java.io.IOException
 import java.io.OutputStream
@@ -82,7 +83,13 @@ internal object MediaStoreSaver {
                 CaptureMode.PHOTO -> {
                     val frame = frames.single()
                     val raw = frame.raw as? RawFrame.Packed
-                    if (raw != null) batch.dng(base, shot, frame.result, raw.bytes)
+                    val corrected = raw != null && shot.hotPixels &&
+                        (frame.result[CaptureResult.SENSOR_EXPOSURE_TIME] ?: 0L) >= 1_000_000_000L
+                    if (corrected) {
+                        val size = checkNotNull(shot.caps.rawSize)
+                        RawCorrections.hotPixels(checkNotNull(raw).bytes, size.width, size.height)
+                    }
+                    if (raw != null) batch.dng(if (corrected) "${base}_HOTPIX" else base, shot, frame.result, raw.bytes)
                     val jpeg = batch.original(base, checkNotNull(frame.jpeg))
                     SavedShot(jpeg, if (raw == null) "Saved JPG" else "Saved RAW + JPG")
                 }
@@ -134,6 +141,12 @@ internal object MediaStoreSaver {
             gains?.red?.coerceIn(0.8f, 3.5f) ?: 1.6f,
             gains?.let { (it.greenEven + it.greenOdd) * .5f }?.coerceIn(.8f, 1.5f) ?: 1f,
             gains?.blue?.coerceIn(0.8f, 3.5f) ?: 1.6f, shot.ltm,
+            FloatArray(ordered.size * 8) { index ->
+                val profile = ordered[index / 8].result[CaptureResult.SENSOR_NOISE_PROFILE]
+                val pair = profile?.takeIf { it.size == 4 }?.get(index % 8 / 2)
+                val value = if (index % 2 == 0) pair?.first else pair?.second
+                value?.takeIf { it.isFinite() && it >= 0.0 && it <= 1.0 }?.toFloat() ?: Float.NaN
+            },
         )) { "Night merge failed" }
         dng(base, shot, ordered[merge.referenceFrameIndex].result, merge.mergedRawBuffer)
         val bitmap = Bitmap.createBitmap(merge.previewSize.width, merge.previewSize.height, Bitmap.Config.ARGB_8888)

@@ -30,6 +30,7 @@ internal class StillCapture(
     val mode = state.captureMode
     val caps = requests.caps
     val characteristics = requests.chars
+    val hotPixels = state.hotPixelCorrection
     val ltm = state.localToneMappingEnabled
     val portrait = state.portrait
     private val base = requests.base(controls)

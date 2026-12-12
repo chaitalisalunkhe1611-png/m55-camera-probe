@@ -37,6 +37,7 @@ data class VideoState(
     val microphone: Boolean = false,
     val eis: Boolean = false,
     val torch: Boolean = false,
+    val flat: Boolean = false,
     val stage: RecordingStage = RecordingStage.IDLE,
 ) {
     val active get() = stage == RecordingStage.RECORDING || stage == RecordingStage.PAUSED

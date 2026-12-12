@@ -25,6 +25,11 @@ int main() {
         assert(first >= 0 && first + count <= bins->count);
         std::copy_n(src, count, bins->data + first);
     };
+    ops.GetFloatArrayRegion = [](JNIEnv*, jfloatArray a, jsize first, jsize count, jfloat* dst) {
+        const auto* bins=static_cast<Bins*>(a);
+        assert(first>=0 && first+count<=bins->count);
+        std::copy_n(bins->data+first,count,dst);
+    };
     JNIEnv e{&ops};
     constexpr int w=4080, h=3072, n=w*h;
     auto begin = [&](int width, int count) {
@@ -39,7 +44,7 @@ int main() {
     };
     auto merge = [&](jlong token, Buffer& a, Buffer& b) {
         return Java_com_m55_camera_night_NightBurstProcessor_nativeMergeAndFinish(
-            &e, nullptr, token, &a, &b, 1.f, 1.f, 1.f, JNI_FALSE);
+            &e, nullptr, token, &a, &b, 1.f, 1.f, 1.f, JNI_FALSE, nullptr);
     };
     assert(!begin(-1,4) && !begin(w,0) && !begin(w,9));
     std::vector<uint16_t> src(n, 300), dst(n, 0);
@@ -67,6 +72,31 @@ int main() {
     cancel(third);
     assert(bursts.empty());
 
+    // Normalized shot/read variance is converted to DN squared, with a floor.
+    const float coefficients[]{.001f,.00001f};
+    assert(std::abs(m55::noiseVariance(543.5f,64,959,coefficients)-469.1f)<1.f);
+    assert(m55::noiseVariance(0,64,959,coefficients)>0);
+    float red,green,blue;
+    m55::demosaicQuad(src.data(),w,h,0,0,64,1.f/959,red,green,blue);
+    assert(std::abs(red-green)<1e-6 && std::abs(green-blue)<1e-6);
+    // Metadata path through real JNI merge with two constant frames and four CFA pairs.
+    Bins profiles;
+    profiles.count=16;
+    for (int i=0;i<16;i+=2) { profiles.data[i]=.001f; profiles.data[i+1]=.00001f; }
+    auto calibrated=begin(w,2);
+    assert(add(calibrated,in,w*2)==1 && add(calibrated,in,w*2)==2);
+    assert(Java_com_m55_camera_night_NightBurstProcessor_nativeMergeAndFinish(
+        &e,nullptr,calibrated,&out,&preview,1.f,1.f,1.f,JNI_TRUE,&profiles)==0);
+    assert(src==dst && rgba.back()==255);
+    std::vector<uint16_t> hot(32*32,120);
+    hot[16*32+16]=1023;
+    hot[18*32+21]=300; hot[18*32+23]=300; // preserve a supported small feature
+    Buffer hotBuffer(hot.data(),hot.size()*2);
+    assert(Java_com_m55_camera_night_RawCorrections_nativeHotPixels(&e,nullptr,&hotBuffer,32,32));
+    assert(hot[16*32+16]==120 && hot[18*32+21]==300);
+    hotBuffer.bytes=1;
+    assert(!Java_com_m55_camera_night_RawCorrections_nativeHotPixels(&e,nullptr,&hotBuffer,32,32));
+
     uint8_t luma[64]{};
     uint8_t pixels[256]{};
     Buffer y(luma,64), mask(pixels,256);
@@ -83,5 +113,12 @@ int main() {
     assert(!analyze(8));
     mask.bytes++;
     assert(analyze(8) && bins.data[0] == 1.f && pixels[3] != 0);
-    std::puts("Night handle, RAW merge, capacity, histogram and assist-mask tests passed");
+    // Highlight zebra threshold: 244 stays clear, 245 yields stripes.
+    std::fill_n(luma,64,244);
+    assert(analyze(8));
+    assert(std::all_of(pixels,pixels+256,[](uint8_t v){return v==0;}));
+    std::fill_n(luma,64,245);
+    assert(analyze(8));
+    assert(std::any_of(pixels,pixels+256,[](uint8_t v){return v!=0;}));
+    std::puts("Night calibrated/fallback merge, demosaic, hot pixels, zebra and JNI boundary tests passed");
 }

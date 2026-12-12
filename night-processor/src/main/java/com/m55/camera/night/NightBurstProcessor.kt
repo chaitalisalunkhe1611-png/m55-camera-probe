@@ -61,6 +61,7 @@ class NightBurstProcessor : AutoCloseable {
         gGain: Float,
         bGain: Float,
         useLocalToneMapping: Boolean = true,
+        noiseProfiles: FloatArray = FloatArray(0),
     ): MergeOutput? {
         val handle = nativeHandle
         if (handle == 0L || width <= 0 || height <= 0) return null
@@ -81,6 +82,7 @@ class NightBurstProcessor : AutoCloseable {
             gGain = gGain,
             bGain = bGain,
             useLocalToneMapping = useLocalToneMapping,
+            noiseProfiles = noiseProfiles,
         )
         nativeHandle = 0L // nativeMergeAndFinish consumes the token even on failure
         if (refIdx < 0) return null
@@ -129,6 +131,7 @@ class NightBurstProcessor : AutoCloseable {
         gGain: Float,
         bGain: Float,
         useLocalToneMapping: Boolean,
+        noiseProfiles: FloatArray,
     ): Int
 
     private external fun nativeCancelBurst(handle: Long)

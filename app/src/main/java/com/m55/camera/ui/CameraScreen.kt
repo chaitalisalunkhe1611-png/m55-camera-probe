@@ -148,8 +148,21 @@ private fun Tools(state: CameraEngineState, hud: HudOverlayState, locked: Boolea
             CaptureMode.AEB -> Text("±2 EV · 3F", color = ProGreen, fontSize = 12.sp, fontFamily = FontFamily.Monospace)
             CaptureMode.PORTRAIT -> HudToggleChip(if (state.portrait.saveOriginal) "+ ORIGINAL" else "JPG ONLY",
                 state.portrait.saveOriginal, vm::toggleOriginal, enabled = !state.busy)
-            CaptureMode.PRO_VIDEO -> BitrateChip(state, vm)
+            CaptureMode.PRO_VIDEO -> {
+                BitrateChip(state, vm)
+                HudToggleChip(if (state.video.flat) "FLAT SDR" else "STANDARD", state.video.flat,
+                    vm::toggleFlat, enabled = !state.busy && state.capabilities?.supportsFlat == true)
+            }
             CaptureMode.VIDEO -> Unit
+        }
+        if (state.canZoom) {
+            listOf(1f, 2f, 4f).filter { it <= (state.capabilities?.zoomMax ?: 1f) }.forEach { z ->
+                HudToggleChip("${z.toInt()}x", kotlin.math.abs(state.zoom-z) < .1f, { vm.setZoom(z) },
+                    enabled = state.ready && !state.isCapturing)
+            }
+        }
+        if (mode == CaptureMode.PHOTO && state.captureFormat == CaptureFormat.RAW_AND_JPEG) {
+            HudToggleChip("HOT PIX", state.hotPixelCorrection, vm::toggleHotPixels, enabled = !state.busy)
         }
         if (!mode.isVideo) {
             val timer = state.timerSeconds

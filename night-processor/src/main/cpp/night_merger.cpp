@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <cstring>
 #include "parallel.hpp"
+#include "raw_quality.hpp"
 #include <memory>
 #include <mutex>
 #include <unordered_map>
@@ -394,16 +395,13 @@ void renderPreviewLocalToneMap(
             const int yStart = (ph * tIdx) / kNumThreads;
             const int yEnd = (ph * (tIdx + 1)) / kNumThreads;
             for (int py = yStart; py < yEnd; ++py) {
-                const uint16_t* r0 = mergedRaw + (py * 2) * width;
-                const uint16_t* r1 = r0 + width;
+
                 const size_t rowOff = static_cast<size_t>(py) * pw;
                 for (int px = 0; px < pw; ++px) {
                     const int x = px * 2;
-                    float g0 = std::max(0.0f, static_cast<float>(r0[x]) - blackLevel) * invRange;
-                    float b  = std::max(0.0f, static_cast<float>(r0[x + 1]) - blackLevel) * invRange * bGain;
-                    float r  = std::max(0.0f, static_cast<float>(r1[x]) - blackLevel) * invRange * rGain;
-                    float g1 = std::max(0.0f, static_cast<float>(r1[x + 1]) - blackLevel) * invRange;
-                    float g  = 0.5f * (g0 + g1) * gGain;
+                    float r, g, b;
+                    m55::demosaicQuad(mergedRaw, width, height, x, py*2, blackLevel, invRange, r, g, b);
+                    r*=rGain; g*=gGain; b*=bGain;
 
                     float lum = 0.2126f * r + 0.7152f * g + 0.0722f * b;
 
@@ -506,17 +504,14 @@ void renderPreviewLocalToneMap(
         const int yStart = (ph * tIdx) / kNumThreads;
         const int yEnd = (ph * (tIdx + 1)) / kNumThreads;
         for (int py = yStart; py < yEnd; ++py) {
-            const uint16_t* r0 = mergedRaw + (py * 2) * width;
-            const uint16_t* r1 = r0 + width;
+
             const float* fRow = fused.data() + static_cast<size_t>(py) * pw;
             uint8_t* dst = outRgba + static_cast<size_t>(py) * pw * 4;
             for (int px = 0; px < pw; ++px) {
                 const int x = px * 2;
-                float g0 = std::max(0.0f, static_cast<float>(r0[x]) - blackLevel) * invRange;
-                float b  = std::max(0.0f, static_cast<float>(r0[x + 1]) - blackLevel) * invRange * bGain;
-                float r  = std::max(0.0f, static_cast<float>(r1[x]) - blackLevel) * invRange * rGain;
-                float g1 = std::max(0.0f, static_cast<float>(r1[x + 1]) - blackLevel) * invRange;
-                float g  = 0.5f * (g0 + g1) * gGain;
+                float r, g, b;
+                m55::demosaicQuad(mergedRaw, width, height, x, py*2, blackLevel, invRange, r, g, b);
+                r*=rGain; g*=gGain; b*=bGain;
 
                 float lumLin = 0.2126f * r + 0.7152f * g + 0.0722f * b;
                 float targetSrgb = fRow[px];
@@ -568,16 +563,12 @@ void renderPreviewGlobalFilmic(
         const int yStart = (ph * tIdx) / kNumThreads;
         const int yEnd = (ph * (tIdx + 1)) / kNumThreads;
         for (int py = yStart; py < yEnd; ++py) {
-            const uint16_t* r0 = mergedRaw + (py * 2) * width;
-            const uint16_t* r1 = r0 + width;
+
             uint8_t* dst = outRgba + static_cast<size_t>(py) * pw * 4;
             for (int px = 0; px < pw; ++px) {
                 int x = px * 2;
-                float g0 = std::max(0.0f, static_cast<float>(r0[x]) - blackLevel) * invRange;
-                float b  = std::max(0.0f, static_cast<float>(r0[x + 1]) - blackLevel) * invRange;
-                float r  = std::max(0.0f, static_cast<float>(r1[x]) - blackLevel) * invRange;
-                float g1 = std::max(0.0f, static_cast<float>(r1[x + 1]) - blackLevel) * invRange;
-                float g  = 0.5f * (g0 + g1);
+                float r, g, b;
+                m55::demosaicQuad(mergedRaw, width, height, x, py*2, blackLevel, invRange, r, g, b);
 
                 int ri = std::clamp(static_cast<int>(r * rGain * (kLutSize - 1)), 0, kLutSize - 1);
                 int gi = std::clamp(static_cast<int>(g * gGain * (kLutSize - 1)), 0, kLutSize - 1);
@@ -684,7 +675,8 @@ Java_com_m55_camera_night_NightBurstProcessor_nativeMergeAndFinish(
     jfloat rGain,
     jfloat gGain,
     jfloat bGain,
-    jboolean useLocalToneMapping
+    jboolean useLocalToneMapping,
+    jfloatArray noiseProfiles
 ) try {
     auto session = takeBurst(handle);
     if (!session || !outMergedRawBuffer || !outPreviewRgbaBuffer) return -1;
@@ -692,6 +684,15 @@ Java_com_m55_camera_night_NightBurstProcessor_nativeMergeAndFinish(
     if (numFrames != session->maxFrames || numFrames < 1 || numFrames > kMaxFrames) return -1;
     for (float gain : {rGain, gGain, bGain}) {
         if (!std::isfinite(gain) || gain <= 0.f || gain > 8.f) return -1;
+    }
+    float noise[kMaxFrames*8]{};
+    bool calibrated[kMaxFrames]{};
+    if (noiseProfiles && env->GetArrayLength(noiseProfiles) == numFrames*8) {
+        env->GetFloatArrayRegion(noiseProfiles, 0, numFrames*8, noise);
+        for (int f=0; f<numFrames; ++f) {
+            calibrated[f] = true;
+            for (int k=0; k<8; ++k) calibrated[f] &= std::isfinite(noise[f*8+k]) && noise[f*8+k]>=0.f && noise[f*8+k]<=1.f;
+        }
     }
     const int w = session->width;
     const int h = session->height;
@@ -783,7 +784,14 @@ Java_com_m55_camera_night_NightBurstProcessor_nativeMergeAndFinish(
                         }
                     }
                     float meanDiff = samples > 0 ? (static_cast<float>(diffSum) / samples) : 999.0f;
-                    float ratio = meanDiff * invTau;
+                    float tileTau = tau;
+                    if (calibrated[f] && calibrated[refIdx]) {
+                        const float signal = refData[y0*w+x0];
+                        const float range = session->whiteLevel-session->blackLevel;
+                        tileTau = 3.f*std::sqrt(m55::noiseVariance(signal, session->blackLevel, range, noise+f*8) +
+                            m55::noiseVariance(signal, session->blackLevel, range, noise+refIdx*8));
+                    }
+                    float ratio = meanDiff * (tileTau == tau ? invTau : 1.f/tileTau);
                     float r2 = ratio * ratio;
                     tileWeights[f] = 1.0f / (1.0f + r2 * r2);
                 }
@@ -807,8 +815,21 @@ Java_com_m55_camera_night_NightBurstProcessor_nativeMergeAndFinish(
                             const float altVal = static_cast<float>(
                                 altData[static_cast<size_t>(y + shiftY[f]) * w + (x + shiftX[f])]
                             );
-                            const float d = std::abs(altVal - refVal) * invPixelTau;
-                            const float pw = tw / (1.0f + d * d);
+                            float pw;
+                            if (calibrated[f] && calibrated[refIdx]) {
+                                const int channel = (y%2)*2 + x%2; // verified GBRG channel layout
+                                const float range = session->whiteLevel-session->blackLevel;
+                                const float rv = m55::noiseVariance(refVal, session->blackLevel, range, noise+refIdx*8+channel*2);
+                                const float av = m55::noiseVariance(altVal, session->blackLevel, range, noise+f*8+channel*2);
+                                const float d = (altVal-refVal)/(4.685f*std::sqrt(rv+av));
+                                const float gate = std::max(0.f, 1.f-d*d);
+                                // Tukey rejects motion outside the noise confidence interval.
+                                // Variance weighting prefers cleaner frames without smoothing the reference.
+                                pw = tw*gate*gate*std::clamp(rv/av, .25f, 4.f);
+                            } else {
+                                const float d = std::abs(altVal - refVal) * invPixelTau;
+                                pw = tw / (1.0f + d*d);
+                            }
                             accVal += altVal * pw;
                             accW += pw;
                         }
@@ -963,10 +984,10 @@ Java_com_m55_camera_night_PreviewAnalyzer_nativeAnalyzeYPlane(
 
                 uint8_t* dst = dstRow + px * 4;
                 const int luma = sampleY(sx, sy);
-                if (computeZebras && (luma <= 16 || luma >= 235) && ((px + py) % 7 < 3)) {
-                    dst[0] = luma >= 235 ? 185 : 32;
-                    dst[1] = luma >= 235 ? 35 : 112;
-                    dst[2] = luma >= 235 ? 32 : 185;
+                if (computeZebras && (luma <= 16 || luma >= 245) && ((px + py) % 7 < 3)) {
+                    dst[0] = luma >= 245 ? 185 : 32;
+                    dst[1] = luma >= 245 ? 35 : 112;
+                    dst[2] = luma >= 245 ? 32 : 185;
                     dst[3] = 185;
                     continue;
                 }
@@ -1009,3 +1030,13 @@ Java_com_m55_camera_night_PreviewAnalyzer_nativeAnalyzeYPlane(
 }
 
 }  // extern "C"
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_m55_camera_night_RawCorrections_nativeHotPixels(JNIEnv* env, jobject, jobject buffer, jint w, jint h) try {
+    if (!buffer || w<16 || h<16 || w>4096 || h>4096 ||
+        env->GetDirectBufferCapacity(buffer)<jlong(w)*h*2) return JNI_FALSE;
+    auto* raw=static_cast<uint16_t*>(env->GetDirectBufferAddress(buffer));
+    if (!raw || reinterpret_cast<uintptr_t>(raw)%alignof(uint16_t)) return JNI_FALSE;
+    m55::suppressHotPixels(raw,w,h);
+    return JNI_TRUE;
+} catch (...) { return JNI_FALSE; }

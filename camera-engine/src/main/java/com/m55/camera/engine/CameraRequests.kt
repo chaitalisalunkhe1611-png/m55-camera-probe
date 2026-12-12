@@ -8,6 +8,7 @@ import android.hardware.camera2.CaptureResult
 import android.hardware.camera2.TotalCaptureResult
 import android.hardware.camera2.params.ColorSpaceTransform
 import android.hardware.camera2.params.MeteringRectangle
+import android.hardware.camera2.params.TonemapCurve
 import android.util.Range
 import android.util.Size
 import kotlin.math.roundToInt
@@ -113,10 +114,17 @@ internal class CameraRequests(val caps: LensCapabilities, val chars: CameraChara
         val video = state.captureMode.isVideo
         val quality = if (video) state.video.format?.quality else null
         if (quality != null) {
-            b.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, Range(quality.fps, quality.fps))
+            val fps = Range(quality.fps, quality.fps)
+            check(chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)?.contains(fps) == true)
+            b.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, fps)
+            if (state.captureMode == CaptureMode.PRO_VIDEO && state.video.flat && caps.supportsFlat) {
+                val curve = floatArrayOf(0f, 0f, .02f, .12f, .18f, .42f, .5f, .68f, 1f, 1f)
+                b.set(CaptureRequest.TONEMAP_MODE, Meta.TONEMAP_MODE_CONTRAST_CURVE)
+                b.set(CaptureRequest.TONEMAP_CURVE, TonemapCurve(curve, curve, curve))
+            }
             if (caps.supportsEis) {
                 b.set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE, if (state.video.eis)
-                    Meta.CONTROL_VIDEO_STABILIZATION_MODE_ON else Meta.CONTROL_VIDEO_STABILIZATION_MODE_OFF)
+                    caps.stabilizationMode else Meta.CONTROL_VIDEO_STABILIZATION_MODE_OFF)
             }
             if (caps.hasTorch) {
                 b.set(CaptureRequest.FLASH_MODE, if (state.video.torch) Meta.FLASH_MODE_TORCH else Meta.FLASH_MODE_OFF)

@@ -42,7 +42,8 @@ int feather(const Pixel* image, int w, int h, int x, int y) {
         for (int i = std::max(0, x-2); i <= std::min(x+2, w-1); ++i) {
             const Pixel corner = image[j*w+i];
             const int k = (3-std::abs(j-y)) * (3-std::abs(i-x)) *
-                          std::max(0, 48-std::abs(guide-luma(corner)));
+                          std::max(0, 64-std::max({std::abs(guide-luma(corner)),
+                              std::abs(int(p.r)-corner.r), std::abs(int(p.g)-corner.g), std::abs(int(p.b)-corner.b)}));
             value += k * corner.a;
             weight += k;
         }
@@ -90,7 +91,11 @@ void composite(uint8_t* dst, int pitch, const Pixel* src, const Pixel* blur, int
     int alpha = 0;
     if (a.a | b.a | c.a | d.a) {
         const int guide = luma(dst[0], dst[1], dst[2]);
-        auto edge = [guide](Pixel p) { return std::max(2, 64-std::abs(luma(p)-guide)); };
+        auto edge = [guide, dst](Pixel p) {
+            const int distance = std::max({std::abs(luma(p)-guide), std::abs(int(p.r)-dst[0]),
+                std::abs(int(p.g)-dst[1]), std::abs(int(p.b)-dst[2])});
+            return std::max(2, 64-distance);
+        };
         const int ka=wa*edge(src[0]), kb=wb*edge(src[1]);
         const int kc=wc*edge(src[pitch]), kd=wd*edge(src[pitch+1]);
         alpha = (ka*a.a + kb*b.a + kc*c.a + kd*d.a) / (ka+kb+kc+kd);
@@ -143,10 +148,13 @@ PortraitResult portrait(uint8_t* rgba, int w, int h, int stride, const float* ma
             for (int x=0; x<sw; ++x) {
                 Pixel p = small[y*sw+x];
                 const int matte = feather(small.data(), sw, sh, x, y);
-                p.a = std::clamp((matte-16)*255/222, 0, 255);
+                p.a = uint8_t(matte); // retain soft hair confidence, do not crush the trimap
                 blurred[y*sw+x] = p;
                 // Normalized background convolution avoids colour bleeding from the person.
-                const int k = std::max(0, 160-matte);
+                // Approximate highlight-preserving radiance weighting. Bounded at 4x
+                // to avoid overflow and to keep tiny lamps from dominating faces.
+                const int highlight = std::max(0, luma(p)-192);
+                const int k = std::max(0, 160-matte)*(1+highlight*3/63);
                 acc.v[0] += k*p.r; acc.v[1] += k*p.g; acc.v[2] += k*p.b; acc.v[3] += k;
                 row[x+1] = acc;
             }

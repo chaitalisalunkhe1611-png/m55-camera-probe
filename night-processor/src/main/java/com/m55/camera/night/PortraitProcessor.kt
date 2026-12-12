@@ -15,7 +15,7 @@ object PortraitProcessor {
         require(mask.remaining() >= bytes)
         // ML Kit returns float confidences. Normalize both byte order and alignment for JNI.
         val direct = ByteBuffer.allocateDirect(bytes).order(ByteOrder.nativeOrder())
-        val source = mask.asFloatBuffer().apply { limit(width * height) }
+        val source = mask.duplicate().order(ByteOrder.nativeOrder()).asFloatBuffer().apply { limit(width * height) }
         direct.asFloatBuffer().put(source)
         val result = nativeRender(image, direct, width, height, aperture)
         check(result >= 0) { "Invalid portrait buffer or native allocation failure" }

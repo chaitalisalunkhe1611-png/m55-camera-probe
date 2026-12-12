@@ -1,5 +1,7 @@
 # Second-pass engineering report / SM-M556B test plan
 
+**Verified Android build:** implementation commit `67d8f27`, [Actions run 48955806821](https://github.com/chaitalisalunkhe1611-png/m55-camera-probe/actions/runs/48955806821), successful. APK version 4.1.0 (code 5), artifact `app-debug-apk`. Android compilation, engine JUnit tests, debug lint, native host tests and packaged JNI/arm64/16 KB alignment checks all passed. Physical-device image quality and timing remain unverified.
+
 ## Implemented changes
 
 ### Video and lifecycle audit

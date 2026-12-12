@@ -37,6 +37,7 @@ data class VideoState(
     val microphone: Boolean = false,
     val eis: Boolean = false,
     val torch: Boolean = false,
+    val flat: Boolean = false,
     val stage: RecordingStage = RecordingStage.IDLE,
 ) {
     val active get() = stage == RecordingStage.RECORDING || stage == RecordingStage.PAUSED
@@ -71,3 +72,6 @@ internal class RecordingClock {
         return RecordingMeter(elapsed(now) / 1000L, peak)
     }
 }
+
+/** Compressed SDR rendering, not log capture or additional sensor dynamic range. */
+internal fun flatSdrCurve() = floatArrayOf(0f, .03f, .02f, .16f, .18f, .46f, .5f, .72f, 1f, .96f)

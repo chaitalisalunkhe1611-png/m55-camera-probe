@@ -11,6 +11,7 @@ import android.hardware.SensorManager
 import android.net.Uri
 import android.os.Bundle
 import android.provider.Settings
+import android.view.HapticFeedbackConstants
 import android.view.KeyEvent
 import android.view.OrientationEventListener
 import android.view.WindowManager
@@ -55,7 +56,9 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         hideSystemBars()
 
-        viewModel = CameraViewModel(applicationContext)
+        viewModel = CameraViewModel(applicationContext) {
+            window.decorView.performHapticFeedback(HapticFeedbackConstants.CONFIRM)
+        }
         hasCameraPermission.value = isCameraPermissionGranted()
 
         sensorManager = getSystemService(Context.SENSOR_SERVICE) as SensorManager

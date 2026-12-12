@@ -23,10 +23,12 @@ internal class VideoRecorder(
     private var input: Surface? = null
     private var started = false
     private var paused = false
+    private var finished = false
     val surface: Surface get() = checkNotNull(input)
 
     fun prepare(id: String, orientation: Int, onFailure: (String) -> Unit) {
-        check(recorder == null)
+        check(recorder == null && !finished)
+        check(CaptureMemoryLane.acquire(this)) { "Previous capture is still finishing" }
         val format = checkNotNull(options.format)
         val quality = format.quality
         val item = pending.create("${mediaName(id, "VIDEO")}.mp4", "video/mp4")
@@ -97,21 +99,30 @@ internal class VideoRecorder(
     }
 
     /** Stop may throw for an immediate tap or failed encoder. Never publish that file. */
-    fun finish(save: Boolean): SavedMediaInfo? = pending.use {
+    fun finish(save: Boolean): SavedMediaInfo? {
+        if (finished) return null
+        finished = true
         try {
-            if (started) recorder?.stop()
-        } finally {
-            runCatching { recorder?.release() }
-            recorder = null
-            runCatching { input?.release() }
-            input = null
-            val file = descriptor
-            descriptor = null
-            file?.use { if (started && save && it.statSize == 0L) throw IOException("Empty recording") }
-        }
-        if (started && save) {
-            pending.publish()
-            media
-        } else null
+            return pending.use {
+                try {
+                    if (started) recorder?.stop()
+                } finally {
+                    // stop() is documented to throw for clips with no encoded samples.
+                    // Reset/release even then; pending.use rolls the row back on every failure.
+                    runCatching { recorder?.reset() }
+                    runCatching { recorder?.release() }
+                    recorder = null
+                    runCatching { input?.release() }
+                    input = null
+                    val file = descriptor
+                    descriptor = null
+                    file?.use { if (started && save && it.statSize == 0L) throw IOException("Empty recording") }
+                }
+                if (started && save) {
+                    pending.publish()
+                    media
+                } else null
+            }
+        } finally { CaptureMemoryLane.release(this) }
     }
 }

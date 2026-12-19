@@ -149,7 +149,7 @@ internal object MediaStoreSaver {
             gGain = renderWb(results.first())[1],
             bGain = renderWb(results.first())[3],
             useLocalToneMapping = shot.ltm,
-            noiseProfiles = CaptureMetadata.noiseProfiles(results.map { it[CaptureResult.SENSOR_NOISE_PROFILE] }),
+            noiseProfiles = CaptureMetadata.noiseProfiles(results.map { noiseProfileDoubles(it) }),
             frameCalibration = CaptureMetadata.frameCalibration(
                 results.map { it[CaptureResult.SENSOR_DYNAMIC_BLACK_LEVEL] },
                 results.map { it[CaptureResult.SENSOR_DYNAMIC_WHITE_LEVEL] },
@@ -194,6 +194,13 @@ internal object MediaStoreSaver {
         }
     }
 
+    /** SENSOR_NOISE_PROFILE is 4 android.util.Pair (S, O) entries; flatten for the native packer. */
+    private fun noiseProfileDoubles(result: TotalCaptureResult): DoubleArray? {
+        val pairs = result[CaptureResult.SENSOR_NOISE_PROFILE] ?: return null
+        if (pairs.size != 4) return null
+        return DoubleArray(8) { i -> if (i % 2 == 0) pairs[i / 2].first else pairs[i / 2].second }
+    }
+
     /** White-balance multipliers for the native renderer: [red, green, green, blue]. */
     private fun renderWb(result: TotalCaptureResult): FloatArray {
         val gains = result[CaptureResult.COLOR_CORRECTION_GAINS]
@@ -208,7 +215,9 @@ internal object MediaStoreSaver {
     /** Per-shot transform when usable, else the D50 forward matrix composed to linear sRGB; empty = no colour. */
     private fun renderColorMatrix(result: TotalCaptureResult): FloatArray {
         val transform = result[CaptureResult.COLOR_CORRECTION_TRANSFORM]?.let { cst ->
-            FloatArray(9) { i -> cst.getElement(i / 3, i % 3) }
+            // ColorSpaceTransform.getElement is (column, row) returning Rational;
+            // store the 3x3 row-major floats the native expects.
+            FloatArray(9) { i -> cst.getElement(i % 3, i / 3).toFloat() }
         }
         val wb = renderWb(result)
         return ColorPipeline.matrix(transform, redGain = wb[0], blueGain = wb[3]) ?: FloatArray(0)
@@ -250,7 +259,7 @@ internal object MediaStoreSaver {
                         shot.caps.whiteLevel,
                     ),
                     exposures = exposures,
-                    noiseProfiles = CaptureMetadata.noiseProfiles(results.map { it[CaptureResult.SENSOR_NOISE_PROFILE] }),
+                    noiseProfiles = CaptureMetadata.noiseProfiles(results.map { noiseProfileDoubles(it) }),
                     rGain = renderWb(results[1])[0],
                     gGain = renderWb(results[1])[1],
                     bGain = renderWb(results[1])[3],

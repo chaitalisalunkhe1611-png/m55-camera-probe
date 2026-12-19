@@ -9,37 +9,47 @@ import org.junit.Test
 
 class CaptureMetadataTest {
 
-    @Test fun noiseProfilesPackSlopeInterceptPairsWithNanFallback() {
+    @Test fun noiseProfilesPackFlattenedPairsWithNanFallback() {
+        // Flattened [S0, O0, S1, O1, S2, O2, S3, O3] per frame; invalid entries
+        // become NaN so the native falls back to its session sigma.
         val profiles = listOf(
-            doubleArrayOf(0.01, 0.02, 0.03, 0.04),
-            doubleArrayOf(0.05, 0.06, Double.NaN, 0.08),
+            doubleArrayOf(0.01, 0.02, 0.03, 0.04, 0.05, 0.06, 0.07, 0.08),
+            doubleArrayOf(0.09, 0.10, Double.NaN, 0.12, 0.13, 0.14, 0.15, 0.16),
             null,
         )
         val packed = CaptureMetadata.noiseProfiles(profiles)
         assertEquals(24, packed.size)
         assertEquals(0.01f, packed[0], 0f)
         assertEquals(0.02f, packed[1], 0f)
-        assertEquals(0.03f, packed[2], 0f)
-        assertEquals(0.04f, packed[3], 0f)
-        assertEquals(0.05f, packed[8], 0f)
-        assertEquals(0.06f, packed[9], 0f)
+        assertEquals(0.07f, packed[6], 0f)
+        assertEquals(0.08f, packed[7], 0f)
+        assertEquals(0.09f, packed[8], 0f)
+        assertEquals(0.10f, packed[9], 0f)
         assertTrue(packed[10].isNaN()) // invalid slope falls back natively
-        assertEquals(0.08f, packed[11], 0f)
+        assertEquals(0.12f, packed[11], 0f)
         for (i in 16 until 24) assertTrue(packed[i].isNaN())
     }
 
     @Test fun noiseProfilesRejectOutOfRangeEntries() {
-        val packed = CaptureMetadata.noiseProfiles(listOf(doubleArrayOf(2.0, -1.0, 0.0, 1.0)))
+        val packed = CaptureMetadata.noiseProfiles(
+            listOf(doubleArrayOf(2.0, -1.0, 0.0, 1.0, 0.1, 0.2, 0.3, 0.4)),
+        )
         assertTrue(packed[0].isNaN())
         assertTrue(packed[1].isNaN())
         assertEquals(0.0f, packed[2], 0f)
         assertEquals(1.0f, packed[3], 0f)
+        assertEquals(0.1f, packed[4], 0f)
+    }
+
+    @Test fun noiseProfilesRejectWrongLengths() {
+        val packed = CaptureMetadata.noiseProfiles(listOf(doubleArrayOf(0.1, 0.2)))
+        for (v in packed) assertTrue(v.isNaN())
     }
 
     @Test fun frameCalibrationPrefersValidDynamicLevels() {
         val cal = CaptureMetadata.frameCalibration(
-            dynamicBlackLevels = listOf(intArrayOf(65, 64, 66, 64)),
-            dynamicWhiteLevels = listOf(intArrayOf(1022)),
+            dynamicBlackLevels = listOf(floatArrayOf(65f, 64f, 66f, 64f)),
+            dynamicWhiteLevels = listOf(1022),
             staticBlack = intArrayOf(64, 64, 64, 64),
             staticWhite = 1023,
         )
@@ -49,8 +59,8 @@ class CaptureMetadataTest {
 
     @Test fun frameCalibrationFallsBackToStaticsWithoutThrowing() {
         val cal = CaptureMetadata.frameCalibration(
-            dynamicBlackLevels = listOf(null, intArrayOf(300, 300, 300, 300), intArrayOf(64, 64)),
-            dynamicWhiteLevels = listOf(null, intArrayOf(5000), intArrayOf(0)),
+            dynamicBlackLevels = listOf(null, floatArrayOf(300f, 300f, 300f, 300f), floatArrayOf(64f, 64f)),
+            dynamicWhiteLevels = listOf(null, 5000, 0),
             staticBlack = intArrayOf(64, 63, 64, 65),
             staticWhite = 1023,
         )
@@ -65,8 +75,8 @@ class CaptureMetadataTest {
 
     @Test fun frameCalibrationFallbackIsPerSlot() {
         val cal = CaptureMetadata.frameCalibration(
-            dynamicBlackLevels = listOf(intArrayOf(300, 64, 66, 300)),
-            dynamicWhiteLevels = listOf(intArrayOf(1022)),
+            dynamicBlackLevels = listOf(floatArrayOf(300f, 64f, 66f, 300f)),
+            dynamicWhiteLevels = listOf(1022),
             staticBlack = intArrayOf(64, 63, 64, 65),
             staticWhite = 1023,
         )
@@ -94,8 +104,8 @@ class CaptureMetadataTest {
         // Whatever mix of dynamic/static goes in, the packed array must satisfy
         // the native parseFrameCalibration envelope (black [0,256], white [2,1023]).
         val cal = CaptureMetadata.frameCalibration(
-            dynamicBlackLevels = listOf(intArrayOf(-10, 999, 64, 64), null),
-            dynamicWhiteLevels = listOf(intArrayOf(1), null),
+            dynamicBlackLevels = listOf(floatArrayOf(-10f, 999f, 64f, 64f), null),
+            dynamicWhiteLevels = listOf(1, null),
             staticBlack = intArrayOf(-5, 300, 64, 64),
             staticWhite = 5000,
         )

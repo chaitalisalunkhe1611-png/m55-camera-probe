@@ -15,26 +15,30 @@ package com.m55.camera.engine
  */
 internal object CaptureMetadata {
 
-    /** 4 (S, O) pairs, row-major quad order; invalid entries become NaN. */
+    /**
+     * Flattened SENSOR_NOISE_PROFILE per frame: [S0, O0, S1, O1, ...] for the
+     * 4 row-major quad channels; invalid entries become NaN (native fallback).
+     * The camera glue flattens android.util.Pair so this stays pure.
+     */
     fun noiseProfiles(profiles: List<DoubleArray?>): FloatArray {
         val frames = profiles.size
         return FloatArray(frames * 8) { index ->
             val profile = profiles[index / 8]
-            val pair = profile?.takeIf { it.size == 4 }?.get(index % 8 / 2)
-            val value = if (index % 2 == 0) pair?.first else pair?.second
+            val value = profile?.takeIf { it.size >= 8 }?.get(index % 8)
             value?.takeIf { it.isFinite() && it >= 0.0 && it <= 1.0 }?.toFloat() ?: Float.NaN
         }
     }
 
     /**
      * n*5 calibration floats. Per-frame dynamic black/white levels are used
-     * when they are in range; anything missing or out of range falls back to
-     * the session statics so the native always receives a valid array (it
-     * rejects malformed ones wholesale, which would drop the whole capture).
+     * when they are in range (SENSOR_DYNAMIC_BLACK_LEVEL is float[4],
+     * SENSOR_DYNAMIC_WHITE_LEVEL is a single Integer); anything missing or out
+     * of range falls back to the session statics so the native always receives
+     * a valid array (it rejects malformed ones wholesale, dropping the capture).
      */
     fun frameCalibration(
-        dynamicBlackLevels: List<IntArray?>,
-        dynamicWhiteLevels: List<IntArray?>,
+        dynamicBlackLevels: List<FloatArray?>,
+        dynamicWhiteLevels: List<Int?>,
         staticBlack: IntArray,
         staticWhite: Int,
     ): FloatArray {
@@ -47,9 +51,9 @@ internal object CaptureMetadata {
             if (slot < 4) {
                 val dynamic = dynamicBlackLevels[frame]
                 val value = dynamic?.takeIf { it.size == 4 }?.get(slot)
-                value?.takeIf { it in 0..256 }?.toFloat() ?: staticBlack[slot].coerceIn(0, 256).toFloat()
+                value?.takeIf { it.isFinite() && it in 0f..256f } ?: staticBlack[slot].coerceIn(0, 256).toFloat()
             } else {
-                val dynamic = dynamicWhiteLevels[frame]?.takeIf { it.size == 1 }?.get(0)
+                val dynamic = dynamicWhiteLevels[frame]
                 dynamic?.takeIf { it in 2..1023 }?.toFloat() ?: staticWhite.coerceIn(2, 1023).toFloat()
             }
         }

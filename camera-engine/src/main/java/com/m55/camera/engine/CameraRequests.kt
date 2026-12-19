@@ -180,5 +180,12 @@ internal class CameraRequests(val caps: LensCapabilities, val chars: CameraChara
         } else if (burst != null) {
             b.set(CaptureRequest.CONTROL_AWB_LOCK, true)
         }
+        // Night/AEB renders use the per-frame lens shading map when the HAL
+        // can deliver one; other modes stay on the sensor's baked-in shading.
+        if (still && caps.supportsLensShadingMap &&
+            (state.captureMode == CaptureMode.NIGHT || state.captureMode == CaptureMode.AEB)
+        ) {
+            b.set(CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE, Meta.STATISTICS_LENS_SHADING_MAP_MODE_ON)
+        }
     }
 }

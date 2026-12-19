@@ -145,7 +145,11 @@ private fun Tools(state: CameraEngineState, hud: HudOverlayState, locked: Boolea
                 HudToggleChip(if (state.localToneMappingEnabled) "LTM ON" else "FILMIC", state.localToneMappingEnabled,
                     vm::toggleLocalToneMapping, activeColor = NightCyan, enabled = !state.busy)
             }
-            CaptureMode.AEB -> Text("±2 EV · 3F", color = ProGreen, fontSize = 12.sp, fontFamily = FontFamily.Monospace)
+            CaptureMode.AEB -> {
+                Text("±2 EV · 3F", color = ProGreen, fontSize = 12.sp, fontFamily = FontFamily.Monospace)
+                HudToggleChip("HDR FUSE", state.aebFusionEnabled, vm::toggleAebFusion,
+                    activeColor = NightCyan, enabled = !state.busy)
+            }
             CaptureMode.PORTRAIT -> HudToggleChip(if (state.portrait.saveOriginal) "+ ORIGINAL" else "JPG ONLY",
                 state.portrait.saveOriginal, vm::toggleOriginal, enabled = !state.busy)
             CaptureMode.PRO_VIDEO -> {

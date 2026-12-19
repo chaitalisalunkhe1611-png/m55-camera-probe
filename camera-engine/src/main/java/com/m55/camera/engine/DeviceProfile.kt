@@ -58,6 +58,8 @@ data class LensCapabilities(
     val maxAeRegions: Int,
     val blackLevel: Int,
     val whiteLevel: Int,
+    /** STATISTICS_LENS_SHADING_MAP_MODE ON is available and can be requested. */
+    val supportsLensShadingMap: Boolean = false,
 ) {
     companion object {
         fun fromCharacteristics(
@@ -150,6 +152,10 @@ data class LensCapabilities(
                 maxAeRegions = chars.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AE) ?: 0,
                 blackLevel = blackLevel,
                 whiteLevel = whiteLevel,
+                supportsLensShadingMap = CaptureMetadata.lensShadingMapSupported(
+                    chars.get(CameraCharacteristics.STATISTICS_INFO_AVAILABLE_LENS_SHADING_MAP_MODES),
+                    CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE in keys,
+                ),
             )
         }
 

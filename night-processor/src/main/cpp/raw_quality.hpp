@@ -11,6 +11,89 @@ inline float noiseVariance(float dn, float black, float range, const float* pair
     return std::max(.25f, (pair[0]*x+pair[1])*range*range);
 }
 
+// Row-major 3x3 matrix mapping white-balanced sensor RGB to linear sRGB, the
+// Camera2 COLOR_CORRECTION_TRANSFORM contract (CaptureRequest.java: r' = I0r +
+// I1g + I2b, ...). Identity preserves the previous gains-only render.
+struct ColorMatrix {
+    float m[9] = {1.f, 0.f, 0.f, 0.f, 1.f, 0.f, 0.f, 0.f, 1.f};
+};
+
+inline void applyColor(const ColorMatrix& c, float& r, float& g, float& b) {
+    const float rr = c.m[0]*r + c.m[1]*g + c.m[2]*b;
+    const float gg = c.m[3]*r + c.m[4]*g + c.m[5]*b;
+    const float bb = c.m[6]*r + c.m[7]*g + c.m[8]*b;
+    r = rr;
+    g = gg;
+    b = bb;
+}
+
+// STATISTICS_LENS_SHADING_MAP: cols x rows cells of [R, Geven, Godd, B] gains
+// over the active array; entry (x,y) samples sensor pixel ((W-1)/(cols-1))*x,
+// ((H-1)/(rows-1))*y with bilinear interpolation between cells. Gains >= 1 are
+// the *remaining* correction to apply to RAW (the M55 reports
+// lensShadingApplied=TRUE for processed outputs only).
+struct ShadingField {
+    int cols = 0;
+    int rows = 0;
+    int activeW = 0;
+    int activeH = 0;
+    std::vector<float> gains;
+
+    bool valid() const {
+        return cols >= 2 && rows >= 2 && cols <= 64 && rows <= 64 && activeW > 1 && activeH > 1 &&
+               gains.size() == static_cast<size_t>(cols) * rows * 4;
+    }
+    void clear() { gains.clear(); cols = rows = activeW = activeH = 0; }
+
+    // channel: 0=R, 1=Geven, 2=Godd, 3=B (Camera2 LensShadingMap order).
+    float gain(float x, float y, int channel) const {
+        const float u = std::clamp(x * float(cols-1) / float(activeW-1), 0.f, float(cols-1));
+        const float v = std::clamp(y * float(rows-1) / float(activeH-1), 0.f, float(rows-1));
+        const int x0 = int(u), y0 = int(v);
+        const int x1 = std::min(x0+1, cols-1), y1 = std::min(y0+1, rows-1);
+        const float fu = u-x0, fv = v-y0;
+        auto at = [&](int cx, int cy) { return gains[(static_cast<size_t>(cy)*cols+cx)*4+channel]; };
+        const float top = at(x0, y0)*(1.f-fu) + at(x1, y0)*fu;
+        const float bot = at(x0, y1)*(1.f-fu) + at(x1, y1)*fu;
+        return top*(1.f-fv) + bot*fv;
+    }
+};
+
+// GBRG quad at (x, y) with even x, y: R sits at (x, y+1), B at (x+1, y), the
+// greens at (x, y) and (x+1, y+1). No-op when the field is empty.
+inline void applyQuadShading(const ShadingField& s, int x, int y, float& r, float& g, float& b) {
+    if (s.gains.empty()) return;
+    r *= s.gain(float(x), float(y+1), 0);
+    g *= .5f * (s.gain(float(x), float(y), 1) + s.gain(float(x+1), float(y+1), 2));
+    b *= s.gain(float(x+1), float(y), 3);
+}
+
+// Same-CFA bilinear sample of an aligned alternate frame at a sub-pixel shift.
+// All four taps sit on even offsets from (x, y), so they share the output
+// pixel's CFA colour and Bayer phase is never violated (the failure mode the
+// IPOL 2021/336 HDR+ analysis reports for naive fractional sampling).
+// varFactor is the noise-variance multiplier of the interpolation weights.
+inline float sampleSubpixel(const uint16_t* img, int w, int x, int y,
+                            int ox, int oy, float fx, float fy, float& varFactor) {
+    const uint16_t* base = img + static_cast<size_t>(y + oy) * w + (x + ox);
+    const float t00 = float(base[0]);
+    const float t10 = float(base[2]);
+    const float t01 = float(base[static_cast<size_t>(2) * w]);
+    const float t11 = float(base[static_cast<size_t>(2) * w + 2]);
+    const float top = t00 + (t10 - t00) * fx;
+    const float bot = t01 + (t11 - t01) * fx;
+    varFactor = ((1.f-fx)*(1.f-fx) + fx*fx) * ((1.f-fy)*(1.f-fy) + fy*fy);
+    return top + (bot - top) * fy;
+}
+
+// Decompose a full-res float shift into even taps plus in-between weights.
+inline void subpixelTaps(float shift, int& evenOffset, float& frac) {
+    const float half = shift * .5f;
+    evenOffset = 2 * int(std::floor(half));
+    frac = half - float(evenOffset) * .5f;
+    frac = std::clamp(frac, 0.f, 1.f);
+}
+
 // Edge-directed green at R/B sites, then color-difference reconstruction at
 // the quad centre. Output stays half-size; no 150 MB full-size float RGB image.
 inline void demosaicQuad(const uint16_t* raw, int w, int h, int x, int y,

@@ -1,0 +1,110 @@
+package com.m55.camera.engine
+
+import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class CaptureMetadataTest {
+
+    @Test fun noiseProfilesPackSlopeInterceptPairsWithNanFallback() {
+        val profiles = listOf(
+            doubleArrayOf(0.01, 0.02, 0.03, 0.04),
+            doubleArrayOf(0.05, 0.06, Double.NaN, 0.08),
+            null,
+        )
+        val packed = CaptureMetadata.noiseProfiles(profiles)
+        assertEquals(24, packed.size)
+        assertEquals(0.01f, packed[0], 0f)
+        assertEquals(0.02f, packed[1], 0f)
+        assertEquals(0.03f, packed[2], 0f)
+        assertEquals(0.04f, packed[3], 0f)
+        assertEquals(0.05f, packed[8], 0f)
+        assertEquals(0.06f, packed[9], 0f)
+        assertTrue(packed[10].isNaN()) // invalid slope falls back natively
+        assertEquals(0.08f, packed[11], 0f)
+        for (i in 16 until 24) assertTrue(packed[i].isNaN())
+    }
+
+    @Test fun noiseProfilesRejectOutOfRangeEntries() {
+        val packed = CaptureMetadata.noiseProfiles(listOf(doubleArrayOf(2.0, -1.0, 0.0, 1.0)))
+        assertTrue(packed[0].isNaN())
+        assertTrue(packed[1].isNaN())
+        assertEquals(0.0f, packed[2], 0f)
+        assertEquals(1.0f, packed[3], 0f)
+    }
+
+    @Test fun frameCalibrationPrefersValidDynamicLevels() {
+        val cal = CaptureMetadata.frameCalibration(
+            dynamicBlackLevels = listOf(intArrayOf(65, 64, 66, 64)),
+            dynamicWhiteLevels = listOf(intArrayOf(1022)),
+            staticBlack = intArrayOf(64, 64, 64, 64),
+            staticWhite = 1023,
+        )
+        assertEquals(5, cal.size)
+        assertArrayEquals(floatArrayOf(65f, 64f, 66f, 64f, 1022f), cal, 0f)
+    }
+
+    @Test fun frameCalibrationFallsBackToStaticsWithoutThrowing() {
+        val cal = CaptureMetadata.frameCalibration(
+            dynamicBlackLevels = listOf(null, intArrayOf(300, 300, 300, 300), intArrayOf(64, 64)),
+            dynamicWhiteLevels = listOf(null, intArrayOf(5000), intArrayOf(0)),
+            staticBlack = intArrayOf(64, 63, 64, 65),
+            staticWhite = 1023,
+        )
+        assertEquals(15, cal.size)
+        // Frame 0: missing dynamic levels -> all statics.
+        assertArrayEquals(floatArrayOf(64f, 63f, 64f, 65f, 1023f), cal.copyOfRange(0, 5), 0f)
+        // Frame 1: black out of range -> statics, white out of range -> static.
+        assertArrayEquals(floatArrayOf(64f, 63f, 64f, 65f, 1023f), cal.copyOfRange(5, 10), 0f)
+        // Frame 2: wrong shapes -> statics.
+        assertArrayEquals(floatArrayOf(64f, 63f, 64f, 65f, 1023f), cal.copyOfRange(10, 15), 0f)
+    }
+
+    @Test fun frameCalibrationFallbackIsPerSlot() {
+        val cal = CaptureMetadata.frameCalibration(
+            dynamicBlackLevels = listOf(intArrayOf(300, 64, 66, 300)),
+            dynamicWhiteLevels = listOf(intArrayOf(1022)),
+            staticBlack = intArrayOf(64, 63, 64, 65),
+            staticWhite = 1023,
+        )
+        assertArrayEquals(floatArrayOf(64f, 64f, 66f, 65f, 1022f), cal, 0f)
+    }
+
+    @Test fun exposureUnitIsNsTimesIsoAndRejectsGarbage() {
+        assertEquals(250_000_000.0f * 100f, CaptureMetadata.exposureUnit(250_000_000L, 100)!!, 1e6f)
+        assertNull(CaptureMetadata.exposureUnit(null, 100))
+        assertNull(CaptureMetadata.exposureUnit(10L, null))
+        assertNull(CaptureMetadata.exposureUnit(0L, 100))
+        assertNull(CaptureMetadata.exposureUnit(10L, -5))
+        assertNull(CaptureMetadata.exposureUnit(Long.MAX_VALUE, 6400)) // overflow envelope
+    }
+
+    @Test fun lensShadingGateRequiresModeAndKeyTogether() {
+        assertTrue(CaptureMetadata.lensShadingMapSupported(intArrayOf(0, 1), true))
+        assertFalse(CaptureMetadata.lensShadingMapSupported(intArrayOf(0, 1), false))
+        assertFalse(CaptureMetadata.lensShadingMapSupported(intArrayOf(0), true))
+        assertFalse(CaptureMetadata.lensShadingMapSupported(null, true))
+        assertFalse(CaptureMetadata.lensShadingMapSupported(null, false))
+    }
+
+    @Test fun mergedCalibrationStaysInsideNativeContract() {
+        // Whatever mix of dynamic/static goes in, the packed array must satisfy
+        // the native parseFrameCalibration envelope (black [0,256], white [2,1023]).
+        val cal = CaptureMetadata.frameCalibration(
+            dynamicBlackLevels = listOf(intArrayOf(-10, 999, 64, 64), null),
+            dynamicWhiteLevels = listOf(intArrayOf(1), null),
+            staticBlack = intArrayOf(-5, 300, 64, 64),
+            staticWhite = 5000,
+        )
+        for (frame in 0 until 2) {
+            for (c in 0 until 4) {
+                val v = cal[frame * 5 + c]
+                assertTrue(v in 0f..256f)
+            }
+            assertTrue(cal[frame * 5 + 4] in 2f..1023f)
+        }
+    }
+}

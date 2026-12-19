@@ -57,7 +57,11 @@ class ColorPipelineTest {
 
     @Test fun missingOrNullMatricesReturnNull() {
         assertNull(ColorPipeline.matrix(null, forwardD65 = null, forwardStdA = null, redGain = 1f, blueGain = 1f))
-        assertNull(ColorPipeline.matrix(FloatArray(0), redGain = 1f, blueGain = 1f))
+        assertNull(
+            ColorPipeline.matrix(
+                FloatArray(0), forwardD65 = null, forwardStdA = null, redGain = 1f, blueGain = 1f,
+            )
+        )
     }
 
     @Test fun outOfRangeOrDegenerateMatricesAreRejected() {

@@ -229,10 +229,12 @@ internal object MediaStoreSaver {
     private fun PendingMedia.aebFusion(base: String, shot: StillCapture, frames: List<StillFrame>): SavedMediaInfo? {
         val size = checkNotNull(shot.caps.rawSize)
         val results = frames.map { it.result }
-        val exposures = FloatArray(frames.size) { index ->
+        val exposures = FloatArray(frames.size)
+        for (index in frames.indices) {
             val r = results[index]
-            CaptureMetadata.exposureUnit(r[CaptureResult.SENSOR_EXPOSURE_TIME], r[CaptureResult.SENSOR_SENSITIVITY])
-                ?: return null
+            exposures[index] = CaptureMetadata.exposureUnit(
+                r[CaptureResult.SENSOR_EXPOSURE_TIME], r[CaptureResult.SENSOR_SENSITIVITY],
+            ) ?: return null
         }
         val shading = shadingGains(results[1][CaptureResult.STATISTICS_LENS_SHADING_CORRECTION_MAP])
         val rgba = runCatching {

@@ -34,7 +34,7 @@ data class HudOverlayState(
     val showZebras: Boolean = false,
 )
 
-class CameraViewModel(appContext: Context) {
+class CameraViewModel(appContext: Context, private val shutterFeedback: () -> Unit = {}) {
     private val controller = CameraController(appContext)
     private val presetRepo = ProPresetRepository(appContext)
 
@@ -48,7 +48,22 @@ class CameraViewModel(appContext: Context) {
     val rollDegrees = roll.asStateFlow()
     fun copyMaskTo(bitmap: Bitmap) = controller.copyMaskTo(bitmap)
 
-    private val _hudState = MutableStateFlow(HudOverlayState())
+    private val hudPrefs = appContext.getSharedPreferences("hud_preferences_v2", Context.MODE_PRIVATE)
+    private val _hudState = MutableStateFlow(HudOverlayState(
+        showGrid = hudPrefs.getBoolean("grid", true), showLevel = hudPrefs.getBoolean("level", true),
+        showHistogram = hudPrefs.getBoolean("hist", false), showFocusPeaking = hudPrefs.getBoolean("peak", false),
+        showZebras = hudPrefs.getBoolean("zebra", false),
+    ))
+    init {
+        val h = _hudState.value
+        controller.setAnalysisFlags(AnalysisFlags(h.showHistogram, h.showFocusPeaking, h.showZebras))
+    }
+    private fun saveHud() {
+        val h = _hudState.value
+        hudPrefs.edit().putBoolean("grid", h.showGrid).putBoolean("level", h.showLevel)
+            .putBoolean("hist", h.showHistogram).putBoolean("peak", h.showFocusPeaking)
+            .putBoolean("zebra", h.showZebras).apply()
+    }
     val hudState: StateFlow<HudOverlayState> = _hudState.asStateFlow()
 
     private val _presets = MutableStateFlow(presetRepo.loadAll())
@@ -71,9 +86,16 @@ class CameraViewModel(appContext: Context) {
         if (rollDeg.isFinite()) roll.value = rollDeg
     }
 
-    fun shutter() = controller.shutter()
+    fun shutter() {
+        val state = engineState.value
+        if (state.ready && (!state.busy || state.video.active || state.countdown > 0 || state.canCancelCapture)) shutterFeedback()
+        controller.shutter()
+    }
     fun cancelCapture() = controller.cancelCapture()
     fun retry() = controller.retry()
+    fun setZoom(ratio: Float) = controller.setZoom(ratio)
+    fun toggleFlat() = controller.toggleFlat()
+    fun toggleHotPixels() = controller.toggleHotPixels()
     fun zoomBy(factor: Float) = controller.zoomBy(factor)
     fun cycleTimer() = controller.cycleTimer()
     fun setVideoQuality(quality: VideoQuality) = controller.setVideoQuality(quality)
@@ -104,15 +126,16 @@ class CameraViewModel(appContext: Context) {
     fun tapToFocus(normX: Float, normY: Float) = controller.tapToFocus(normX, normY)
 
     fun toggleGrid() {
-        _hudState.update { it.copy(showGrid = !it.showGrid) }
+        _hudState.update { it.copy(showGrid = !it.showGrid) }; saveHud()
     }
 
     fun toggleLevel() {
-        _hudState.update { it.copy(showLevel = !it.showLevel) }
+        _hudState.update { it.copy(showLevel = !it.showLevel) }; saveHud()
     }
 
     private fun updateAnalysis(transform: (HudOverlayState) -> HudOverlayState) {
         _hudState.update(transform)
+        saveHud()
         val hud = _hudState.value
         controller.setAnalysisFlags(AnalysisFlags(hud.showHistogram, hud.showFocusPeaking, hud.showZebras))
     }

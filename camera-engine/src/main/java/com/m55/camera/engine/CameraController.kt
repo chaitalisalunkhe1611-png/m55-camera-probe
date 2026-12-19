@@ -32,7 +32,8 @@ import java.util.concurrent.Executors
  * captures cross into the save worker; it has no access to camera resources.
  */
 class CameraController(private val appContext: Context) {
-    private val engine = MutableStateFlow(CameraEngineState())
+    private val preferences = CameraPreferences(appContext)
+    private val engine = MutableStateFlow(preferences.initial())
     private val manual = MutableStateFlow(ManualControlsState())
     private val live = MutableStateFlow(LiveTelemetry())
     private val analysis = MutableStateFlow(PreviewAnalysisState())
@@ -44,7 +45,7 @@ class CameraController(private val appContext: Context) {
     val recordingMeter = meter.asStateFlow()
     private var state: CameraEngineState
         get() = engine.value
-        set(value) { engine.value = value }
+        set(value) { preferences.changed(engine.value, value); engine.value = value }
 
     private val thread = HandlerThread("M55Camera").apply { start() }
     private val handler = Handler(thread.looper)
@@ -190,7 +191,7 @@ class CameraController(private val appContext: Context) {
             val formats = runCatching { VideoProfiles.query(r.chars, r.caps) }
                 .onFailure { Log.e(DeviceProfile.LOG_TAG, "Encoder discovery failed", it) }
                 .getOrDefault(emptyList())
-            video = video.copy(formats = formats, format = formats.firstOrNull())
+            video = preferences.selected(video.copy(formats = formats, format = formats.firstOrNull()))
         }
         val size = if (mode.isVideo) r.caps.videoPreviewSize ?: r.caps.previewSize else r.caps.previewSize
         state = state.copy(video = video, previewSize = size)
@@ -706,6 +707,23 @@ class CameraController(private val appContext: Context) {
         state = state.copy(isCapturing = false, canCancelCapture = false, longExposureMs = 0L, burstProgress = BurstProgress())
     }
 
+    fun setZoom(ratio: Float) = post {
+        val max = state.capabilities?.zoomMax ?: return@post
+        if (!state.canZoom || !ratio.isFinite() || state.isCapturing) return@post
+        state = state.copy(zoom = ratio.coerceIn(1f, max))
+        refreshPreview()
+    }
+
+    fun toggleHotPixels() = post {
+        if (!state.busy) state = state.copy(hotPixelCorrection = !state.hotPixelCorrection)
+    }
+
+    fun toggleFlat() = post {
+        if (state.busy || state.captureMode != CaptureMode.PRO_VIDEO || state.capabilities?.supportsFlat != true) return@post
+        state = state.copy(video = state.video.copy(flat = !state.video.flat))
+        refreshPreview()
+    }
+
     fun setVideoQuality(quality: VideoQuality) = post {
         if (!state.captureMode.isVideo || state.busy || quality !in state.video.qualities) return@post
         val next = state.video.select(quality, state.video.format?.codec)
@@ -757,6 +775,10 @@ class CameraController(private val appContext: Context) {
     }
 
     private fun beginVideo() {
+        if (CaptureMemoryLane.busy) {
+            state = state.copy(errorMessage = "Previous capture is still finishing")
+            return
+        }
         val r = requests ?: return
         val quality = state.video.format?.quality ?: return
         val thermal = thermalGuard.refresh()

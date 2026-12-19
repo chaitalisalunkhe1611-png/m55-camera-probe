@@ -43,6 +43,8 @@ data class LensCapabilities(
     val videoAnalysisSize: Size?,
     val hasTorch: Boolean,
     val supportsEis: Boolean,
+    val stabilizationMode: Int = CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_OFF,
+    val supportsFlat: Boolean = false,
     val zoomMax: Float,
     val jpegSize: Size,
     val rawSize: Size?,
@@ -78,6 +80,14 @@ data class LensCapabilities(
             val videoAnalysis = yuvSizes.firstOrNull { it == Size(640, 360) }
             val zoom = chars.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)
             val keys = chars.availableCaptureRequestKeys.orEmpty()
+            val stabilization = chars.get(CameraCharacteristics.CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES) ?: intArrayOf()
+            val eisMode = when {
+                CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE !in keys -> CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_OFF
+                CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_PREVIEW_STABILIZATION in stabilization ->
+                    CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_PREVIEW_STABILIZATION
+                CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_ON in stabilization -> CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_ON
+                else -> CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_OFF
+            }
             val chosenPreview = choose4x3PreviewSize(previewSizes)
             val chosenAnalysis = chooseAnalysisYuvSize(yuvSizes)
 
@@ -119,9 +129,12 @@ data class LensCapabilities(
                 videoAnalysisSize = videoAnalysis,
                 hasTorch = lens == CameraLens.MAIN &&
                     chars.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true && CaptureRequest.FLASH_MODE in keys,
-                supportsEis = CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE in keys &&
-                    chars.get(CameraCharacteristics.CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES)
-                        ?.contains(CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_ON) == true,
+                supportsEis = eisMode != CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_OFF,
+                stabilizationMode = eisMode,
+                supportsFlat = CaptureRequest.TONEMAP_MODE in keys && CaptureRequest.TONEMAP_CURVE in keys &&
+                    (chars.get(CameraCharacteristics.TONEMAP_MAX_CURVE_POINTS) ?: 0) >= 5 &&
+                    chars.get(CameraCharacteristics.TONEMAP_AVAILABLE_TONE_MAP_MODES)
+                        ?.contains(CameraMetadata.TONEMAP_MODE_CONTRAST_CURVE) == true,
                 zoomMax = if (zoom != null && CaptureRequest.CONTROL_ZOOM_RATIO in keys && zoom.contains(1f)) {
                     zoom.upper.coerceIn(1f, 10f)
                 } else 1f,

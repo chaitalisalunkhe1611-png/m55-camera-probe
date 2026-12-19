@@ -229,7 +229,7 @@ internal object MediaStoreSaver {
             map.rowCount > 64 || map.columnCount > 64
         ) return FloatArray(0) to (0 to 0)
         val gains = FloatArray(map.gainFactorCount)
-        map.copyGainFactors(gains)
+        map.copyGainFactors(gains, 0)
         if (!gains.all { it.isFinite() && it >= 0.5f && it <= 8f }) return FloatArray(0) to (0 to 0)
         return gains to (map.columnCount to map.rowCount)
     }

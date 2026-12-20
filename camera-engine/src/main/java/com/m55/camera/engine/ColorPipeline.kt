@@ -108,12 +108,18 @@ internal object ColorPipeline {
      * tungsten. The scene illuminant is estimated from the white-balance gains
      * (sensor illuminant is proportional to the reciprocal gains) through the
      * D65 forward matrix — a documented circularity approximation — then
-     * McCamy (1992) for CCT. The final clamp keeps off-locus estimates from
-     * extrapolating past the calibrated illuminants.
+     * McCamy (1992) for CCT. The zero point is calibrated to the camera-glue
+     * daylight reference (wbGains 1.6 / 1 / 1.6): the estimator's own offset
+     * for that triple is subtracted so the calibration white maps to exactly
+     * t = 0 (the static chain must render it neutral — Pass-1 pin
+     * d50WhiteReachesNeutralSrgbThroughTheStaticChain). The final clamp keeps
+     * off-locus estimates from extrapolating past the calibrated illuminants.
      */
     fun illuminantT(redGain: Float, greenGain: Float, blueGain: Float): Float {
         val mired = estimateMired(redGain, greenGain, blueGain)
-        return ((mired - MIRED_D65) / (MIRED_STD_A - MIRED_D65)).coerceIn(0f, 1f)
+        val anchor = estimateMired(1.6f, 1f, 1.6f)
+        val span = MIRED_STD_A - anchor
+        return ((mired - anchor) / span).coerceIn(0f, 1f)
     }
 
     /** McCamy (1992) CCT through the gain-implied illuminant chromaticity; mired = 1e6/K. */

@@ -21,7 +21,7 @@ internal object AudioSourcePolicy {
      * the camera dump does not cover audio - unverified until device tests.)
      */
     fun select(preferUnprocessed: Boolean, unprocessedProperty: String?): Int = when {
-        preferUnprocessed && unprocessedProperty != null -> MediaRecorder.AudioSource.UNPROCESSED
+        preferUnprocessed && unprocessedSupported(unprocessedProperty) -> MediaRecorder.AudioSource.UNPROCESSED
         else -> MediaRecorder.AudioSource.CAMCORDER
     }
 

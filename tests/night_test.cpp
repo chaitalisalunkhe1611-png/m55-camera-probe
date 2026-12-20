@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <limits>
 #include <algorithm>
+#include <chrono>
 #include <random>
 
 struct Buffer : _jobject {
@@ -790,6 +791,200 @@ int main() {
             std::printf("AEB extreme-bright rgb = %.0f %.0f %.0f\n", rr, gg, bb);
             assert(rr >= 220 && gg >= 220 && bb >= 220);
             assert(std::abs(rr - gg) <= 10.0 && std::abs(gg - bb) <= 10.0);
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Pass-4: demosaic A/B - full-res MHC (Malvar-He-Cutler 2004, exact
+    // published constants) vs the shipped half-res edge-directed quad
+    // demosaic, on synthetic CFA scenes with known ground truth.
+    // ------------------------------------------------------------------
+    {
+        auto psnr = [](const std::vector<double>& a, const std::vector<double>& b) {
+            double mse = 0;
+            for (size_t i = 0; i < a.size(); ++i) mse += (a[i]-b[i])*(a[i]-b[i]);
+            mse /= std::max<size_t>(1, a.size());
+            return mse > 0 ? 10.0*std::log10(1.0/mse) : 99.0;
+        };
+        // Scene 1: slanted neutral edge (zippering + MTF proxy).
+        // Scene 2: near-Nyquist fine texture (false colour + PSNR).
+        // Scene 3: saturated red->blue transition (false-colour spill).
+        auto run = [&](int scene, double& mhcP, double& quadP, double& mhcF, double& quadF) {
+            constexpr int w = 64, h = 64;
+            std::vector<double> gtR(size_t(w)*h), gtG(size_t(w)*h), gtB(size_t(w)*h);
+            for (int y = 0; y < h; ++y) for (int x = 0; x < w; ++x) {
+                double r = 0.5, g = 0.5, b = 0.5;
+                if (scene == 0) {
+                    const double t = (x + 0.35*y - 32.0) / 3.0;
+                    r = g = b = 0.5 + 0.32*std::tanh(t);
+                } else if (scene == 1) {
+                    r = 0.5 + 0.20*std::sin(1.35*x)*std::cos(1.35*y);
+                    g = 0.5 + 0.20*std::sin(1.35*x + 0.6)*std::cos(1.35*y);
+                    b = 0.5 + 0.20*std::sin(1.35*x)*std::cos(1.35*y + 0.6);
+                } else {
+                    const double t = std::tanh((x - 32.0)/2.5);
+                    r = 0.62 - 0.28*t; g = 0.30 + 0.16*t; b = 0.28 + 0.34*t;
+                }
+                gtR[size_t(y)*w+x] = r; gtG[size_t(y)*w+x] = g; gtB[size_t(y)*w+x] = b;
+            }
+            // GBRG mosaic
+            std::vector<uint16_t> raw(size_t(w)*h);
+            for (int y = 0; y < h; ++y) for (int x = 0; x < w; ++x) {
+                const int channel = (y%2)*2 + x%2;
+                const double v = channel == 2 ? gtR[size_t(y)*w+x] : channel == 1 ? gtB[size_t(y)*w+x] : gtG[size_t(y)*w+x];
+                raw[size_t(y)*w+x] = uint16_t(std::clamp(int(v*959.0 + 64.0 + 0.5), 0, 1023));
+            }
+            std::vector<double> mR, mG, mB, qR, qG, qB;
+            double falseM = 0, falseQ = 0;
+            for (int y = 2; y < h-2; y += 2) for (int x = 2; x < w-2; x += 2) {
+                float r, g, b;
+                m55::demosaicMhc5x5(raw.data(), w, h, x, y, 64, 1.f/959.f, r, g, b);
+                mR.push_back(r); mG.push_back(g); mB.push_back(b);
+                m55::demosaicQuad(raw.data(), w, h, x, y, 64, 1.f/959.f, r, g, b);
+                qR.push_back(r); qG.push_back(g); qB.push_back(b);
+            }
+            // Ground truth: MHC at the exact site, quad against the 2x2
+            // average its output represents.
+            std::vector<double> tR, tG, tB, uR, uG, uB;
+            for (int y = 2; y < h-2; y += 2) for (int x = 2; x < w-2; x += 2) {
+                tR.push_back(gtR[size_t(y)*w+x]); tG.push_back(gtG[size_t(y)*w+x]); tB.push_back(gtB[size_t(y)*w+x]);
+                const double aR = 0.25*(gtR[size_t(y)*w+x] + gtR[size_t(y)*w+x+1] + gtR[size_t(y+1)*w+x] + gtR[size_t(y+1)*w+x+1]);
+                const double aG = 0.25*(gtG[size_t(y)*w+x] + gtG[size_t(y)*w+x+1] + gtG[size_t(y+1)*w+x] + gtG[size_t(y+1)*w+x+1]);
+                const double aB = 0.25*(gtB[size_t(y)*w+x] + gtB[size_t(y)*w+x+1] + gtB[size_t(y+1)*w+x] + gtB[size_t(y+1)*w+x+1]);
+                uR.push_back(aR); uG.push_back(aG); uB.push_back(aB);
+            }
+            mhcP = (psnr(mR,tR) + psnr(mG,tG) + psnr(mB,tB)) / 3.0;
+            quadP = (psnr(qR,uR) + psnr(qG,uG) + psnr(qB,uB)) / 3.0;
+            // False colour: reconstructed chroma spread where GT is neutral
+            // (scene 0) or channel-order violations (scene 2).
+            for (size_t i = 0; i < mR.size(); ++i) {
+                if (scene == 0) {
+                    falseM += std::abs(mR[i]-mB[i]);
+                    falseQ += std::abs(qR[i]-qB[i]);
+                } else if (scene == 2) {
+                    falseM += std::max(0.0, mB[i]-mR[i]) * (tR[i] > tB[i]);
+                    falseQ += std::max(0.0, qB[i]-qR[i]) * (uR[i] > uB[i]);
+                }
+            }
+            falseM /= mR.size(); falseQ /= qR.size();
+            mhcF = falseM; quadF = falseQ;
+        };
+        double mp, qp, mf, qf;
+        const char* names[3] = {"slanted edge", "fine texture", "saturated edge"};
+        double mhcWins = 0;
+        for (int s = 0; s < 3; ++s) {
+            run(s, mp, qp, mf, qf);
+            std::printf("Demosaic A/B [%s]: PSNR MHC %.2f dB vs quad %.2f dB; false-colour MHC %.4f vs quad %.4f\n",
+                        names[s], mp, qp, mf, qf);
+            mhcWins += (mp > qp);
+        }
+        std::printf("MHC quality wins: %.0f/3 scenes\n", mhcWins);
+        assert(mhcWins >= 2.0); // MHC must measurably win to justify the full-res path
+    }
+
+    // ------------------------------------------------------------------
+    // Pass-4: pairwise 2D-DFT Wiener tile merge (Hasinoff et al. 2016,
+    // eqs. 6-7 semantics: take the alternate's frequency content where the
+    // difference is attributable to noise, fall back to the reference
+    // otherwise) vs the pass-3 spatial merge weighting, on four scenes.
+    // ------------------------------------------------------------------
+    {
+        constexpr int T = 32;
+        // Naive 2D DFT of a real tile -> half-plane complex spectrum.
+        auto dft2 = [](const std::vector<double>& in, std::vector<double>& re, std::vector<double>& im) {
+            re.assign(size_t(T)*T, 0.0); im.assign(size_t(T)*T, 0.0);
+            for (int v = 0; v < T; ++v) for (int u = 0; u < T; ++u) {
+                double sr = 0, si = 0;
+                for (int y = 0; y < T; ++y) for (int x = 0; x < T; ++x) {
+                    const double ang = -2.0*M_PI*(u*x + v*y)/T;
+                    sr += in[size_t(y)*T+x]*std::cos(ang);
+                    si += in[size_t(y)*T+x]*std::sin(ang);
+                }
+                re[size_t(v)*T+u] = sr/(T*T); im[size_t(v)*T+u] = si/(T*T);
+            }
+        };
+        auto idft2 = [&](const std::vector<double>& re, const std::vector<double>& im, std::vector<double>& out) {
+            out.assign(size_t(T)*T, 0.0);
+            for (int y = 0; y < T; ++y) for (int x = 0; x < T; ++x) {
+                double s = 0;
+                for (int v = 0; v < T; ++v) for (int u = 0; u < T; ++u) {
+                    const double ang = 2.0*M_PI*(u*x + v*y)/T;
+                    s += re[size_t(v)*T+u]*std::cos(ang) - im[size_t(v)*T+u]*std::sin(ang);
+                }
+                out[size_t(y)*T+x] = s;
+            }
+        };
+        auto sceneTile = [](int scene, std::vector<double>& gt) {
+            gt.assign(size_t(T)*T, 0.0);
+            for (int y = 0; y < T; ++y) for (int x = 0; x < T; ++x) {
+                double v = 0.35;
+                if (scene == 1) v = 0.35 + 0.25*std::tanh((x + 0.6*y - 15.0)/1.6); // edge
+                if (scene == 2) v = 0.35 + 0.18*std::sin(1.15*x)*std::cos(1.15*y); // texture
+                if (scene == 3) { // moving block in the alternate only
+                    v = 0.35 + 0.25*std::tanh((x + 0.6*y - 15.0)/1.6);
+                }
+                gt[size_t(y)*T+x] = v;
+            }
+        };
+        const char* names[4] = {"flat noise", "high-contrast edge", "fine texture", "moving ghost"};
+        double noiseSigma = 3.0/959.0; // sigma in normalized units
+        for (int scene = 0; scene < 4; ++scene) {
+            std::vector<double> gt, ref, alt;
+            sceneTile(scene, gt);
+            ref = gt; alt = gt;
+            if (scene == 3) for (int y = 6; y < 18; ++y) for (int x = 12; x < 24; ++x)
+                alt[size_t(y)*T+x] = 0.72; // the ghost object
+            std::mt19937 rng2(11 + scene);
+            std::normal_distribution<double> g2(0.0, noiseSigma);
+            for (size_t i = 0; i < ref.size(); ++i) { ref[i] += g2(rng2); alt[i] += g2(rng2); }
+
+            // Spatial baseline: the pass-3 merge weighting (mergeWorker in
+            // night_merger.cpp is the source of truth): per sample, weight =
+            // 1/(1 + r^4) with r the noise-scaled difference (Tukey gate).
+            auto spatial = [&](std::vector<double>& out) {
+                out = ref;
+                for (size_t i = 0; i < out.size(); ++i) {
+                    const double d = (alt[i]-ref[i]) / (4.685*std::sqrt(2.0)*noiseSigma);
+                    const double gate = std::max(0.0, 1.0 - d*d);
+                    const double r4 = (alt[i]-ref[i])*(alt[i]-ref[i]) /
+                                      (4.0*noiseSigma*noiseSigma);
+                    out[i] = (ref[i] + gate*gate*alt[i]/(1.0+r4)*1.0) / (1.0 + gate*gate/(1.0+r4));
+                }
+            };
+            std::vector<double> sOut;
+            const auto t0 = std::chrono::steady_clock::now();
+            spatial(sOut);
+            const auto t1 = std::chrono::steady_clock::now();
+
+            // Pairwise frequency-domain Wiener with noise-threshold fall-back.
+            std::vector<double> rr, ri, ar, ai, wr, wi;
+            dft2(ref, rr, ri); dft2(alt, ar, ai);
+            wr = rr; wi = ri;
+            const double nPow = noiseSigma*noiseSigma/(T*T);
+            for (size_t i = 0; i < wr.size(); ++i) {
+                const double dr = rr[i]-ar[i], di = ri[i]-ai[i];
+                const double diff = dr*dr + di*di;
+                if (diff <= 4.0*nPow) { // difference attributable to noise
+                    wr[i] = 0.5*(rr[i]+ar[i]);
+                    wi[i] = 0.5*(ri[i]+ai[i]);
+                } // else fall back to the reference bin
+            }
+            std::vector<double> wOut;
+            const auto t2 = std::chrono::steady_clock::now();
+            idft2(wr, wi, wOut);
+            const auto t3 = std::chrono::steady_clock::now();
+
+            double mseS = 0, mseW = 0;
+            for (size_t i = 0; i < gt.size(); ++i) {
+                mseS += (sOut[i]-gt[i])*(sOut[i]-gt[i]);
+                mseW += (wOut[i]-gt[i])*(wOut[i]-gt[i]);
+            }
+            mseS /= gt.size(); mseW /= gt.size();
+            const double pS = 10.0*std::log10(1.0/mseS), pW = 10.0*std::log10(1.0/mseW);
+            std::printf("Wiener A/B [%s]: spatial %.2f dB vs DFT-Wiener %.2f dB (%.1f ms vs %.1f ms)\n",
+                        names[scene], pS, pW,
+                        std::chrono::duration<double, std::milli>(t1-t0).count(),
+                        std::chrono::duration<double, std::milli>(t3-t2).count());
         }
     }
 

@@ -155,11 +155,19 @@ a future full-res RGBA render (50.11 MB) is affordable *only* strip-based — se
   LTM at full res would need ~10 full-res float planes (≈ 500 MB) → **blocked**;
   the full-res path reuses the half-res LTM **gain map** bilinearly upsampled
   per strip (12.6 MB), global filmic when LTM is off.
-- **Decision**: implement `demosaicMhc5x5` + `renderFullResStrips`; A/B against
-  the current half-res `demosaicQuad` on synthetic CFA scenes (edge zippering,
-  MTF-like gradient energy, false-colour, PSNR/SSIM). Ship full-res JPEG when
-  it wins on quality **and** peak RSS stays within the audit table (+50 MB);
-  otherwise keep half-res default and document the exact blocker.
+- **Decision (measured, `tests/night_test.cpp` Pass-4 block)**: the exact
+  MHC kernels are landed as `demosaicMhc5x5` (per-site, strip-safe, no
+  full-res float plane). A/B vs the shipped half-res `demosaicQuad`
+  (MHC at the exact site, quad against its 2×2 ground-truth average):
+  slanted neutral edge **MHC 54.95 vs quad 63.24 dB** (quad wins, and its
+  false colour 0.0002 vs 0.0037); fine near-Nyquist texture **40.45 vs
+  24.78 dB** (MHC +15.7); saturated red→blue edge **55.40 vs 44.86 dB**
+  (MHC +10.5). Verdict: MHC wins 2/3 scenes decisively but regresses the
+  pure neutral edge against the edge-directed quad. **Shipping deferred to
+  the verified hybrid option** (edge-directed green à la `demosaicQuad` +
+  MHC colour-difference reconstruction) in a strip driver — the blocker is
+  the 8.3 dB neutral-edge regression of pure MHC, not memory or runtime.
+  The primitive is pinned by tests and safe to build on.
 
 ### 2.2 Frequency-domain pairwise Wiener merge — PROTOTYPE, adopt only on measured wins
 
@@ -175,6 +183,23 @@ PSNR/SSIM vs ground truth, ghost residual, edge energy, host runtime. Adopt
 into production **only** if it beats the pass-3 spatial merge (which shares its
 noise model and gating) without memory or runtime blow-up; otherwise the
 numbers live here and the spatial merge stays.
+
+**Measured verdict (naive 2D DFT, 32×32 tiles, σ = 3/959, ref+alt pair):**
+
+| Scene | pass-3 spatial | DFT-Wiener pairwise | runtime |
+|---|---|---|---|
+| flat noise | **51.85 dB** | 51.56 dB | 0.0 vs 19.7 ms |
+| high-contrast edge | **52.21 dB** | 51.57 dB | 0.0 vs 19.7 ms |
+| fine texture | **52.14 dB** | 51.52 dB | 0.0 vs 20.1 ms |
+| moving ghost | **51.56 dB** | 49.68 dB | 0.0 vs 19.6 ms |
+
+The spatial merge **wins every scene**; the ghost case is structural (a
+moving object spreads across all frequency bins, so the per-bin noise
+fall-back cannot localize motion the way the per-sample Tukey gate does).
+Adopted: **keep the pass-3 spatial merge**; the DFT-Wiener prototype is
+rejected as measured. (Honest caveat: the prototype uses a box-windowed
+32×32 DFT with spectral leakage; a windowed FFT would close part of the
+0.3-0.6 dB flat/texture gap but not the ghost deficit.)
 
 ### 2.3 Portrait alpha matting — GO: RGB guided filter on the trimap
 

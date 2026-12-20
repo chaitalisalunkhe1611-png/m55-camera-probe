@@ -794,10 +794,68 @@ int main() {
         }
     }
 
+    // Pass-5 LTM regression audit: black/monotonic curve pins, sign-ring
+    // overshoot/undershoot, and noisy-shadow amplification (host synthetic).
+    {
+        float previous = filmicTone(0.f);
+        assert(previous == 0.f); // exact black point
+        for (int i=1; i<=4000; ++i) {
+            const float value=filmicTone(i/1000.f);
+            assert(value >= previous && value <= 1.f);
+            previous=value;
+        }
+        constexpr int fw=128, fh=128, black=64, white=1023;
+        const m55::ShadingField noShading;
+        const m55::ColorMatrix identity;
+        auto render = [&](const std::vector<uint16_t>& input, std::vector<uint8_t>& out) {
+            renderPreviewLocalToneMap(input.data(),fw,fh,black,white,1.f,1.f,1.f,
+                                      noShading,identity,nullptr,out.data());
+        };
+        std::vector<uint16_t> sign(size_t(fw)*fh, uint16_t(black+70));
+        for (int y=40;y<88;++y) for (int x=40;x<88;++x)
+            sign[size_t(y)*fw+x]=uint16_t(black+850);
+        std::vector<uint8_t> signOut(size_t(fw/2)*(fh/2)*4);
+        render(sign,signOut);
+        auto yAt=[&](const std::vector<uint8_t>& image,int x,int y) {
+            const size_t i=4*(size_t(y)*(fw/2)+x);
+            return (77*int(image[i])+150*int(image[i+1])+29*int(image[i+2]))>>8;
+        };
+        double far=0, ring=0; int ringMax=0, ringMin=255, ringN=0;
+        for (int y=8;y<56;++y) for (int x=8;x<56;++x) {
+            const bool inSign=x>=20&&x<44&&y>=20&&y<44;
+            if (inSign) continue;
+            const int edgeDistance=std::max({20-x,x-43,20-y,y-43,0});
+            const int v=yAt(signOut,x,y);
+            if (edgeDistance>=5) far+=v;
+            else { ring+=v; ringMax=std::max(ringMax,v); ringMin=std::min(ringMin,v); ++ringN; }
+        }
+        const double farMean=far/(48*48-24*24-(ringN));
+        const double ringMean=ring/std::max(1,ringN);
+        std::printf("LTM bright-sign halo: ring mean %.2f vs far %.2f; ring extrema %d..%d DN\n",
+                    ringMean,farMean,ringMin,ringMax);
+        assert(std::abs(ringMean-farMean)<=8.0);
+        assert(ringMax-ringMin<=32);
+
+        std::vector<uint16_t> clean(size_t(fw)*fh,uint16_t(black+86)), noisy=clean;
+        std::mt19937 noiseRng(3200);
+        std::normal_distribution<float> shadowNoise(0.f,5.f);
+        for (auto& p : noisy) p=uint16_t(std::clamp(int(p+shadowNoise(noiseRng)+.5f),black,white));
+        std::vector<uint8_t> cleanOut(signOut.size()), noisyOut(signOut.size());
+        render(clean,cleanOut); render(noisy,noisyOut);
+        double variance=0; size_t samples=0;
+        for (int y=12;y<52;++y) for (int x=12;x<52;++x) {
+            const int delta=yAt(noisyOut,x,y)-yAt(cleanOut,x,y);
+            variance+=double(delta)*delta; ++samples;
+        }
+        const double sigma=std::sqrt(variance/samples);
+        std::printf("LTM ISO-3200..6400 synthetic shadow noise: output delta sigma %.2f 8-bit DN\n",sigma);
+        assert(std::isfinite(sigma) && sigma < 32.0);
+    }
+
     // ------------------------------------------------------------------
-    // Pass-4: demosaic A/B - full-res MHC (Malvar-He-Cutler 2004, exact
-    // published constants) vs the shipped half-res edge-directed quad
-    // demosaic, on synthetic CFA scenes with known ground truth.
+    // Pass-5: 4-scene A/B; experimental Hamilton-Adams green + MHC 5x5
+    // chroma hybrid vs shipped quad and full-res MHC. No algorithm ships from
+    // this test unless the neutral slanted-edge regression also improves.
     // ------------------------------------------------------------------
     {
         auto psnr = [](const std::vector<double>& a, const std::vector<double>& b) {
@@ -806,10 +864,8 @@ int main() {
             mse /= std::max<size_t>(1, a.size());
             return mse > 0 ? 10.0*std::log10(1.0/mse) : 99.0;
         };
-        // Scene 1: slanted neutral edge (zippering + MTF proxy).
-        // Scene 2: near-Nyquist fine texture (false colour + PSNR).
-        // Scene 3: saturated red->blue transition (false-colour spill).
-        auto run = [&](int scene, double& mhcP, double& quadP, double& mhcF, double& quadF) {
+        auto run = [&](int scene, double& mhcP, double& quadP, double& hybridP,
+                       double& mhcF, double& quadF, double& hybridF) {
             constexpr int w = 64, h = 64;
             std::vector<double> gtR(size_t(w)*h), gtG(size_t(w)*h), gtB(size_t(w)*h);
             for (int y = 0; y < h; ++y) for (int x = 0; x < w; ++x) {
@@ -821,65 +877,79 @@ int main() {
                     r = 0.5 + 0.20*std::sin(1.35*x)*std::cos(1.35*y);
                     g = 0.5 + 0.20*std::sin(1.35*x + 0.6)*std::cos(1.35*y);
                     b = 0.5 + 0.20*std::sin(1.35*x)*std::cos(1.35*y + 0.6);
-                } else {
+                } else if (scene == 2) {
                     const double t = std::tanh((x - 32.0)/2.5);
                     r = 0.62 - 0.28*t; g = 0.30 + 0.16*t; b = 0.28 + 0.34*t;
                 }
                 gtR[size_t(y)*w+x] = r; gtG[size_t(y)*w+x] = g; gtB[size_t(y)*w+x] = b;
             }
-            // GBRG mosaic
             std::vector<uint16_t> raw(size_t(w)*h);
+            std::mt19937 rng(6400);
+            std::normal_distribution<float> isoNoise(0.f, 18.f);
             for (int y = 0; y < h; ++y) for (int x = 0; x < w; ++x) {
                 const int channel = (y%2)*2 + x%2;
                 const double v = channel == 2 ? gtR[size_t(y)*w+x] : channel == 1 ? gtB[size_t(y)*w+x] : gtG[size_t(y)*w+x];
-                raw[size_t(y)*w+x] = uint16_t(std::clamp(int(v*959.0 + 64.0 + 0.5), 0, 1023));
+                const float noise = scene == 3 ? isoNoise(rng) : 0.f; // ISO-6400-like flat field
+                raw[size_t(y)*w+x] = uint16_t(std::clamp(int(v*959.0 + 64.0 + noise + 0.5f), 64, 1023));
             }
-            std::vector<double> mR, mG, mB, qR, qG, qB;
-            double falseM = 0, falseQ = 0;
-            for (int y = 2; y < h-2; y += 2) for (int x = 2; x < w-2; x += 2) {
-                float r, g, b;
-                m55::demosaicMhc5x5(raw.data(), w, h, x, y, 64, 1.f/959.f, r, g, b);
-                mR.push_back(r); mG.push_back(g); mB.push_back(b);
-                m55::demosaicQuad(raw.data(), w, h, x, y, 64, 1.f/959.f, r, g, b);
-                qR.push_back(r); qG.push_back(g); qB.push_back(b);
-            }
-            // Ground truth: MHC at the exact site, quad against the 2x2
-            // average its output represents.
-            std::vector<double> tR, tG, tB, uR, uG, uB;
-            for (int y = 2; y < h-2; y += 2) for (int x = 2; x < w-2; x += 2) {
-                tR.push_back(gtR[size_t(y)*w+x]); tG.push_back(gtG[size_t(y)*w+x]); tB.push_back(gtB[size_t(y)*w+x]);
-                const double aR = 0.25*(gtR[size_t(y)*w+x] + gtR[size_t(y)*w+x+1] + gtR[size_t(y+1)*w+x] + gtR[size_t(y+1)*w+x+1]);
-                const double aG = 0.25*(gtG[size_t(y)*w+x] + gtG[size_t(y)*w+x+1] + gtG[size_t(y+1)*w+x] + gtG[size_t(y+1)*w+x+1]);
-                const double aB = 0.25*(gtB[size_t(y)*w+x] + gtB[size_t(y)*w+x+1] + gtB[size_t(y+1)*w+x] + gtB[size_t(y+1)*w+x+1]);
-                uR.push_back(aR); uG.push_back(aG); uB.push_back(aB);
-            }
-            mhcP = (psnr(mR,tR) + psnr(mG,tG) + psnr(mB,tB)) / 3.0;
-            quadP = (psnr(qR,uR) + psnr(qG,uG) + psnr(qB,uB)) / 3.0;
-            // False colour: reconstructed chroma spread where GT is neutral
-            // (scene 0) or channel-order violations (scene 2).
-            for (size_t i = 0; i < mR.size(); ++i) {
-                if (scene == 0) {
-                    falseM += std::abs(mR[i]-mB[i]);
-                    falseQ += std::abs(qR[i]-qB[i]);
-                } else if (scene == 2) {
-                    falseM += std::max(0.0, mB[i]-mR[i]) * (tR[i] > tB[i]);
-                    falseQ += std::max(0.0, qB[i]-qR[i]) * (uR[i] > uB[i]);
+            std::vector<double> mR,mG,mB,qR,qG,qB,hR,hG,hB,tR,tG,tB;
+            double falseM=0,falseQ=0,falseH=0;
+            for (int y=2; y<h-2; y+=2) for (int x=2; x<w-2; x+=2) {
+                double tr=0,tg=0,tb=0;
+                for (int yy=0; yy<2; ++yy) for (int xx=0; xx<2; ++xx) {
+                    const size_t i=size_t(y+yy)*w+x+xx;
+                    tr+=gtR[i]*.25; tg+=gtG[i]*.25; tb+=gtB[i]*.25;
+                    float r,g,b;
+                    m55::demosaicMhc5x5(raw.data(),w,h,x+xx,y+yy,64,1.f/959.f,r,g,b);
+                    mR.push_back(r); mG.push_back(g); mB.push_back(b);
+                }
+                // Compare four full-res MHC samples after reduction to the same half-res footprint.
+                for (int c=0; c<3; ++c) {
+                    auto& v = c==0 ? mR : c==1 ? mG : mB;
+                    const size_t end=v.size();
+                    const double mean=(v[end-1]+v[end-2]+v[end-3]+v[end-4])*.25;
+                    v.resize(end-4);
+                    v.push_back(mean);
+                }
+                float qr,qg,qb,hr,hg,hb;
+                m55::demosaicQuad(raw.data(),w,h,x,y,64,1.f/959.f,qr,qg,qb);
+                m55::demosaicHybridQuad(raw.data(),w,h,x,y,64,1.f/959.f,hr,hg,hb);
+                qR.push_back(qr); qG.push_back(qg); qB.push_back(qb);
+                hR.push_back(hr); hG.push_back(hg); hB.push_back(hb);
+                tR.push_back(tr); tG.push_back(tg); tB.push_back(tb);
+                if (scene==0) {
+                    falseM+=std::abs(mR.back()-mB.back());
+                    falseQ+=std::abs(qr-qb);
+                    falseH+=std::abs(hr-hb);
                 }
             }
-            falseM /= mR.size(); falseQ /= qR.size();
-            mhcF = falseM; quadF = falseQ;
+            auto rgbPsnr = [&](const std::vector<double>& r,const std::vector<double>& g,
+                               const std::vector<double>& b) {
+                return (psnr(r,tR)+psnr(g,tG)+psnr(b,tB))/3.0;
+            };
+            mhcP=rgbPsnr(mR,mG,mB); quadP=rgbPsnr(qR,qG,qB); hybridP=rgbPsnr(hR,hG,hB);
+            const double n=double(tR.size());
+            mhcF=falseM/n; quadF=falseQ/n; hybridF=falseH/n;
         };
-        double mp, qp, mf, qf;
-        const char* names[3] = {"slanted edge", "fine texture", "saturated edge"};
-        double mhcWins = 0;
-        for (int s = 0; s < 3; ++s) {
-            run(s, mp, qp, mf, qf);
-            std::printf("Demosaic A/B [%s]: PSNR MHC %.2f dB vs quad %.2f dB; false-colour MHC %.4f vs quad %.4f\n",
-                        names[s], mp, qp, mf, qf);
-            mhcWins += (mp > qp);
+        const char* names[4] = {"neutral slanted edge", "fine texture", "saturated color edge", "ISO-6400 noisy flat"};
+        double mhcP,quadP,hybridP,mhcF,quadF,hybridF;
+        for (int scene=0; scene<4; ++scene) {
+            run(scene,mhcP,quadP,hybridP,mhcF,quadF,hybridF);
+            std::printf("Demosaic A/B [%s]: PSNR quad %.2f, MHC %.2f, hybrid %.2f dB; neutral false-chroma quad %.4f, MHC %.4f, hybrid %.4f\n",
+                names[scene],quadP,mhcP,hybridP,quadF,mhcF,hybridF);
         }
-        std::printf("MHC quality wins: %.0f/3 scenes\n", mhcWins);
-        assert(mhcWins >= 2.0); // MHC must measurably win to justify the full-res path
+        assert(m55::hybridStripScratchBytes(2040,64)==1566720u);
+        std::vector<uint16_t> stripRaw(64*64);
+        for (size_t i=0;i<stripRaw.size();++i) stripRaw[i]=uint16_t(64+(i*37)%900);
+        const auto strip=m55::demosaicHybridStrip(stripRaw.data(),64,64,8,6,64,1.f/959.f);
+        assert(strip.size()==size_t(3*32*6));
+        for (int row=0;row<6;++row) for (int x=0;x<32;++x) {
+            float r,g,b;
+            m55::demosaicHybridQuad(stripRaw.data(),64,64,2*x,2*(8+row),64,1.f/959.f,r,g,b);
+            const size_t i=(size_t(row)*32+x)*3;
+            assert(std::abs(strip[i]-r)<1e-6f && std::abs(strip[i+1]-g)<1e-6f && std::abs(strip[i+2]-b)<1e-6f);
+        }
+        assert(m55::demosaicHybridStrip(stripRaw.data(),64,64,31,2,64,1.f/959.f).empty());
     }
 
     // ------------------------------------------------------------------

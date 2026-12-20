@@ -28,6 +28,9 @@ internal class StillCapture(
     val orientation: Int,
 ) : AutoCloseable {
     val mode = state.captureMode
+    val thermalLevel = state.thermalState.statusLabel
+    var nativeMergeDemosaicMs: Long? = null
+    var nativePortraitMs: Long? = null
     val caps = requests.caps
     val characteristics = requests.chars
     val hotPixels = state.hotPixelCorrection

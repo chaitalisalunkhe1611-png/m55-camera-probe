@@ -151,9 +151,10 @@ Both fixes are in `b2e3082` with the tests that pin them.
    deficit is structural (motion spreads across all bins). The Pass-3 merge
    stays. Caveat recorded: the prototype uses a box-windowed DFT (leakage); a
    windowed FFT would close part of the 0.3–0.6 dB gap but not the ghost gap.
-4. **Audio source — SHIPPED (capability-gated).** CDD 5.11: UNPROCESSED only
-   when `AudioManager.PROPERTY_SUPPORT_AUDIO_SOURCE_UNPROCESSED` is non-null,
-   camcorder path otherwise; per-sample-true RMS is not achievable through
+4. **Audio source — SHIPPED (strict capability-gated).** CDD 5.11 [C-2-1]:
+   UNPROCESSED only when `AudioManager.PROPERTY_SUPPORT_AUDIO_SOURCE_UNPROCESSED`
+   equals the literal `true` (case-insensitive); null, empty, and `false` select
+   the camcorder source. Per-sample-true RMS is not achievable through
    MediaRecorder, so the meter is exact peak dBFS over the ~50 ms
    `maxAmplitude` window plus an 8-tick windowed RMS (documented limitation).
 
@@ -183,17 +184,18 @@ Both fixes are in `b2e3082` with the tests that pin them.
 
 Everything above is **host x86-64, `-O3`, synthetic 12.5 MP scenes**. These are
 NOT SM-M556B results. Unverified until the physical checklist runs: on-device
-frame-rate/drop-rate for the MHC and guided paths, real 50 MP capture (the
-NOTICE-honoring half-res display path), WB bracketed vs single-shot
-micro-check, audio UNPROCESSED property value on SM-M556B.
+frame-rate/drop-rate for the MHC and guided paths, on-device 12.5 MP capture,
+WB bracketed vs single-shot micro-check, and audio UNPROCESSED property value
+on SM-M556B. The device checklist is restricted to public camera IDs 0 and 1
+and the documented 12.5 MP bounds.
 
 ### JUnit
 
-36 tests across 6 classes: CaptureMetadataTest 9, ColorPipelineTest 10 (mired
+38 tests across 7 classes: CaptureMetadataTest 9, ColorPipelineTest 10 (mired
 interpolation pins included), FramePairerTest 6, MediaPolicyTest 6 (meter
 elapsed/peak pins unchanged; rms column added and pinned), AudioPolicyTest 4,
-CaptureMemoryLaneTest 1. All run in the module-level Gradle build; the no-JDK
-sandbox means they execute in CI, not locally.
+CaptureMemoryLaneTest 1, and M55PerfTest 2. All run in the module-level Gradle
+build; the no-JDK sandbox means they execute in CI, not locally.
 
 ### Prioritized physical test checklist (SM-M556B, both lenses)
 
@@ -214,5 +216,10 @@ sandbox means they execute in CI, not locally.
 6. **Priority 3 — mode-transition soak**: PHOTO→NIGHT→AEB→PORTRAIT→VIDEO→PRO
    VIDEO→FRONT loop under thermal load; no frozen preview, no stuck shutter,
    no orphaned files.
-7. **Priority 4 — long-exposure and thermal**: 30 s night exposure + 4K60
+7. **Priority 4 — long-exposure and thermal**: 30 s night exposure + 4K30
    heat soak; the thermal guard should stop recording before corruption.
+
+Pass 5 synthetic audits, explicit hybrid-demosaic defer verdict, scratch-byte
+accounting, M55Perf field guide, and the clean-device checklist are in
+[`research-pass-5.md`](research-pass-5.md). No physical SM-M556B acceptance row
+is marked passed by host tests or CI.

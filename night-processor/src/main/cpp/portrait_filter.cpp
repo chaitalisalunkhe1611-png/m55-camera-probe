@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cmath>
 #include <vector>
+#include <utility>
 
 #if defined(__aarch64__)
 #include <arm_neon.h>
@@ -31,21 +32,21 @@ uint8_t confidence(const float* mask, int w, int h, float x, float y) {
     return uint8_t(std::clamp(a*(1-v) + b*v, 0.f, 1.f)*255.f + 0.5f);
 }
 
-// Normalized box mean with truncated border windows (docs/research-pass-4.md
-// §2.3): separable sliding sums, O(n) per plane.
+// Normalized box mean with truncated border windows: raw H sliding sums then
+// raw V sliding sums, divide once by the exact clipped area. The worker-local
+// column accumulator replaces the previous per-column count plane/vector.
 void boxMean(const float* src, float* dst, int w, int h, int r, float* scratch) {
     parallel([&](int t) {
         for (int y = h*t/kNumThreads; y < h*(t+1)/kNumThreads; ++y) {
             const float* s = src + size_t(y)*w;
             float* d = scratch + size_t(y)*w;
             float sum = 0.f;
-            int cnt = 0;
-            for (int x = 0; x <= r && x < w; ++x) { sum += s[x]; ++cnt; }
+            for (int x = 0; x <= r && x < w; ++x) sum += s[x];
             for (int x = 0; x < w; ++x) {
-                d[x] = sum / float(cnt);
+                d[x] = sum;
                 const int add = x + r + 1, sub = x - r;
-                if (add < w) { sum += s[add]; ++cnt; }
-                if (sub >= 0) { sum -= s[sub]; --cnt; }
+                if (add < w) sum += s[add];
+                if (sub >= 0) sum -= s[sub];
             }
         }
     });
@@ -53,22 +54,56 @@ void boxMean(const float* src, float* dst, int w, int h, int r, float* scratch) 
         const int y0 = h*t/kNumThreads, y1 = h*(t+1)/kNumThreads;
         if (y0 >= y1) return;
         std::vector<float> col(size_t(w), 0.f);
-        std::vector<int> cnt(size_t(w), 0);
         for (int y = std::max(0, y0-r); y <= std::min(h-1, y0+r); ++y) {
             const float* s = scratch + size_t(y)*w;
-            for (int x = 0; x < w; ++x) { col[x] += s[x]; cnt[x] += 1; }
+#if defined(__aarch64__)
+            int x=0;
+            for (; x+4<=w; x+=4) vst1q_f32(col.data()+x,vaddq_f32(vld1q_f32(col.data()+x),vld1q_f32(s+x)));
+            for (; x<w; ++x) col[x]+=s[x];
+#else
+            for (int x=0; x<w; ++x) col[x]+=s[x];
+#endif
         }
         for (int y = y0; y < y1; ++y) {
             float* d = dst + size_t(y)*w;
-            for (int x = 0; x < w; ++x) d[x] = col[x] / float(cnt[x]);
+            const int yCount=std::min(h-1,y+r)-std::max(0,y-r)+1;
+#if defined(__aarch64__)
+            int x=r;
+            for (; x+4<=w-r; x+=4) {
+                const float factor=1.f/(float((2*r+1)*yCount));
+                vst1q_f32(d+x,vmulq_n_f32(vld1q_f32(col.data()+x),factor));
+            }
+#endif
+            for (int xx=0; xx<w; ++xx) {
+                if (xx>=r && xx<w-r) {
+#if defined(__aarch64__)
+                    if (xx<x) continue;
+#endif
+                    d[xx]=col[xx]/(float(std::min(w-1,xx+r)-std::max(0,xx-r)+1)*yCount);
+                } else {
+                    d[xx]=col[xx]/(float(std::min(w-1,xx+r)-std::max(0,xx-r)+1)*yCount);
+                }
+            }
             const int add = y + r + 1, sub = y - r;
             if (add < h) {
                 const float* s = scratch + size_t(add)*w;
-                for (int x = 0; x < w; ++x) { col[x] += s[x]; cnt[x] += 1; }
+#if defined(__aarch64__)
+                int xx=0;
+                for (; xx+4<=w; xx+=4) vst1q_f32(col.data()+xx,vaddq_f32(vld1q_f32(col.data()+xx),vld1q_f32(s+xx)));
+                for (; xx<w; ++xx) col[xx]+=s[xx];
+#else
+                for (int xx=0; xx<w; ++xx) col[xx]+=s[xx];
+#endif
             }
             if (sub >= 0) {
                 const float* s = scratch + size_t(sub)*w;
-                for (int x = 0; x < w; ++x) { col[x] -= s[x]; cnt[x] -= 1; }
+#if defined(__aarch64__)
+                int xx=0;
+                for (; xx+4<=w; xx+=4) vst1q_f32(col.data()+xx,vsubq_f32(vld1q_f32(col.data()+xx),vld1q_f32(s+xx)));
+                for (; xx<w; ++xx) col[xx]-=s[xx];
+#else
+                for (int xx=0; xx<w; ++xx) col[xx]-=s[xx];
+#endif
             }
         }
     });
@@ -114,6 +149,9 @@ void guidedMatte(const Pixel* image, int w, int h, uint8_t* matte, int radius, f
     boxMean(tmp.data(), bpg1.data(), w, h, radius, scratch.data());
     for (size_t i = 0; i < n; ++i) tmp[i] = p[i]*g2[i];
     boxMean(tmp.data(), bpg2.data(), w, h, radius, scratch.data());
+    // p is dead after the three p*g moments; release it before coefficient
+    // planes are allocated. tmp is recycled for the intercept plane below.
+    std::vector<float>().swap(p);
     for (size_t i = 0; i < n; ++i) tmp[i] = g0[i]*g0[i];
     boxMean(tmp.data(), b00.data(), w, h, radius, scratch.data());
     for (size_t i = 0; i < n; ++i) tmp[i] = g0[i]*g1[i];
@@ -128,7 +166,7 @@ void guidedMatte(const Pixel* image, int w, int h, uint8_t* matte, int radius, f
     boxMean(tmp.data(), b22.data(), w, h, radius, scratch.data());
 
     // Per-pixel local linear model coefficients.
-    std::vector<float> a0(n), a1(n), a2(n), b(n);
+    std::vector<float> a0(n), a1(n), a2(n), b=std::move(tmp);
     parallel([&](int t) {
         for (int y = h*t/kNumThreads; y < h*(t+1)/kNumThreads; ++y) {
             for (int x = 0; x < w; ++x) {

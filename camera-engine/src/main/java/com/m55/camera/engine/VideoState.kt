@@ -68,6 +68,7 @@ internal class RecordingClock {
         started = null
     }
     private fun elapsed(now: Long) = accumulated + (started?.let { (now - it).coerceAtLeast(0L) } ?: 0L)
+    fun elapsedMs(now: Long) = elapsed(now)
 
     private val window = ArrayDeque<Int>()
 

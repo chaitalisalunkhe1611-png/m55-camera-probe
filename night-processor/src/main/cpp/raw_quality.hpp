@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstdint>
 #include <vector>
+#include <utility>
 
 namespace m55 {
 inline float noiseVariance(float dn, float black, float range, const float* pair) {
@@ -118,6 +119,72 @@ inline void demosaicQuad(const uint16_t* raw, int w, int h, int x, int y,
     r=std::max(0.f, sample(x,y+1)-green(x,y+1)+centreG-black)*inv;
     b=std::max(0.f, sample(x+1,y)-green(x+1,y)+centreG-black)*inv;
     g=std::max(0.f, centreG-black)*inv;
+}
+
+inline void demosaicMhc5x5(const uint16_t* raw, int w, int h, int x, int y,
+                           int black, float inv, float& r, float& g, float& b);
+
+// Hamilton-Adams green estimate at a red/blue CFA site. Direction costs use
+// first- and second-derivative terms; ties average the two reconstructions.
+inline float hamiltonAdamsGreen(const uint16_t* raw, int w, int h, int x, int y, int black) {
+    auto sample = [&](int xx, int yy) {
+        xx = xx < 0 ? -xx : (xx >= w ? 2*w-2-xx : xx);
+        yy = yy < 0 ? -yy : (yy >= h ? 2*h-2-yy : yy);
+        return float(raw[static_cast<size_t>(yy)*w+xx]);
+    };
+    const float c = sample(x,y);
+    const float l=sample(x-1,y), r=sample(x+1,y), u=sample(x,y-1), d=sample(x,y+1);
+    const float gh = .5f*(l+r) + .25f*(2.f*c-sample(x-2,y)-sample(x+2,y));
+    const float gv = .5f*(u+d) + .25f*(2.f*c-sample(x,y-2)-sample(x,y+2));
+    const float dh = std::abs(l-r)+std::abs(2.f*c-sample(x-2,y)-sample(x+2,y));
+    const float dv = std::abs(u-d)+std::abs(2.f*c-sample(x,y-2)-sample(x,y+2));
+    const float eps = 1.f;
+    return std::max(0.f, (gh*(dv+eps)+gv*(dh+eps))/(dh+dv+2.f*eps)-black);
+}
+
+// Experimental half-size hybrid: retain MHC 5x5 color-difference estimates,
+// but replace green at the two R/B sites with Hamilton-Adams. It is deliberately
+// separate from the shipped renderer until scene regressions pass. A caller can
+// process consecutive output strips; each output row reads a four-RAW-row halo
+// and no full-frame RGB plane is materialized.
+inline void demosaicHybridQuad(const uint16_t* raw, int w, int h, int x, int y,
+                               int black, float inv, float& r, float& g, float& b) {
+    float rs, gs, bs;
+    demosaicMhc5x5(raw,w,h,x,y,black,inv,rs,gs,bs);
+    float sumR=rs, sumG=gs, sumB=bs;
+    for (const auto& [sx,sy] : {std::pair{x+1,y}, std::pair{x,y+1}, std::pair{x+1,y+1}}) {
+        demosaicMhc5x5(raw,w,h,sx,sy,black,inv,rs,gs,bs);
+        if (((sy&1)*2+(sx&1)) == 1 || ((sy&1)*2+(sx&1)) == 2)
+            gs = hamiltonAdamsGreen(raw,w,h,sx,sy,black)*inv;
+        sumR+=rs; sumG+=gs; sumB+=bs;
+    }
+    r=sumR*.25f; g=sumG*.25f; b=sumB*.25f;
+}
+
+// Strip scratch budget for a 2040-pixel-wide output and 64-row strips is
+// exactly 3*2040*64*sizeof(float) = 1,566,720 bytes (1.494 MiB). The four-row
+// Bayer halo is read in-place, so it adds no copied input allocation.
+inline constexpr size_t hybridStripScratchBytes(int halfWidth, int stripRows) {
+    return size_t(3)*size_t(halfWidth)*size_t(stripRows)*sizeof(float);
+}
+
+inline std::vector<float> demosaicHybridStrip(const uint16_t* raw, int w, int h,
+                                              int firstOutputRow, int outputRows,
+                                              int black, float inv) {
+    const int halfW=w/2, halfH=h/2;
+    if (!raw || w<6 || h<6 || (w&1) || (h&1) || firstOutputRow<0 || outputRows<=0 ||
+        firstOutputRow>halfH-outputRows) return {};
+    std::vector<float> rgb(hybridStripScratchBytes(halfW,outputRows)/sizeof(float));
+    for (int row=0; row<outputRows; ++row) {
+        const int py=firstOutputRow+row;
+        for (int px=0; px<halfW; ++px) {
+            float r,g,b;
+            demosaicHybridQuad(raw,w,h,px*2,py*2,black,inv,r,g,b);
+            const size_t i=(size_t(row)*halfW+px)*3;
+            rgb[i]=r; rgb[i+1]=g; rgb[i+2]=b;
+        }
+    }
+    return rgb;
 }
 
 // Keep Y at the centre, spatially denoise only Cb/Cr with joint-luma weights.

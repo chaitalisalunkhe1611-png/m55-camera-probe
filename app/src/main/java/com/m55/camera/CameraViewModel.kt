@@ -96,6 +96,7 @@ class CameraViewModel(appContext: Context, private val shutterFeedback: () -> Un
     fun setZoom(ratio: Float) = controller.setZoom(ratio)
     fun toggleFlat() = controller.toggleFlat()
     fun toggleHotPixels() = controller.toggleHotPixels()
+    fun toggleAebFusion() = controller.toggleAebFusion()
     fun zoomBy(factor: Float) = controller.zoomBy(factor)
     fun cycleTimer() = controller.cycleTimer()
     fun setVideoQuality(quality: VideoQuality) = controller.setVideoQuality(quality)

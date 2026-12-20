@@ -99,6 +99,7 @@ data class CameraEngineState(
     val nightFrameCount: Int = 8,
     val localToneMappingEnabled: Boolean = true,
     val hotPixelCorrection: Boolean = false,
+    val aebFusionEnabled: Boolean = true,
     val captureFormat: CaptureFormat = CaptureFormat.RAW_AND_JPEG,
     val ready: Boolean = false, // Set only after a successful repeating request.
     val analysisAvailable: Boolean = false,

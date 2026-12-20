@@ -27,9 +27,56 @@ constexpr int kMaxFrames = 8;
 constexpr int kTileSizeHalf = 16;  // 16x16 on half-res == 32x32 on full-res Bayer
 
 struct Shift2D {
-    int dx = 0;  // Half-res pixels; full-res shift = dx * 2 (preserves GBRG Bayer phase)
-    int dy = 0;
+    float dx = 0;  // Half-res pixels (float: sub-pixel quadratic fit); full-res shift = dx * 2
+    float dy = 0;
 };
+
+// Fit D(u,v) ≈ a·u² + c·u·v + b·v² + d·u + e·v + f by least squares over the
+// 5×5 distance window around the integer minimum (the HDR+ supplement's
+// weighted-quadratic construction, generalized from the 3×3 core to resist
+// surface curvature), then take the vertex µ = −A⁻¹b. The fit is unreliable in
+// flat/noisy regions, so it is only accepted inside the |µ| ≤ 1 trust region
+// on a strictly convex surface (IPOL 2021/336).
+bool subpixelVertex(const uint64_t s[5][5], float& outX, float& outY) {
+    // Symmetric 5x5 grid sums decouple the normal equations: c, d, e come from
+    // closed forms and (a, b, f) from one 3x3 solve.
+    double sumD = 0, sumU = 0, sumV = 0, sumU2 = 0, sumV2 = 0, sumUV = 0;
+    for (int j = -2; j <= 2; ++j) {
+        for (int i = -2; i <= 2; ++i) {
+            const double D = double(s[j + 2][i + 2]);
+            sumD += D;
+            sumU += D * i;
+            sumV += D * j;
+            sumU2 += D * i * i;
+            sumV2 += D * j * j;
+            sumUV += D * i * j;
+        }
+    }
+    // [170 100 50; 100 170 50; 50 50 25] * [a b f]' = [sumU2 sumV2 sumD]'
+    const double m00 = 170, m01 = 100, m02 = 50, m11 = 170, m12 = 50, m22 = 25;
+    const double det3 = m00 * (m11 * m22 - m12 * m12) - m01 * (m01 * m22 - m12 * m02) +
+                        m02 * (m01 * m12 - m11 * m02);
+    if (det3 == 0) return false;
+    const double r0 = sumU2, r1 = sumV2, r2 = sumD;
+    const double a = ((m11 * m22 - m12 * m12) * r0 - (m01 * m22 - m12 * m02) * r1 +
+                      (m01 * m12 - m11 * m02) * r2) / det3;
+    const double b = (-(m01 * m22 - m12 * m02) * r0 + (m00 * m22 - m02 * m02) * r1 -
+                      (m00 * m12 - m02 * m01) * r2) / det3;
+    const double c = sumUV / 100.0;
+    const double d = sumU / 50.0;
+    const double e = sumV / 50.0;
+    if (!(a > 0.0) || !(b > 0.0)) return false;
+    const double det = 4.0 * a * b - c * c;
+    if (!(det > 1e-6 * (a * b + 1.0))) return false;
+    const double u = (-2.0 * b * d + c * e) / det;
+    const double v = (c * d - 2.0 * a * e) / det;
+    if (!std::isfinite(u) || !std::isfinite(v) || std::abs(u) > 1.0 || std::abs(v) > 1.0) {
+        return false;
+    }
+    outX = float(u);
+    outY = float(v);
+    return true;
+}
 
 struct Pyramid {
     int w0 = 0, h0 = 0;
@@ -132,18 +179,60 @@ void downsampleBayerToHalfGray(
     m55::parallel(worker);
 }
 
+// Tent [1 2 1] separable downsample (HDR+ builds Gaussian pyramids; a plain
+// box aliases fine texture into the coarse levels and poisons their SAD minima).
 void boxDownsample2x(const uint16_t* src, int sw, int sh, uint16_t* dst, int dw, int dh) {
+    std::vector<uint16_t> tmp(static_cast<size_t>(dw) * sh);
+    auto hpass = [&](int tIdx) {
+        const int yStart = (sh * tIdx) / kNumThreads;
+        const int yEnd = (sh * (tIdx + 1)) / kNumThreads;
+        for (int y = yStart; y < yEnd; ++y) {
+            const uint16_t* row = src + static_cast<size_t>(y) * sw;
+            uint16_t* out = tmp.data() + static_cast<size_t>(y) * dw;
+            int x = 0;
+#if defined(__ARM_NEON) || defined(__aarch64__)
+            // Vector bulk: 8 outputs per step; the x = 0 edge (clamped tap) and
+            // the right tail stay on the scalar path below.
+            for (x = 1; x + 8 <= dw && 2 * x + 16 < sw; x += 8) {
+                const uint16_t* p = row + 2 * x - 1;
+                const uint16x8_t left = vld1q_u16(p);
+                const uint16x8_t center = vld1q_u16(p + 1);
+                const uint16x8_t right = vld1q_u16(p + 2);
+                uint16x8_t s = vaddq_u16(vaddq_u16(left, right), vshlq_n_u16(center, 1));
+                s = vshrq_n_u16(vaddq_u16(s, vdupq_n_u16(2)), 2);
+                vst1q_u16(out + x, s);
+            }
+#endif
+            for (; x < dw; ++x) {
+                const int sx = x * 2;
+                const int sx0 = std::max(sx - 1, 0);
+                const int sx1 = std::min(sx + 1, sw - 1);
+                out[x] = static_cast<uint16_t>(
+                    (int(row[sx0]) + 2 * int(row[sx]) + int(row[sx1]) + 2) >> 2);
+            }
+        }
+    };
+    m55::parallel(hpass);
     for (int y = 0; y < dh; ++y) {
-        const uint16_t* r0 = src + (y * 2) * sw;
-        const uint16_t* r1 = src + std::min(y * 2 + 1, sh - 1) * sw;
-        uint16_t* out = dst + y * dw;
-        for (int x = 0; x < dw; ++x) {
-            int sx = x * 2;
-            int sx1 = std::min(sx + 1, sw - 1);
+        const int sy = y * 2;
+        const uint16_t* r0 = tmp.data() + std::max(sy - 1, 0) * static_cast<size_t>(dw);
+        const uint16_t* r1 = tmp.data() + sy * static_cast<size_t>(dw);
+        const uint16_t* r2 = tmp.data() + std::min(sy + 1, sh - 1) * static_cast<size_t>(dw);
+        uint16_t* out = dst + static_cast<size_t>(y) * dw;
+        int x = 0;
+#if defined(__ARM_NEON) || defined(__aarch64__)
+        for (; x + 8 <= dw; x += 8) {
+            const uint16x8_t a = vld1q_u16(r0 + x);
+            const uint16x8_t b = vld1q_u16(r1 + x);
+            const uint16x8_t c = vld1q_u16(r2 + x);
+            uint16x8_t s = vaddq_u16(vaddq_u16(a, c), vshlq_n_u16(b, 1));
+            s = vshrq_n_u16(vaddq_u16(s, vdupq_n_u16(2)), 2);
+            vst1q_u16(out + x, s);
+        }
+#endif
+        for (; x < dw; ++x) {
             out[x] = static_cast<uint16_t>(
-                (static_cast<int>(r0[sx]) + static_cast<int>(r0[sx1]) +
-                 static_cast<int>(r1[sx]) + static_cast<int>(r1[sx1])) >> 2
-            );
+                (int(r0[x]) + 2 * int(r1[x]) + int(r2[x]) + 2) >> 2);
         }
     }
 }
@@ -218,6 +307,37 @@ uint32_t patchSad(
     return total;
 }
 
+// L2 patch distance. The SAD surface is V-shaped near its minimum, so the
+// quadratic sub-pixel model is misspecified there; the SSD surface is locally
+// parabolic (the HDR+ supplement fits its quadratic to L2 windows). Only the
+// 5x5 fit window uses SSD; the integer searches stay L1 for outlier robustness.
+uint64_t patchSsd(
+    const uint16_t* refImg,
+    const uint16_t* altImg,
+    int w,
+    int h,
+    int rx,
+    int ry,
+    int ax,
+    int ay,
+    int patchSize
+) {
+    if (rx < 0 || ry < 0 || rx + patchSize > w || ry + patchSize > h ||
+        ax < 0 || ay < 0 || ax + patchSize > w || ay + patchSize > h) {
+        return UINT64_MAX / 4;
+    }
+    uint64_t total = 0;
+    for (int py = 0; py < patchSize; ++py) {
+        const uint16_t* rRow = refImg + (ry + py) * w + rx;
+        const uint16_t* aRow = altImg + (ay + py) * w + ax;
+        for (int px = 0; px < patchSize; ++px) {
+            const int64_t diff = int64_t(rRow[px]) - int64_t(aRow[px]);
+            total += uint64_t(diff * diff);
+        }
+    }
+    return total;
+}
+
 void alignFrameTiles(
     const Pyramid& refPyr,
     const Pyramid& altPyr,
@@ -226,6 +346,42 @@ void alignFrameTiles(
     std::vector<Shift2D>& outShifts
 ) {
     outShifts.resize(static_cast<size_t>(tilesX) * tilesY);
+
+    // Integer SAD search followed by a sub-pixel quadratic fit at every level;
+    // the accepted mu refines the level shift and the float result doubles into
+    // the next finer level (Hasinoff et al. / IPOL 2021/336).
+    auto refinePlane = [&](const uint16_t* refPlane, const uint16_t* altPlane, int pw, int ph,
+                           int patch, int rx, int ry, int initDx, int initDy, int radius,
+                           float& sx, float& sy) {
+        int bestDx = initDx, bestDy = initDy;
+        uint32_t bestSad = UINT32_MAX;
+        for (int dy = -radius; dy <= radius; ++dy) {
+            for (int dx = -radius; dx <= radius; ++dx) {
+                uint32_t s = patchSad(refPlane, altPlane, pw, ph,
+                                      rx, ry, rx + initDx + dx, ry + initDy + dy, patch);
+                if (s < bestSad) {
+                    bestSad = s;
+                    bestDx = initDx + dx;
+                    bestDy = initDy + dy;
+                }
+            }
+        }
+        sx = float(bestDx);
+        sy = float(bestDy);
+        // Fit on the L2 window: SSD is parabolic at the minimum where SAD is V-shaped.
+        uint64_t win[5][5];
+        for (int j = -2; j <= 2; ++j) {
+            for (int i = -2; i <= 2; ++i) {
+                win[j + 2][i + 2] = patchSsd(refPlane, altPlane, pw, ph,
+                                             rx, ry, rx + bestDx + i, ry + bestDy + j, patch);
+            }
+        }
+        float ux = 0, uy = 0;
+        if (subpixelVertex(win, ux, uy)) {
+            sx += ux;
+            sy += uy;
+        }
+    };
 
     auto worker = [&](int tIdx) {
         const int tyStart = (tilesY * tIdx) / kNumThreads;
@@ -237,68 +393,28 @@ void alignFrameTiles(
                 const int ry0 = std::min(ty * kTileSizeHalf, refPyr.h0 - kTileSizeHalf);
 
                 // Level 2 coarse search: radius 6 => +/-48 full-res pixels
-                const int rx2 = std::min(rx0 / 4, refPyr.w2 - 4);
-                const int ry2 = std::min(ry0 / 4, refPyr.h2 - 4);
-                int bestDx2 = 0, bestDy2 = 0;
-                uint32_t bestSad2 = UINT32_MAX;
-                for (int dy = -6; dy <= 6; ++dy) {
-                    for (int dx = -6; dx <= 6; ++dx) {
-                        uint32_t s = patchSad(
-                            refPyr.l2.data(), altPyr.l2.data(),
-                            refPyr.w2, refPyr.h2,
-                            rx2, ry2, rx2 + dx, ry2 + dy, 4
-                        );
-                        if (s < bestSad2) {
-                            bestSad2 = s;
-                            bestDx2 = dx;
-                            bestDy2 = dy;
-                        }
-                    }
-                }
+                const int rx2 = std::min(rx0 / 4, refPyr.w2 - 8);
+                const int ry2 = std::min(ry0 / 4, refPyr.h2 - 8);
+                float sx = 0, sy = 0;
+                refinePlane(refPyr.l2.data(), altPyr.l2.data(), refPyr.w2, refPyr.h2,
+                            8, rx2, ry2, 0, 0, 6, sx, sy);
 
-                // Level 1 refinement: radius 2
+                // Level 1 refinement: radius 3 around 2x the coarse estimate, so
+                // a residual coarse error cannot strand the fine search.
                 const int rx1 = std::min(rx0 / 2, refPyr.w1 - 8);
                 const int ry1 = std::min(ry0 / 2, refPyr.h1 - 8);
-                int initDx1 = bestDx2 * 2;
-                int initDy1 = bestDy2 * 2;
-                int bestDx1 = initDx1, bestDy1 = initDy1;
-                uint32_t bestSad1 = UINT32_MAX;
-                for (int dy = -2; dy <= 2; ++dy) {
-                    for (int dx = -2; dx <= 2; ++dx) {
-                        uint32_t s = patchSad(
-                            refPyr.l1.data(), altPyr.l1.data(),
-                            refPyr.w1, refPyr.h1,
-                            rx1, ry1, rx1 + initDx1 + dx, ry1 + initDy1 + dy, 8
-                        );
-                        if (s < bestSad1) {
-                            bestSad1 = s;
-                            bestDx1 = initDx1 + dx;
-                            bestDy1 = initDy1 + dy;
-                        }
-                    }
-                }
+                const int initDx1 = int(std::lround(sx * 2.f));
+                const int initDy1 = int(std::lround(sy * 2.f));
+                refinePlane(refPyr.l1.data(), altPyr.l1.data(), refPyr.w1, refPyr.h1,
+                            8, rx1, ry1, initDx1, initDy1, 3, sx, sy);
 
-                // Level 0 fine search: radius 2
-                int initDx0 = bestDx1 * 2;
-                int initDy0 = bestDy1 * 2;
-                int bestDx0 = initDx0, bestDy0 = initDy0;
-                uint32_t bestSad0 = UINT32_MAX;
-                for (int dy = -2; dy <= 2; ++dy) {
-                    for (int dx = -2; dx <= 2; ++dx) {
-                        uint32_t s = patchSad(
-                            refPyr.l0.data(), altPyr.l0.data(),
-                            refPyr.w0, refPyr.h0,
-                            rx0, ry0, rx0 + initDx0 + dx, ry0 + initDy0 + dy, kTileSizeHalf
-                        );
-                        if (s < bestSad0) {
-                            bestSad0 = s;
-                            bestDx0 = initDx0 + dx;
-                            bestDy0 = initDy0 + dy;
-                        }
-                    }
-                }
+                // Level 0 fine search: radius 2 around 2x the level-1 estimate
+                const int initDx0 = int(std::lround(sx * 2.f));
+                const int initDy0 = int(std::lround(sy * 2.f));
+                refinePlane(refPyr.l0.data(), altPyr.l0.data(), refPyr.w0, refPyr.h0,
+                            kTileSizeHalf, rx0, ry0, initDx0, initDy0, 2, sx, sy);
 
-                outShifts[static_cast<size_t>(ty) * tilesX + tx] = {bestDx0, bestDy0};
+                outShifts[static_cast<size_t>(ty) * tilesX + tx] = {sx, sy};
             }
         }
     };
@@ -331,7 +447,17 @@ void downsampleFloat2x(const float* src, int sw, int sh, float* dst, int dw, int
             const float* r0 = src + static_cast<size_t>(sy0) * sw;
             const float* r1 = src + static_cast<size_t>(sy1) * sw;
             float* out = dst + static_cast<size_t>(y) * dw;
-            for (int x = 0; x < dw; ++x) {
+            int x = 0;
+#if defined(__ARM_NEON) || defined(__aarch64__)
+            for (; x + 4 <= dw && 2 * x + 8 <= sw; x += 4) {
+                const float32x4x2_t a = vld2q_f32(r0 + 2 * x);
+                const float32x4x2_t b = vld2q_f32(r1 + 2 * x);
+                const float32x4_t s = vaddq_f32(
+                    vaddq_f32(a.val[0], a.val[1]), vaddq_f32(b.val[0], b.val[1]));
+                vst1q_f32(out + x, vmulq_f32(s, vdupq_n_f32(0.25f)));
+            }
+#endif
+            for (; x < dw; ++x) {
                 const int sx0 = x * 2;
                 const int sx1 = std::min(sx0 + 1, sw - 1);
                 out[x] = 0.25f * (r0[sx0] + r0[sx1] + r1[sx0] + r1[sx1]);
@@ -378,6 +504,8 @@ void renderPreviewLocalToneMap(
     float rGain,
     float gGain,
     float bGain,
+    const m55::ShadingField& shading,
+    const m55::ColorMatrix& ccm,
     uint8_t* outRgba
 ) {
     const int pw = width / 2;
@@ -401,7 +529,9 @@ void renderPreviewLocalToneMap(
                     const int x = px * 2;
                     float r, g, b;
                     m55::demosaicQuad(mergedRaw, width, height, x, py*2, blackLevel, invRange, r, g, b);
+                    m55::applyQuadShading(shading, x, py*2, r, g, b);
                     r*=rGain; g*=gGain; b*=bGain;
+                    m55::applyColor(ccm, r, g, b);
 
                     float lum = 0.2126f * r + 0.7152f * g + 0.0722f * b;
 
@@ -511,7 +641,9 @@ void renderPreviewLocalToneMap(
                 const int x = px * 2;
                 float r, g, b;
                 m55::demosaicQuad(mergedRaw, width, height, x, py*2, blackLevel, invRange, r, g, b);
+                m55::applyQuadShading(shading, x, py*2, r, g, b);
                 r*=rGain; g*=gGain; b*=bGain;
+                m55::applyColor(ccm, r, g, b);
 
                 float lumLin = 0.2126f * r + 0.7152f * g + 0.0722f * b;
                 float targetSrgb = fRow[px];
@@ -545,6 +677,8 @@ void renderPreviewGlobalFilmic(
     float rGain,
     float gGain,
     float bGain,
+    const m55::ShadingField& shading,
+    const m55::ColorMatrix& ccm,
     uint8_t* outRgba
 ) {
     const int pw = width / 2;
@@ -569,10 +703,13 @@ void renderPreviewGlobalFilmic(
                 int x = px * 2;
                 float r, g, b;
                 m55::demosaicQuad(mergedRaw, width, height, x, py*2, blackLevel, invRange, r, g, b);
+                m55::applyQuadShading(shading, x, py*2, r, g, b);
+                r*=rGain; g*=gGain; b*=bGain;
+                m55::applyColor(ccm, r, g, b);
 
-                int ri = std::clamp(static_cast<int>(r * rGain * (kLutSize - 1)), 0, kLutSize - 1);
-                int gi = std::clamp(static_cast<int>(g * gGain * (kLutSize - 1)), 0, kLutSize - 1);
-                int bi = std::clamp(static_cast<int>(b * bGain * (kLutSize - 1)), 0, kLutSize - 1);
+                int ri = std::clamp(static_cast<int>(r * (kLutSize - 1)), 0, kLutSize - 1);
+                int gi = std::clamp(static_cast<int>(g * (kLutSize - 1)), 0, kLutSize - 1);
+                int bi = std::clamp(static_cast<int>(b * (kLutSize - 1)), 0, kLutSize - 1);
 
                 dst[px * 4 + 0] = gammaLut[ri];
                 dst[px * 4 + 1] = gammaLut[gi];
@@ -584,6 +721,259 @@ void renderPreviewGlobalFilmic(
 
     m55::parallel(worker);
 }
+
+// Render-time parameters shared by the Night merge and the AEB bracket fusion.
+struct RenderParams {
+    float rGain = 1.f;
+    float gGain = 1.f;
+    float bGain = 1.f;
+    m55::ColorMatrix ccm;
+    m55::ShadingField shading;
+};
+
+bool parseRenderParams(JNIEnv* env, jfloat rGain, jfloat gGain, jfloat bGain,
+                       jfloatArray colorMatrix, jfloatArray shadingGains,
+                       jint shadingW, jint shadingH, int activeW, int activeH,
+                       RenderParams& out) {
+    for (float gain : {rGain, gGain, bGain}) {
+        if (!std::isfinite(gain) || gain <= 0.f || gain > 8.f) return false;
+    }
+    out.rGain = rGain;
+    out.gGain = gGain;
+    out.bGain = bGain;
+    if (colorMatrix) {
+        const jsize n = env->GetArrayLength(colorMatrix);
+        if (n == 9) {
+            float m[9];
+            env->GetFloatArrayRegion(colorMatrix, 0, 9, m);
+            for (float v : m) {
+                if (!std::isfinite(v) || v < -4.f || v > 8.f) return false;
+            }
+            std::copy(m, m + 9, out.ccm.m);
+        } else if (n != 0) {
+            return false;
+        }
+    }
+    if (shadingGains) {
+        const jsize n = env->GetArrayLength(shadingGains);
+        if (n == 0) return true;
+        if (shadingW < 2 || shadingW > 64 || shadingH < 2 || shadingH > 64 ||
+            n != shadingW * shadingH * 4) return false;
+        out.shading.cols = shadingW;
+        out.shading.rows = shadingH;
+        out.shading.activeW = activeW;
+        out.shading.activeH = activeH;
+        out.shading.gains.resize(static_cast<size_t>(n));
+        env->GetFloatArrayRegion(shadingGains, 0, n, out.shading.gains.data());
+        for (float v : out.shading.gains) {
+            if (!std::isfinite(v) || v < 0.5f || v > 8.f) return false;
+        }
+    }
+    return true;
+}
+
+// frameCalibration packs numFrames*5 floats: four CFA black levels in
+// SENSOR_DYNAMIC_BLACK_LEVEL order (row-major 2x2 tile) then the white level.
+// Empty means "use the static session levels".
+bool parseFrameCalibration(JNIEnv* env, jfloatArray frameCalibration, int numFrames,
+                           int staticBlack, int staticWhite,
+                           float blacks[][4], int* whites) {
+    for (int f = 0; f < numFrames; ++f) {
+        for (int c = 0; c < 4; ++c) blacks[f][c] = float(staticBlack);
+        whites[f] = staticWhite;
+    }
+    if (!frameCalibration) return true;
+    const jsize n = env->GetArrayLength(frameCalibration);
+    if (n == 0) return true;
+    if (n != numFrames * 5) return false;
+    float cal[kMaxFrames * 5];
+    env->GetFloatArrayRegion(frameCalibration, 0, n, cal);
+    for (int f = 0; f < numFrames; ++f) {
+        const float wLevel = cal[f * 5 + 4];
+        if (!std::isfinite(wLevel) || wLevel < 2.f || wLevel > 1023.f) return false;
+        for (int c = 0; c < 4; ++c) {
+            const float b = cal[f * 5 + c];
+            if (!std::isfinite(b) || b < 0.f || b > 256.f) return false;
+            blacks[f][c] = b;
+        }
+        whites[f] = int(wLevel + .5f);
+    }
+    return true;
+}
+
+// noiseProfiles packs numFrames*8 floats: four (S,O) pairs in CFA tile order.
+void parseNoiseProfiles(JNIEnv* env, jfloatArray noiseProfiles, int numFrames,
+                        float noise[][8], bool* calibrated) {
+    for (int f = 0; f < numFrames; ++f) calibrated[f] = false;
+    if (!noiseProfiles || env->GetArrayLength(noiseProfiles) != numFrames * 8) return;
+    env->GetFloatArrayRegion(noiseProfiles, 0, numFrames * 8, &noise[0][0]);
+    for (int f = 0; f < numFrames; ++f) {
+        calibrated[f] = true;
+        for (int k = 0; k < 8; ++k) {
+            calibrated[f] &= std::isfinite(noise[f][k]) && noise[f][k] >= 0.f && noise[f][k] <= 1.f;
+        }
+    }
+}
+
+// Real AEB bracket fusion: three RAW brackets (index 1 = reference) with known
+// exposure units. Exposure-normalize into the reference's black/white space,
+// align alternates to the reference with the sub-pixel tile aligner, deghost
+// against the reference with a noise-aware Tukey gate, and fuse in linear space
+// with Mertens-style well-exposedness x inverse-variance weights (short frame
+// rescues highlights, long frame lifts shadows). This fuses real bracket
+// frames; it is not a Debevec radiance map and recovers no absolute radiance.
+bool fuseBracket(
+    const uint16_t* frames[3],
+    int w,
+    int h,
+    const float blacks[3][4],
+    const int whites[3],
+    const float exposures[3],
+    const float noise[3][8],
+    const bool calibrated[3],
+    float noiseSigma,
+    const RenderParams& params,
+    bool useLocalToneMapping,
+    uint16_t* fusedRaw,
+    uint8_t* outRgba
+) {
+    constexpr int kRef = 1;
+    for (int f = 0; f < 3; ++f) {
+        if (!frames[f] || !std::isfinite(exposures[f]) || exposures[f] <= 0.f) return false;
+    }
+    // Exposure scale of each frame relative to the reference (ns * ISO).
+    float scale[3];
+    for (int f = 0; f < 3; ++f) scale[f] = exposures[f] / exposures[kRef];
+    if (!(scale[0] > 0.f) || !(scale[2] > 0.f) || scale[0] > 64.f || scale[2] > 64.f) return false;
+
+    const int refBlack = int((blacks[kRef][0] + blacks[kRef][1] + blacks[kRef][2] + blacks[kRef][3]) * .25f + .5f);
+    const int whiteLvl = whites[kRef];
+    const Pyramid refPyr = buildPyramid(frames[kRef], w, h, refBlack);
+    const int tilesX = (refPyr.w0 + kTileSizeHalf - 1) / kTileSizeHalf;
+    const int tilesY = (refPyr.h0 + kTileSizeHalf - 1) / kTileSizeHalf;
+    std::vector<std::vector<Shift2D>> shifts(2);
+    for (int f : {0, 2}) {
+        // SAD matching across differently-exposed content is biased (scaled
+        // gradients do not share an argmin), so align on the alternative frame
+        // normalized into the reference's exposure and black space.
+        std::vector<uint16_t> norm(static_cast<size_t>(w) * h);
+        const float invScale = 1.f / scale[f];
+        for (int y = 0; y < h; ++y) {
+            const uint16_t* srcRow = frames[f] + static_cast<size_t>(y) * w;
+            uint16_t* dstRow = norm.data() + static_cast<size_t>(y) * w;
+            for (int x = 0; x < w; ++x) {
+                const int channel = (y % 2) * 2 + x % 2;
+                const float v = (float(srcRow[x]) - blacks[f][channel]) * invScale + float(refBlack);
+                dstRow[x] = uint16_t(std::clamp(v, 0.f, 65535.f));
+            }
+        }
+        Pyramid altPyr = buildPyramid(norm.data(), w, h, refBlack);
+        alignFrameTiles(refPyr, altPyr, tilesX, tilesY, shifts[f == 0 ? 0 : 1]);
+    }
+
+    const float fallbackVar = std::max(25.f, noiseSigma * noiseSigma);
+    const float eps = 1e-6f;
+
+    auto fusionWorker = [&](int tIdx) {
+        const int tyStart = (tilesY * tIdx) / kNumThreads;
+        const int tyEnd = (tilesY * (tIdx + 1)) / kNumThreads;
+        const int fullTile = kTileSizeHalf * 2;
+        for (int ty = tyStart; ty < tyEnd; ++ty) {
+            const int y0 = ty * fullTile;
+            const int y1 = std::min(y0 + fullTile, h);
+            for (int tx = 0; tx < tilesX; ++tx) {
+                const int x0 = tx * fullTile;
+                const int x1 = std::min(x0 + fullTile, w);
+                const size_t tileIdx = static_cast<size_t>(ty) * tilesX + tx;
+
+                int ox[3]{}, oy[3]{};
+                float fx[3]{}, fy[3]{};
+                bool usable[3]{true, true, true};
+                for (int f : {0, 2}) {
+                    const Shift2D s = shifts[f == 0 ? 0 : 1][tileIdx];
+                    m55::subpixelTaps(s.dx * 2.f, ox[f], fx[f]);
+                    m55::subpixelTaps(s.dy * 2.f, oy[f], fy[f]);
+                    if (x0 + ox[f] < 0 || y0 + oy[f] < 0 ||
+                        x1 + ox[f] + 2 > w || y1 + oy[f] + 2 > h) {
+                        usable[f] = false;
+                    }
+                }
+
+                for (int y = y0; y < y1; ++y) {
+                    const uint16_t* rRow = frames[kRef] + static_cast<size_t>(y) * w;
+                    uint16_t* oRow = fusedRaw + static_cast<size_t>(y) * w;
+                    for (int x = x0; x < x1; ++x) {
+                        const int channel = (y % 2) * 2 + x % 2;
+                        const float refRaw = float(rRow[x]);
+                        const float refBlackCh = blacks[kRef][channel];
+                        const float refRange = float(whiteLvl) - refBlackCh;
+                        const float vRef = refRaw - refBlackCh;
+
+                        // Mertens well-exposedness around mid-grey, with an
+                        // explicit clip guard: a clipped sample carries nothing.
+                        auto well = [](float u) {
+                            if (!(u > 0.003f) || u >= 0.99f) return 0.f;
+                            const float d = u - 0.45f;
+                            return std::exp(-(d * d) / 0.08f) + 1e-4f;
+                        };
+                        const float wRefRaw = well(std::clamp(vRef / std::max(refRange, 1.f), 0.f, 1.f));
+                        float varRef = calibrated[kRef]
+                            ? m55::noiseVariance(refRaw, refBlackCh, refRange, noise[kRef] + channel * 2)
+                            : fallbackVar;
+                        varRef = std::max(varRef, eps);
+                        float sumW = wRefRaw / varRef;
+                        float sumWv = wRefRaw / varRef * vRef;
+
+                        for (int f : {0, 2}) {
+                            if (!usable[f]) continue;
+                            float varFactor;
+                            const float altRaw = m55::sampleSubpixel(
+                                frames[f], w, x, y, ox[f], oy[f], fx[f], fy[f], varFactor);
+                            const float altBlackCh = blacks[f][channel];
+                            const float altRange = float(whites[f]) - altBlackCh;
+                            const float vAlt = (altRaw - altBlackCh) / scale[f];
+                            float varAlt = calibrated[f]
+                                ? m55::noiseVariance(altRaw, altBlackCh, altRange, noise[f] + channel * 2) / (scale[f] * scale[f])
+                                : fallbackVar / (scale[f] * scale[f]);
+                            varAlt = std::max(varAlt * varFactor, eps);
+                            // Noise-aware Tukey deghost gate against the reference.
+                            const float d = (vAlt - vRef) / (4.685f * std::sqrt(varAlt + varRef));
+                            const float gate = std::max(0.f, 1.f - d * d);
+                            const float u = std::clamp((altRaw - altBlackCh) / std::max(altRange, 1.f), 0.f, 1.f);
+                            float weight = well(u) / varAlt;
+                            // The deghost gate compares this frame against the
+                            // reference sample; when the reference is clipped
+                            // or invalid that comparison is meaningless (clip
+                            // mismatch is not motion), so well-exposedness
+                            // alone decides.
+                            if (wRefRaw > 0.f) weight *= gate * gate;
+                            sumW += weight;
+                            sumWv += weight * vAlt;
+                        }
+
+                        float fused = (sumW > 1e-6f) ? sumWv / sumW : vRef;
+                        long merged = long(fused + refBlackCh + 0.5f);
+                        oRow[x] = uint16_t(std::clamp(merged, 0L, 65535L));
+                    }
+                }
+            }
+        }
+    };
+    m55::parallel(fusionWorker);
+
+    if (useLocalToneMapping) {
+        renderPreviewLocalToneMap(fusedRaw, w, h, refBlack, whiteLvl,
+                                  params.rGain, params.gGain, params.bGain,
+                                  params.shading, params.ccm, outRgba);
+    } else {
+        renderPreviewGlobalFilmic(fusedRaw, w, h, refBlack, whiteLvl,
+                                  params.rGain, params.gGain, params.bGain,
+                                  params.shading, params.ccm, outRgba);
+    }
+    return true;
+}
+
+// noiseProfiles for the fusion: 3*8 floats, same packing as the Night merge.
 
 }  // namespace
 
@@ -676,26 +1066,33 @@ Java_com_m55_camera_night_NightBurstProcessor_nativeMergeAndFinish(
     jfloat gGain,
     jfloat bGain,
     jboolean useLocalToneMapping,
-    jfloatArray noiseProfiles
+    jfloatArray noiseProfiles,
+    jfloatArray frameCalibration,
+    jfloatArray colorMatrix,
+    jfloatArray shadingGains,
+    jint shadingW,
+    jint shadingH
 ) try {
     auto session = takeBurst(handle);
     if (!session || !outMergedRawBuffer || !outPreviewRgbaBuffer) return -1;
     const int numFrames = static_cast<int>(session->frames.size());
     if (numFrames != session->maxFrames || numFrames < 1 || numFrames > kMaxFrames) return -1;
-    for (float gain : {rGain, gGain, bGain}) {
-        if (!std::isfinite(gain) || gain <= 0.f || gain > 8.f) return -1;
-    }
-    float noise[kMaxFrames*8]{};
-    bool calibrated[kMaxFrames]{};
-    if (noiseProfiles && env->GetArrayLength(noiseProfiles) == numFrames*8) {
-        env->GetFloatArrayRegion(noiseProfiles, 0, numFrames*8, noise);
-        for (int f=0; f<numFrames; ++f) {
-            calibrated[f] = true;
-            for (int k=0; k<8; ++k) calibrated[f] &= std::isfinite(noise[f*8+k]) && noise[f*8+k]>=0.f && noise[f*8+k]<=1.f;
-        }
-    }
     const int w = session->width;
     const int h = session->height;
+
+    RenderParams params;
+    if (!parseRenderParams(env, rGain, gGain, bGain, colorMatrix, shadingGains,
+                           shadingW, shadingH, w, h, params)) return -1;
+    float blacks[kMaxFrames][4];
+    int whites[kMaxFrames];
+    if (!parseFrameCalibration(env, frameCalibration, numFrames,
+                               session->blackLevel, session->whiteLevel, blacks, whites)) {
+        return -1;
+    }
+    float noise[kMaxFrames][8]{};
+    bool calibrated[kMaxFrames]{};
+    parseNoiseProfiles(env, noiseProfiles, numFrames, noise, calibrated);
+
     const jlong numPixels = static_cast<jlong>(w) * h;
     // Preview is half resolution RGBA. Validate signed capacities before conversion.
     if (env->GetDirectBufferCapacity(outMergedRawBuffer) < numPixels * 2 ||
@@ -715,8 +1112,9 @@ Java_com_m55_camera_night_NightBurstProcessor_nativeMergeAndFinish(
         }
     }
 
+    const int refBlack = int((blacks[refIdx][0] + blacks[refIdx][1] + blacks[refIdx][2] + blacks[refIdx][3]) * .25f + .5f);
     const Pyramid refPyr = buildPyramid(
-        session->frames[refIdx].data(), w, h, session->blackLevel
+        session->frames[refIdx].data(), w, h, refBlack
     );
 
     const int tilesX = (refPyr.w0 + kTileSizeHalf - 1) / kTileSizeHalf;
@@ -725,8 +1123,9 @@ Java_com_m55_camera_night_NightBurstProcessor_nativeMergeAndFinish(
 
     for (int f = 0; f < numFrames; ++f) {
         if (f == refIdx) continue;
+        const int altBlack = int((blacks[f][0] + blacks[f][1] + blacks[f][2] + blacks[f][3]) * .25f + .5f);
         Pyramid altPyr = buildPyramid(
-            session->frames[f].data(), w, h, session->blackLevel
+            session->frames[f].data(), w, h, altBlack
         );
         alignFrameTiles(refPyr, altPyr, tilesX, tilesY, allShifts[f]);
     }
@@ -734,7 +1133,7 @@ Java_com_m55_camera_night_NightBurstProcessor_nativeMergeAndFinish(
     const uint16_t* refData = session->frames[refIdx].data();
     const float tau = std::max(14.0f, session->noiseSigma * 2.6f);
     const float invTau = 1.0f / tau;
-    const int whiteLvl = session->whiteLevel;
+    const int whiteLvl = whites[refIdx];
 
     auto mergeWorker = [&](int tIdx) {
         const int tyStart = (tilesY * tIdx) / kNumThreads;
@@ -750,46 +1149,48 @@ Java_com_m55_camera_night_NightBurstProcessor_nativeMergeAndFinish(
                 const size_t tileIdx = static_cast<size_t>(ty) * tilesX + tx;
 
                 float tileWeights[kMaxFrames];
-                int shiftX[kMaxFrames];
-                int shiftY[kMaxFrames];
+                int ox[kMaxFrames];
+                int oy[kMaxFrames];
+                float fx[kMaxFrames];
+                float fy[kMaxFrames];
                 for (int f = 0; f < numFrames; ++f) {
                     if (f == refIdx) {
                         tileWeights[f] = 1.0f;
-                        shiftX[f] = 0;
-                        shiftY[f] = 0;
+                        ox[f] = oy[f] = 0;
+                        fx[f] = fy[f] = 0.f;
                         continue;
                     }
                     const Shift2D s = allShifts[f][tileIdx];
-                    const int dxFull = s.dx * 2;
-                    const int dyFull = s.dy * 2;
-                    shiftX[f] = dxFull;
-                    shiftY[f] = dyFull;
+                    m55::subpixelTaps(s.dx * 2.f, ox[f], fx[f]);
+                    m55::subpixelTaps(s.dy * 2.f, oy[f], fy[f]);
 
-                    if (x0 + dxFull < 0 || y0 + dyFull < 0 ||
-                        x1 + dxFull > w || y1 + dyFull > h) {
+                    if (x0 + ox[f] < 0 || y0 + oy[f] < 0 ||
+                        x1 + ox[f] + 2 > w || y1 + oy[f] + 2 > h) {
                         tileWeights[f] = 0.0f;
                         continue;
                     }
 
                     const uint16_t* altData = session->frames[f].data();
-                    int64_t diffSum = 0;
+                    double diffSum = 0;
                     int samples = 0;
                     for (int y = y0; y < y1; y += 2) {
                         const uint16_t* rRow = refData + static_cast<size_t>(y) * w;
-                        const uint16_t* aRow = altData + static_cast<size_t>(y + dyFull) * w;
                         for (int x = x0; x < x1; x += 2) {
-                            int d = static_cast<int>(rRow[x]) - static_cast<int>(aRow[x + dxFull]);
+                            float varFactor;
+                            const float altVal = m55::sampleSubpixel(
+                                altData, w, x, y, ox[f], oy[f], fx[f], fy[f], varFactor);
+                            double d = double(rRow[x]) - double(altVal);
                             diffSum += (d < 0 ? -d : d);
                             ++samples;
                         }
                     }
-                    float meanDiff = samples > 0 ? (static_cast<float>(diffSum) / samples) : 999.0f;
+                    float meanDiff = samples > 0 ? (static_cast<float>(diffSum / samples)) : 999.0f;
                     float tileTau = tau;
                     if (calibrated[f] && calibrated[refIdx]) {
+                        const int channel = (y0 % 2) * 2 + x0 % 2;
                         const float signal = refData[y0*w+x0];
-                        const float range = session->whiteLevel-session->blackLevel;
-                        tileTau = 3.f*std::sqrt(m55::noiseVariance(signal, session->blackLevel, range, noise+f*8) +
-                            m55::noiseVariance(signal, session->blackLevel, range, noise+refIdx*8));
+                        tileTau = 3.f*std::sqrt(m55::noiseVariance(signal, blacks[refIdx][channel], float(whites[refIdx]) - blacks[refIdx][channel], noise[refIdx]+channel*2) +
+                            m55::noiseVariance(signal, blacks[f][channel], float(whites[f]) - blacks[f][channel], noise[f]+channel*2));
                     }
                     float ratio = meanDiff * (tileTau == tau ? invTau : 1.f/tileTau);
                     float r2 = ratio * ratio;
@@ -802,6 +1203,7 @@ Java_com_m55_camera_night_NightBurstProcessor_nativeMergeAndFinish(
                     const uint16_t* rRow = refData + static_cast<size_t>(y) * w;
                     uint16_t* oRow = outRaw + static_cast<size_t>(y) * w;
                     for (int x = x0; x < x1; ++x) {
+                        const int channel = (y%2)*2 + x%2; // verified GBRG channel layout
                         const float refVal = static_cast<float>(rRow[x]);
                         float accVal = refVal;
                         float accW = 1.0f;
@@ -811,21 +1213,23 @@ Java_com_m55_camera_night_NightBurstProcessor_nativeMergeAndFinish(
                             const float tw = tileWeights[f];
                             if (tw < 0.04f) continue;
 
-                            const uint16_t* altData = session->frames[f].data();
-                            const float altVal = static_cast<float>(
-                                altData[static_cast<size_t>(y + shiftY[f]) * w + (x + shiftX[f])]
-                            );
+                            float varFactor;
+                            const float altRaw = m55::sampleSubpixel(
+                                session->frames[f].data(), w, x, y, ox[f], oy[f], fx[f], fy[f], varFactor);
+                            // Same-CFA taps keep Bayer phase exact; shift the alternate
+                            // into the reference frame's dynamic black-level space.
+                            const float altVal = altRaw + (blacks[refIdx][channel] - blacks[f][channel]);
                             float pw;
                             if (calibrated[f] && calibrated[refIdx]) {
-                                const int channel = (y%2)*2 + x%2; // verified GBRG channel layout
-                                const float range = session->whiteLevel-session->blackLevel;
-                                const float rv = m55::noiseVariance(refVal, session->blackLevel, range, noise+refIdx*8+channel*2);
-                                const float av = m55::noiseVariance(altVal, session->blackLevel, range, noise+f*8+channel*2);
+                                const float rangeR = float(whites[refIdx]) - blacks[refIdx][channel];
+                                const float rangeA = float(whites[f]) - blacks[f][channel];
+                                const float rv = m55::noiseVariance(refVal, blacks[refIdx][channel], rangeR, noise[refIdx]+channel*2);
+                                const float av = m55::noiseVariance(altRaw, blacks[f][channel], rangeA, noise[f]+channel*2) * varFactor;
                                 const float d = (altVal-refVal)/(4.685f*std::sqrt(rv+av));
                                 const float gate = std::max(0.f, 1.f-d*d);
                                 // Tukey rejects motion outside the noise confidence interval.
                                 // Variance weighting prefers cleaner frames without smoothing the reference.
-                                pw = tw*gate*gate*std::clamp(rv/av, .25f, 4.f);
+                                pw = tw*gate*gate*std::clamp(rv/std::max(av,.25f), .25f, 4.f);
                             } else {
                                 const float d = std::abs(altVal - refVal) * invPixelTau;
                                 pw = tw / (1.0f + d*d);
@@ -849,13 +1253,13 @@ Java_com_m55_camera_night_NightBurstProcessor_nativeMergeAndFinish(
     {
         if (useLocalToneMapping) {
             renderPreviewLocalToneMap(
-                outRaw, w, h, session->blackLevel, session->whiteLevel,
-                rGain, gGain, bGain, outRgba
+                outRaw, w, h, refBlack, whiteLvl,
+                params.rGain, params.gGain, params.bGain, params.shading, params.ccm, outRgba
             );
         } else {
             renderPreviewGlobalFilmic(
-                outRaw, w, h, session->blackLevel, session->whiteLevel,
-                rGain, gGain, bGain, outRgba
+                outRaw, w, h, refBlack, whiteLvl,
+                params.rGain, params.gGain, params.bGain, params.shading, params.ccm, outRgba
             );
         }
     }
@@ -871,6 +1275,71 @@ Java_com_m55_camera_night_NightBurstProcessor_nativeMergeAndFinish(
     return static_cast<jint>(refIdx);
 } catch (...) {
     return -1;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_m55_camera_night_AebFusion_nativeFuseBracket(
+    JNIEnv* env,
+    jobject,
+    jobject raw0,
+    jobject raw1,
+    jobject raw2,
+    jint width,
+    jint height,
+    jfloatArray frameCalibration,
+    jfloatArray exposures,
+    jfloatArray noiseProfiles,
+    jfloat rGain,
+    jfloat gGain,
+    jfloat bGain,
+    jboolean useLocalToneMapping,
+    jfloatArray colorMatrix,
+    jfloatArray shadingGains,
+    jint shadingW,
+    jint shadingH,
+    jobject outPreviewRgba
+) try {
+    if ((width != 4080 && width != 4096) || height != 3072 ||
+        !raw0 || !raw1 || !raw2 || !outPreviewRgba) return JNI_FALSE;
+    const jlong frameBytes = static_cast<jlong>(width) * height * 2;
+    const uint16_t* frames[3]{};
+    jobject inputs[3]{raw0, raw1, raw2};
+    for (int f = 0; f < 3; ++f) {
+        if (env->GetDirectBufferCapacity(inputs[f]) < frameBytes) return JNI_FALSE;
+        auto* data = static_cast<const uint16_t*>(env->GetDirectBufferAddress(inputs[f]));
+        if (!data || reinterpret_cast<uintptr_t>(data) % alignof(uint16_t)) return JNI_FALSE;
+        frames[f] = data;
+    }
+    const jlong numPixels = static_cast<jlong>(width) * height;
+    if (env->GetDirectBufferCapacity(outPreviewRgba) < numPixels) return JNI_FALSE;
+    auto* outRgba = static_cast<uint8_t*>(env->GetDirectBufferAddress(outPreviewRgba));
+    if (!outRgba) return JNI_FALSE;
+
+    RenderParams params;
+    if (!parseRenderParams(env, rGain, gGain, bGain, colorMatrix, shadingGains,
+                           shadingW, shadingH, width, height, params)) return JNI_FALSE;
+    float blacks[3][4];
+    int whites[3];
+    if (!parseFrameCalibration(env, frameCalibration, 3, 64, 1023, blacks, whites)) return JNI_FALSE;
+
+    float exposureUnits[3]{};
+    if (!exposures || env->GetArrayLength(exposures) != 3) return JNI_FALSE;
+    env->GetFloatArrayRegion(exposures, 0, 3, exposureUnits);
+    for (float e : exposureUnits) {
+        if (!std::isfinite(e) || e <= 0.f) return JNI_FALSE;
+    }
+
+    float noise[3][8]{};
+    bool calibrated[3]{};
+    parseNoiseProfiles(env, noiseProfiles, 3, noise, calibrated);
+
+    std::vector<uint16_t> fused(static_cast<size_t>(width) * height);
+    const bool ok = fuseBracket(frames, width, height, blacks, whites, exposureUnits,
+                                noise, calibrated, 16.f, params,
+                                useLocalToneMapping == JNI_TRUE, fused.data(), outRgba);
+    return ok ? JNI_TRUE : JNI_FALSE;
+} catch (...) {
+    return JNI_FALSE;
 }
 
 JNIEXPORT void JNICALL

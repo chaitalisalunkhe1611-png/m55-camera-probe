@@ -12,6 +12,8 @@ import android.provider.MediaStore
 import android.provider.MediaStore.MediaColumns
 import android.util.Log
 import androidx.exifinterface.media.ExifInterface
+import android.hardware.camera2.params.LensShadingMap
+import com.m55.camera.night.AebFusion
 import com.m55.camera.night.RawCorrections
 import java.io.FileOutputStream
 import java.io.IOException
@@ -99,7 +101,12 @@ internal object MediaStoreSaver {
                         batch.dng("${base}_${tags[i]}", shot, frame.result, (frame.raw as RawFrame.Packed).bytes)
                     }
                     val jpeg = batch.original("${base}_0EV", checkNotNull(frames[1].jpeg))
-                    SavedShot(jpeg, "Saved AEB · 3 DNG + JPG")
+                    val fused = if (shot.aebFusion) batch.aebFusion(base, shot, frames) else null
+                    SavedShot(jpeg, when {
+                        fused != null -> "Saved AEB · 3 DNG + JPG + HDR"
+                        shot.aebFusion -> "Saved AEB · 3 DNG + JPG (fusion unavailable)"
+                        else -> "Saved AEB · 3 DNG + JPG"
+                    })
                 }
                 CaptureMode.NIGHT -> batch.night(base, shot, frames)
                 CaptureMode.PORTRAIT -> batch.portrait(base, shot.portrait, checkNotNull(frames.single().jpeg))
@@ -136,17 +143,23 @@ internal object MediaStoreSaver {
     private fun PendingMedia.night(base: String, shot: StillCapture, frames: List<StillFrame>): SavedShot {
         // Native slots are in acquisition order, which need not equal request order.
         val ordered = frames.sortedBy { (it.raw as RawFrame.Night).slot }
-        val gains = ordered.first().result[CaptureResult.COLOR_CORRECTION_GAINS]
+        val results = ordered.map { it.result }
         val merge = checkNotNull(shot.night?.mergeAndFinish(
-            gains?.red?.coerceIn(0.8f, 3.5f) ?: 1.6f,
-            gains?.let { (it.greenEven + it.greenOdd) * .5f }?.coerceIn(.8f, 1.5f) ?: 1f,
-            gains?.blue?.coerceIn(0.8f, 3.5f) ?: 1.6f, shot.ltm,
-            FloatArray(ordered.size * 8) { index ->
-                val profile = ordered[index / 8].result[CaptureResult.SENSOR_NOISE_PROFILE]
-                val pair = profile?.takeIf { it.size == 4 }?.get(index % 8 / 2)
-                val value = if (index % 2 == 0) pair?.first else pair?.second
-                value?.takeIf { it.isFinite() && it >= 0.0 && it <= 1.0 }?.toFloat() ?: Float.NaN
-            },
+            rGain = renderWb(results.first())[0],
+            gGain = renderWb(results.first())[1],
+            bGain = renderWb(results.first())[3],
+            useLocalToneMapping = shot.ltm,
+            noiseProfiles = CaptureMetadata.noiseProfiles(results.map { noiseProfileDoubles(it) }),
+            frameCalibration = CaptureMetadata.frameCalibration(
+                results.map { it[CaptureResult.SENSOR_DYNAMIC_BLACK_LEVEL] },
+                results.map { it[CaptureResult.SENSOR_DYNAMIC_WHITE_LEVEL] },
+                IntArray(4) { shot.caps.blackLevel },
+                shot.caps.whiteLevel,
+            ),
+            colorMatrix = renderColorMatrix(results.first()),
+            shadingGains = shadingGains(results.first()[CaptureResult.STATISTICS_LENS_SHADING_CORRECTION_MAP]).first,
+            shadingWidth = shadingGains(results.first()[CaptureResult.STATISTICS_LENS_SHADING_CORRECTION_MAP]).second.first,
+            shadingHeight = shadingGains(results.first()[CaptureResult.STATISTICS_LENS_SHADING_CORRECTION_MAP]).second.second,
         )) { "Night merge failed" }
         dng(base, shot, ordered[merge.referenceFrameIndex].result, merge.mergedRawBuffer)
         val bitmap = Bitmap.createBitmap(merge.previewSize.width, merge.previewSize.height, Bitmap.Config.ARGB_8888)
@@ -176,6 +189,101 @@ internal object MediaStoreSaver {
         try {
             if (settings.saveOriginal) original("${base}_CLEAN", source)
             return SavedShot(jpeg(base, bitmap), if (settings.saveOriginal) "Saved portrait + original" else "Saved portrait")
+        } finally {
+            bitmap.recycle()
+        }
+    }
+
+    /** SENSOR_NOISE_PROFILE is 4 android.util.Pair (S, O) entries; flatten for the native packer. */
+    private fun noiseProfileDoubles(result: TotalCaptureResult): DoubleArray? {
+        val pairs = result[CaptureResult.SENSOR_NOISE_PROFILE] ?: return null
+        if (pairs.size != 4) return null
+        return DoubleArray(8) { i -> if (i % 2 == 0) pairs[i / 2].first else pairs[i / 2].second }
+    }
+
+    /** White-balance multipliers for the native renderer: [red, green, green, blue]. */
+    private fun renderWb(result: TotalCaptureResult): FloatArray {
+        val gains = result[CaptureResult.COLOR_CORRECTION_GAINS]
+        return ColorPipeline.wbGains(
+            gains?.red ?: 1.6f,
+            gains?.greenEven ?: 1f,
+            gains?.greenOdd ?: 1f,
+            gains?.blue ?: 1.6f,
+        )
+    }
+
+    /** Per-shot transform when usable, else the D50 forward matrix composed to linear sRGB; empty = no colour. */
+    private fun renderColorMatrix(result: TotalCaptureResult): FloatArray {
+        val transform = result[CaptureResult.COLOR_CORRECTION_TRANSFORM]?.let { cst ->
+            // ColorSpaceTransform.getElement is (column, row) returning Rational;
+            // store the 3x3 row-major floats the native expects.
+            FloatArray(9) { i -> cst.getElement(i % 3, i / 3).toFloat() }
+        }
+        val wb = renderWb(result)
+        return ColorPipeline.matrix(transform, redGain = wb[0], blueGain = wb[3]) ?: FloatArray(0)
+    }
+
+    /** Remaining-correction shading gains + (cols, rows); empty pair when the map is absent or out of contract. */
+    private fun shadingGains(map: LensShadingMap?): Pair<FloatArray, Pair<Int, Int>> {
+        if (map == null || map.rowCount < 2 || map.columnCount < 2 ||
+            map.rowCount > 64 || map.columnCount > 64
+        ) return FloatArray(0) to (0 to 0)
+        val gains = FloatArray(map.gainFactorCount)
+        map.copyGainFactors(gains, 0)
+        if (!gains.all { it.isFinite() && it >= 0.5f && it <= 8f }) return FloatArray(0) to (0 to 0)
+        return gains to (map.columnCount to map.rowCount)
+    }
+
+    /** Exposure fusion companion image for AEB; the 3 DNG + centre JPEG are already staged. */
+    private fun PendingMedia.aebFusion(base: String, shot: StillCapture, frames: List<StillFrame>): SavedMediaInfo? {
+        val size = checkNotNull(shot.caps.rawSize)
+        val results = frames.map { it.result }
+        val exposures = FloatArray(frames.size)
+        for (index in frames.indices) {
+            val r = results[index]
+            exposures[index] = CaptureMetadata.exposureUnit(
+                r[CaptureResult.SENSOR_EXPOSURE_TIME], r[CaptureResult.SENSOR_SENSITIVITY],
+            ) ?: return null
+        }
+        val shading = shadingGains(results[1][CaptureResult.STATISTICS_LENS_SHADING_CORRECTION_MAP])
+        val rgba = runCatching {
+            AebFusion.fuse(
+                AebFusion.Request(
+                    raw = frames.map { (it.raw as RawFrame.Packed).bytes },
+                    width = size.width,
+                    height = size.height,
+                    frameCalibration = CaptureMetadata.frameCalibration(
+                        results.map { it[CaptureResult.SENSOR_DYNAMIC_BLACK_LEVEL] },
+                        results.map { it[CaptureResult.SENSOR_DYNAMIC_WHITE_LEVEL] },
+                        IntArray(4) { shot.caps.blackLevel },
+                        shot.caps.whiteLevel,
+                    ),
+                    exposures = exposures,
+                    noiseProfiles = CaptureMetadata.noiseProfiles(results.map { noiseProfileDoubles(it) }),
+                    rGain = renderWb(results[1])[0],
+                    gGain = renderWb(results[1])[1],
+                    bGain = renderWb(results[1])[3],
+                    useLocalToneMapping = shot.ltm,
+                    colorMatrix = renderColorMatrix(results[1]),
+                    shadingGains = shading.first,
+                    shadingWidth = shading.second.first,
+                    shadingHeight = shading.second.second,
+                )
+            )
+        }.onFailure {
+            Log.w(DeviceProfile.LOG_TAG, "AEB fusion failed", it)
+        }.getOrNull() ?: return null
+        val bitmap = Bitmap.createBitmap(size.width / 2, size.height / 2, Bitmap.Config.ARGB_8888)
+        try {
+            bitmap.copyPixelsFromBuffer(rgba)
+            val upright = if (shot.orientation == 0) bitmap else Bitmap.createBitmap(
+                bitmap, 0, 0, bitmap.width, bitmap.height, Matrix().apply { postRotate(shot.orientation.toFloat()) }, true,
+            )
+            try {
+                return jpeg("${base}_HDR", upright)
+            } finally {
+                if (upright !== bitmap) upright.recycle()
+            }
         } finally {
             bitmap.recycle()
         }

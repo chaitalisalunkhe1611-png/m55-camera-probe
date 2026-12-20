@@ -32,6 +32,7 @@ internal class StillCapture(
     val characteristics = requests.chars
     val hotPixels = state.hotPixelCorrection
     val ltm = state.localToneMappingEnabled
+    val aebFusion = state.aebFusionEnabled && state.captureMode == CaptureMode.AEB
     val portrait = state.portrait
     private val base = requests.base(controls)
     private val exposures: List<Exposure> = when (mode) {

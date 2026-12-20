@@ -718,6 +718,10 @@ class CameraController(private val appContext: Context) {
         if (!state.busy) state = state.copy(hotPixelCorrection = !state.hotPixelCorrection)
     }
 
+    fun toggleAebFusion() = post {
+        if (!state.busy) state = state.copy(aebFusionEnabled = !state.aebFusionEnabled)
+    }
+
     fun toggleFlat() = post {
         if (state.busy || state.captureMode != CaptureMode.PRO_VIDEO || state.capabilities?.supportsFlat != true) return@post
         state = state.copy(video = state.video.copy(flat = !state.video.flat))

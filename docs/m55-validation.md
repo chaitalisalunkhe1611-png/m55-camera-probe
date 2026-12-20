@@ -61,3 +61,33 @@ Install the CI APK on Android 16. Preserve logcat (`M55Camera` and `AndroidRunti
 - JUnit: out-of-order AEB/Night timestamps, JPEG-only completion, expiry, duplicate/foreign rejection, packed RAW row padding, capability selection, 30/60 frame interval gates, bitrate clamps, recording pause clock, peak meter, orientation/EXIF and thermal policy.
 - Native host: portrait matte/stride/aperture/no-subject/full-size cases; Night handle cancellation/double cancellation, RAW capacity/stride/token checks and merge; histogram and assist-mask boundary cases.
 - APK validation checks **all** packaged `.so` files, not just `libm55_night.so`. Maven-hosted native code is not assumed aligned merely because the app linker flags are correct.
+
+## Pass-3 host metrics (2026-12-19, g++ 12.2 -O3 -Wall -Wextra -Werror)
+
+All numbers below are **host-synthetic measurements** (x86-64, deterministic
+scenes in `tests/night_test.cpp`), not phone results. They are regression
+anchors: the assertions pin them so CI fails if a change regresses the
+algorithms.
+
+| Metric | Scene / method | Result | Pinned assertion |
+| --- | --- | --- | --- |
+| Sub-pixel alignment \|error\| (half-res px) | broadband pink-like texture, analytic shift (1.3, −0.7), hierarchical SAD + 5×5 SSD quadratic fit | mean 0.276, median 0.246, p90 0.476, max 2.000 | median < 0.35, mean < 0.45, p90 < 1.0 |
+| Night merge PSNR | 4 frames, i.i.d. σ=10 DN noise | 44.55 dB single → 51.07 dB merged (+6.52 dB; √4 = 6 dB theory) | ≥ +3.0 dB |
+| Night merge SSIM | same | 0.6512 → 0.8949 | strictly higher |
+| Calibrated neutral tint | M55 D65 forward matrix × ICC XYZ-D50→sRGB, WB (1,1,1) | 0 DN channel spread | < 2 DN |
+| Edge zipper (chroma ripple) | warm/cool synthetic edge, quad reconstruction | edge 0.2 vs side 0.2 DN | < 1.6× + 30 |
+| AEB highlight rescue | 1.45× radiance clipped in ref (1023), 0.25× short | fused 1386 DN-minus-black (truth 1390) | (1250, 1700) |
+| AEB flat-core MSE vs truth | 3-frame bracket, known radiance | 9.1 ref → 6.1 fused (−33%; residual is ~0.25 px texture misregistration) | < 0.75× ref |
+| AEB deghost | 16×16 square moved +16 px in long frame only | mean \|fused − ref\| 0.0 DN | < 30 DN |
+
+Design decisions validated by these tests (see `docs/research-pass-3.md`):
+exposure-normalized alignment pyramids (SAD across differently-exposed frames
+is biased), clip-aware deghost gating (the Tukey gate is disabled against a
+clipped reference sample), tent [1 2 1] pyramids (box downsampling aliases
+fine texture into coarse SAD minima), and D50-PCS colour composition (DNG
+forward matrices map to XYZ D50, so rendering uses the ICC XYZ-D50 → linear
+sRGB matrix; a naive D65 sRGB matrix tints neutrals by ~0.2).
+
+Unverified on device (SM-M556B checklist above applies): absolute quality,
+processing latency, thermal behaviour of 6–8 frame merges, AEB fusion wall
+time, real-world shading-map correctness and DNG metadata round-trip.

@@ -12,6 +12,7 @@ internal class CameraPreferences(context: Context) {
         captureFormat = read("format", CaptureFormat.RAW_AND_JPEG),
         localToneMappingEnabled = prefs.getBoolean("ltm", true),
         hotPixelCorrection = prefs.getBoolean("hot_pixels", false),
+        aebFusionEnabled = prefs.getBoolean("aeb_hdr", true),
     )
 
     fun selected(video: VideoState): VideoState {
@@ -22,9 +23,11 @@ internal class CameraPreferences(context: Context) {
 
     fun changed(old: CameraEngineState, next: CameraEngineState) {
         if (old.captureFormat == next.captureFormat && old.localToneMappingEnabled == next.localToneMappingEnabled &&
-            old.hotPixelCorrection == next.hotPixelCorrection && old.video.format == next.video.format) return
+            old.hotPixelCorrection == next.hotPixelCorrection && old.aebFusionEnabled == next.aebFusionEnabled &&
+            old.video.format == next.video.format) return
         val edit = prefs.edit().putString("format", next.captureFormat.name)
             .putBoolean("ltm", next.localToneMappingEnabled).putBoolean("hot_pixels", next.hotPixelCorrection)
+            .putBoolean("aeb_hdr", next.aebFusionEnabled)
         next.video.format?.let { edit.putString("quality", it.quality.name).putString("codec", it.codec.name) }
         edit.apply()
     }

@@ -21,7 +21,7 @@ internal object PortraitCapture {
     private val processing = AtomicBoolean(false)
     val inferenceActive get() = processing.get()
     // Called only on the save worker. ImageDecoder honours EXIF as well as physically rotated JPEGs.
-    fun render(jpeg: ByteBuffer, aperture: Float): Bitmap? {
+    fun render(jpeg: ByteBuffer, aperture: Float, onNativeElapsed: (Long) -> Unit = {}): Bitmap? {
         // Reserve before full-size decoding, including across Activity recreation.
         if (!processing.compareAndSet(false, true)) return null
         val bitmap = try {
@@ -38,14 +38,14 @@ internal object PortraitCapture {
         }
         var keep = false
         try {
-            keep = segmentAndBlur(bitmap, aperture)
+            keep = segmentAndBlur(bitmap, aperture, onNativeElapsed)
             return bitmap.takeIf { keep }
         } finally {
             if (!keep) bitmap.recycle()
         }
     }
 
-    private fun segmentAndBlur(bitmap: Bitmap, aperture: Float): Boolean {
+    private fun segmentAndBlur(bitmap: Bitmap, aperture: Float, onNativeElapsed: (Long) -> Unit): Boolean {
         // Tasks.await timing out does not cancel inference; retain the lane until it completes.
         val segmenter = try {
             val options = SelfieSegmenterOptions.Builder()
@@ -83,7 +83,9 @@ internal object PortraitCapture {
             val t0 = SystemClock.elapsedRealtime()
             val confidence = mask.buffer.apply { rewind() }
             val rendered = PortraitProcessor.render(bitmap, confidence, mask.width, mask.height, aperture)
-            Log.i(DeviceProfile.LOG_TAG, "Portrait native ${bitmap.width}x${bitmap.height}: ${SystemClock.elapsedRealtime() - t0}ms rendered=$rendered")
+            val elapsedMs = SystemClock.elapsedRealtime() - t0
+            onNativeElapsed(elapsedMs)
+            Log.i(DeviceProfile.LOG_TAG, "Portrait native ${bitmap.width}x${bitmap.height}: ${elapsedMs}ms rendered=$rendered")
             return rendered
         } finally {
             if (!deferred) release()

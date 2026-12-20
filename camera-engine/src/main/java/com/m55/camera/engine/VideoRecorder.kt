@@ -25,6 +25,10 @@ internal class VideoRecorder(
     private var started = false
     private var paused = false
     private var finished = false
+    var selectedAudioSourceLabel: String = "none"
+        private set
+    var recordedDurationMs: Long = 0L
+        private set
     val surface: Surface get() = checkNotNull(input)
 
     fun prepare(id: String, orientation: Int, onFailure: (String) -> Unit) {
@@ -52,7 +56,12 @@ internal class VideoRecorder(
                 context.getSystemService(AudioManager::class.java)
                     ?.getProperty(AudioManager.PROPERTY_SUPPORT_AUDIO_SOURCE_UNPROCESSED)
             }.getOrNull()
-            mr.setAudioSource(AudioSourcePolicy.select(options.unprocessedAudio, property))
+            val source = AudioSourcePolicy.select(options.unprocessedAudio, property)
+            selectedAudioSourceLabel = when (source) {
+                MediaRecorder.AudioSource.UNPROCESSED -> "UNPROCESSED"
+                else -> "CAMCORDER"
+            }
+            mr.setAudioSource(source)
         }
         mr.setVideoSource(MediaRecorder.VideoSource.SURFACE)
         mr.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
@@ -108,6 +117,7 @@ internal class VideoRecorder(
     /** Stop may throw for an immediate tap or failed encoder. Never publish that file. */
     fun finish(save: Boolean): SavedMediaInfo? {
         if (finished) return null
+        recordedDurationMs = if (started) clock.elapsedMs(SystemClock.elapsedRealtime()) else 0L
         finished = true
         try {
             return pending.use {

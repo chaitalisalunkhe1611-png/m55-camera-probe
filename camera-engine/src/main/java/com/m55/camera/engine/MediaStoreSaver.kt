@@ -113,6 +113,26 @@ internal object MediaStoreSaver {
                 else -> error("Unexpected still mode")
             }
             batch.publish()
+            if (shot.mode in setOf(CaptureMode.NIGHT, CaptureMode.AEB, CaptureMode.PORTRAIT)) {
+                val first = frames.first().result
+                val size = if (shot.mode == CaptureMode.NIGHT || shot.mode == CaptureMode.AEB) {
+                    shot.caps.rawSize ?: shot.caps.jpegSize
+                } else shot.caps.jpegSize
+                M55Perf.emit(
+                    M55Perf.Event(
+                        mode = shot.mode.name,
+                        lensId = shot.caps.cameraId,
+                        resolution = "${size.width}x${size.height}",
+                        frameCount = frames.size,
+                        noiseProfiles = frames.count { noiseProfileDoubles(it.result) != null },
+                        thermalLevel = shot.thermalLevel,
+                        exposureTimeNs = first[CaptureResult.SENSOR_EXPOSURE_TIME],
+                        iso = first[CaptureResult.SENSOR_SENSITIVITY],
+                        nativeMergeDemosaicMs = shot.nativeMergeDemosaicMs,
+                        nativePortraitMs = shot.nativePortraitMs,
+                    ),
+                )
+            }
             saved
         }
     }
@@ -144,6 +164,7 @@ internal object MediaStoreSaver {
         // Native slots are in acquisition order, which need not equal request order.
         val ordered = frames.sortedBy { (it.raw as RawFrame.Night).slot }
         val results = ordered.map { it.result }
+        val mergeStartedNs = System.nanoTime()
         val merge = checkNotNull(shot.night?.mergeAndFinish(
             rGain = renderWb(results.first())[0],
             gGain = renderWb(results.first())[1],
@@ -161,6 +182,7 @@ internal object MediaStoreSaver {
             shadingWidth = shadingGains(results.first()[CaptureResult.STATISTICS_LENS_SHADING_CORRECTION_MAP]).second.first,
             shadingHeight = shadingGains(results.first()[CaptureResult.STATISTICS_LENS_SHADING_CORRECTION_MAP]).second.second,
         )) { "Night merge failed" }
+        shot.nativeMergeDemosaicMs = (System.nanoTime() - mergeStartedNs) / 1_000_000L
         dng(base, shot, ordered[merge.referenceFrameIndex].result, merge.mergedRawBuffer)
         val bitmap = Bitmap.createBitmap(merge.previewSize.width, merge.previewSize.height, Bitmap.Config.ARGB_8888)
         try {
@@ -179,7 +201,9 @@ internal object MediaStoreSaver {
     }
 
     private fun PendingMedia.portrait(base: String, settings: PortraitSettings, source: ByteBuffer): SavedShot {
-        val result = runCatching { PortraitCapture.render(source, settings.aperture) }
+        val result = runCatching {
+            PortraitCapture.render(source, settings.aperture) { elapsed -> shot.nativePortraitMs = elapsed }
+        }
             .onFailure { Log.w(DeviceProfile.LOG_TAG, "Portrait processing failed", it) }
         val bitmap = result.getOrNull()
         if (bitmap == null) {
@@ -246,6 +270,7 @@ internal object MediaStoreSaver {
             ) ?: return null
         }
         val shading = shadingGains(results[1][CaptureResult.STATISTICS_LENS_SHADING_CORRECTION_MAP])
+        val nativeStartedNs = System.nanoTime()
         val rgba = runCatching {
             AebFusion.fuse(
                 AebFusion.Request(
@@ -273,6 +298,7 @@ internal object MediaStoreSaver {
         }.onFailure {
             Log.w(DeviceProfile.LOG_TAG, "AEB fusion failed", it)
         }.getOrNull() ?: return null
+        shot.nativeMergeDemosaicMs = (System.nanoTime() - nativeStartedNs) / 1_000_000L
         val bitmap = Bitmap.createBitmap(size.width / 2, size.height / 2, Bitmap.Config.ARGB_8888)
         try {
             bitmap.copyPixelsFromBuffer(rgba)

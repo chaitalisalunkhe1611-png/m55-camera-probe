@@ -878,6 +878,25 @@ class CameraController(private val appContext: Context) {
             statusMessage = if (media != null) "Saved video" else null,
             errorMessage = if (result.isFailure) "Recording could not be saved" else state.errorMessage)
         result.exceptionOrNull()?.let { Log.w(DeviceProfile.LOG_TAG, "Discarded recording", it) }
+        val format = state.video.format
+        if (media != null && clip != null && format != null) {
+            val quality = format.quality
+            val current = live.value
+            val estimatedFrames = ((clip.recordedDurationMs * quality.fps + 500L) / 1_000L).toInt()
+            M55Perf.emit(
+                M55Perf.Event(
+                    mode = if (state.captureMode == CaptureMode.PRO_VIDEO) "PRO_VIDEO" else "VIDEO",
+                    lensId = state.activeLens.cameraId,
+                    resolution = "${quality.width}x${quality.height}",
+                    frameCount = estimatedFrames,
+                    noiseProfiles = 0,
+                    thermalLevel = thermalGuard.refresh().thermalStatus.toString(),
+                    exposureTimeNs = current.exposureTimeNs.takeIf { it > 0L },
+                    iso = current.iso.takeIf { it > 0 },
+                    audioSource = clip.selectedAudioSourceLabel,
+                ),
+            )
+        }
     }
 
     private val meterTick = object : Runnable {

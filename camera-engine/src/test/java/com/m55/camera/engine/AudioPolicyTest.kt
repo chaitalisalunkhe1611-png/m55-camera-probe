@@ -16,13 +16,17 @@ class AudioPolicyTest {
         assertEquals(MediaRecorder.AudioSource.CAMCORDER,
             AudioSourcePolicy.select(preferUnprocessed = true, unprocessedProperty = "  "))
         assertEquals(MediaRecorder.AudioSource.CAMCORDER,
+            AudioSourcePolicy.select(preferUnprocessed = true, unprocessedProperty = "false"))
+        assertEquals(MediaRecorder.AudioSource.CAMCORDER,
             AudioSourcePolicy.select(preferUnprocessed = false, unprocessedProperty = "true"))
     }
 
     @Test fun capabilityGateReadsThePropertyShape() {
-        assertTrue(AudioSourcePolicy.unprocessedSupported("true"))
         assertFalse(AudioSourcePolicy.unprocessedSupported(null))
         assertFalse(AudioSourcePolicy.unprocessedSupported(""))
+        assertFalse(AudioSourcePolicy.unprocessedSupported("false"))
+        assertTrue(AudioSourcePolicy.unprocessedSupported("true"))
+        assertTrue(AudioSourcePolicy.unprocessedSupported("TRUE"))
     }
 
     @Test fun peakDbfsPinsTheDocumentedValues() {

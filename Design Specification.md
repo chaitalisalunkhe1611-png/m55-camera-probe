@@ -12,13 +12,13 @@
 
 | # | Question | Answer / Finding | Confidence | Source URL / Evidence |
 |---|---|---|---|---|
-| 1 | Can a normal third-party app open hidden IDs `20`, `24`, `37`, `51` on a Samsung phone running Android 16? | **Likely blocked or restricted on stock package names; UNVERIFIED on SM-M556B Android 16 until Phase 0.** `getCameraIdList()` only exposes `"0"` and `"1"`. Samsung's CameraService historically restricts hidden/auxiliary IDs to an internal package-name allowlist (e.g., `com.sec.android.app.camera`, `com.samsung.android.scan3d`). Because `com.samsung.android.scan3d` is already installed on your phone (`report_full_redacted.txt`), a non-root custom app cannot reuse that package name due to signature collision. Calling `openCamera("20", ...)` directly may throw `IllegalArgumentException` or `CameraAccessException` (`CAMERA_DISABLED`/`CAMERA_ERROR`). Must be tested in Phase 0. | Medium (general Samsung behavior) / **Unknown** (SM-M556B Android 16) | [Stack Overflow — Eddy Talvala (Android Camera team)](https://stackoverflow.com/questions/76754339/how-to-check-if-a-hidden-camera-id-can-be-used-to-open-camera-camera2-api), [GitHub scrcpy #4675](https://github.com/Genymobile/scrcpy/issues/4675), `report_full_redacted.txt` |
-| 2 | Can it capture 50MP via ID `37`, and is that useful or just a binned/remosaic result? | **UNVERIFIED if ID `37` opens.** In `dumpsys`, ID `37` advertises `ULTRA_HIGH_RESOLUTION_SENSOR`, `binningFactor = [2, 2]`, `pixelArraySizeMaximumResolution = 8160x6144`, and `availableStreamConfigurationsMaximumResolution` (8160x6120 JPEG/YUV, 8160x6144 RAW). Using it requires `CaptureRequest.SENSOR_PIXEL_MODE = SENSOR_PIXEL_MODE_MAXIMUM_RESOLUTION` (API 31+). Note: `com.qti.node.remosaic` is present in vendor tags, meaning 50MP on a Quad-Bayer (`2x2` binned) sensor is a **remosaic** output—useful in bright daylight for fine detail, but noisier and capped at `0.25s` max exposure (vs `6.18s` on ID `0`). | High (API & HAL metadata) / **Unknown** (3rd-party access) | [AOSP CameraCharacteristics.java](https://android.googlesource.com/platform/frameworks/base/+/main/core/java/android/hardware/camera2/CameraCharacteristics.java), [Android CaptureResult Docs](https://developer.android.com/reference/android/hardware/camera2/CaptureResult), `report_full_redacted.txt` |
+| 1 | Historical hidden-camera-ID probe | **Dropped per constraints.** The implementation uses public Camera2 IDs `0` and `1` only; do not enumerate or open hidden IDs. See `camera_profile_M55.md` for the supported public profile. | Out of scope | `camera_profile_M55.md` |
+| 2 | Historical ID 37 / 50 MP capture probe | **Dropped per constraints.** Do not enumerate or configure ID 37, maximum-resolution sensor mode, or a 50 MP capture. The factual supported-camera profile is maintained in `camera_profile_M55.md`. | Out of scope | `camera_profile_M55.md` (public IDs 0/1 only) |
 | 3 | Does the phone's OIS work automatically during Camera2 capture? | **Likely YES (hardware-managed by default), but UNVERIFIED on SM-M556B.** `availableOpticalStabilization = [0]` (`OFF` only) means apps cannot toggle OIS via standard Camera2 keys. However, OIS is a self-contained VCM + gyro MCU loop inside the camera module; on many Samsung devices, when not exposed to Camera2, OIS remains active by default in the HAL/firmware. Note also vendor tag `0x80030008 (OISEnable)` in `com.hq.metadata` (Huaqin JDM ODM), which is private. Must be verified empirically in Phase 0 with a 1/4s handheld test. | Medium | [Stack Overflow — Eddy Talvala](https://stackoverflow.com/questions/66233908/camera2-setting-optical-stabilization-does-nothing-ois), [Samsung CamCyclopedia: OIS](https://community.samsung.com/in/conversations/camcyclopedia/OIS-Optical-Image-Stabilization/r2_13484524), [Open Camera Discussion](https://sourceforge.net/p/opencamera/discussion/general/thread/e2674f05/) |
-| 4 | Can third-party apps use Samsung's vendor session keys (`enableMFNR`, `HDRVideoMode`) or Samsung Camera Extensions? | **Vendor session keys: UNVERIFIED / fragile.** `enableMFNR` (`0x806c0002`, `org.codeaurora.qcamera3.sessionParameters`) is listed in `availableSessionKeys` on ID `0`, so constructing a `CaptureRequest.Key<Int>` via reflection/constructor *may* be accepted by the HAL—or silently ignored if gated by `com.hq.metadata.ApkRunning`. **CameraX Extensions: Likely YES** for Night/HDR/Bokeh on public IDs, because `com.android.cameraextensions` and `com.samsung.android.sdk.camera.processor` are present on the device, though JDM devices (`com.sec.feature.jdm_sensoralgo`) vary in which extension modes are enabled. Test both in Phase 0. | Medium | [Samsung Galaxy Camera Ecosystem](https://community.samsung.com/in/conversations/camcyclopedia/Samsung-Galaxy-Camera-Ecosystem/r2_13958899), `report_full_redacted.txt` |
-| 5 | Which sensor models are in this phone? | **UNKNOWN.** Samsung does not publish sensor part numbers for the Galaxy M55 5G (50MP f/1.8 OIS main, 8MP f/2.2 ultrawide, 2MP f/2.4 macro, 50MP f/2.45 front), and `dumpsys media.camera` / `getprop` do not expose sensor model strings. We will not guess. | Unknown | [Samsung India M55 Specs](https://www.samsung.com/in/smartphones/galaxy-m/galaxy-m55-5g-light-green-128gb-sm-m556blgains/), [91mobiles M55 Specs](https://www.91mobiles.com/samsung-galaxy-m55-5g-price-in-india), `report_full_redacted.txt` |
-| 6 | **Bonus finding:** Is Ultra HDR (`JPEG_R`) actually usable? | **Likely NO (disabled at system property level).** Although format `54` (`JPEG_R` / Ultra HDR) appears in `availableStreamConfigurations`, `getprop` shows `[ro.camera.disableJpegR]: [true]`. Do not rely on HAL-generated Ultra HDR without verifying in Phase 0. | High | `report_full_redacted.txt` |
-| 7 | **Bonus finding:** Memory limits for RAW bursts on 7 GB RAM | Java/Kotlin heap is strictly capped at `256 MB` (`dalvik.vm.heapgrowthlimit`) or `512 MB` (`dalvik.vm.heapsize` with `largeHeap="true"`). A single 12.5MP 16-bit unpacked `RAW_SENSOR` buffer (`4080x3072x2`) is **~25.1 MB**; an 8-frame burst is **~200 MB**. A 50MP RAW buffer (`8160x6144x2`) is **~100.3 MB**; an 8-frame burst is **~802 MB** (instant OOM in JVM, heavy DMA-BUF/LMK pressure even in native). All burst buffers must live in native/DirectByteBuffer/ImageReader memory and be streamed/accumulated in C++. | High | `report_full_redacted.txt` (`MemTotal: 7.23 GB`, `MemAvailable: 3.39 GB`, `dalvik.vm.heapgrowthlimit: 256m`) |
+| 4 | Historical vendor-key / extension probe | **Dropped per constraints.** No vendor `enableMFNR` key or CameraX extension is probed or enabled. | Out of scope | `camera_profile_M55.md` |
+| 5 | Which sensor models are in this phone? | **UNKNOWN.** Samsung does not publish sensor part numbers for the Galaxy M55 5G, and `dumpsys media.camera` / `getprop` do not expose sensor model strings. We will not infer a capture resolution from product-line marketing. | Unknown | `report_full_redacted.txt` |
+| 6 | Historical Ultra HDR (`JPEG_R`) probe | **Dropped per constraints.** No `JPEG_R` output path is configured or tested. | Out of scope | `report_full_redacted.txt` |
+| 7 | Memory limits for RAW bursts | The supported 12.5 MP RAW profile requires bounded native/direct-buffer ownership; the eight-frame buffer footprint is approximately 200 MB. Higher-resolution capture paths are out of scope. | High | `report_full_redacted.txt` (`MemTotal: 7.23 GB`, `MemAvailable: 3.39 GB`, `dalvik.vm.heapgrowthlimit: 256m`) |
 
 ---
 
@@ -28,8 +28,8 @@
 |---|---|---|---|---|
 | **Language** | Kotlin (App/UI/Camera2) + C++20 (V2 Night Mode only) | Kotlin `2.1.x` (or latest AGP-bundled), C++20 | High | Coroutines/Flow simplify Camera2's async state machine; C++20 + ARMv8 NEON is mandatory in V2 to align/merge 12.5MP 10-bit RAW frames without hitting the 256 MB JVM heap limit. |
 | **SDK Levels** | `compileSdk = 36`, `targetSdk = 36`, `minSdk = 34` | Android 16 (SDK 36) | High | Single-device app for SM-M556B running Android 16 (`ro.build.version.sdk = 36`). Setting `minSdk = 34` avoids legacy compatibility branches while keeping full access to modern Camera2 APIs (`SENSOR_PIXEL_MODE`, `SessionConfiguration`, `DngCreator`). |
-| **Camera API** | **Camera2 API (Primary)** | Android Platform SDK 36 | High | **Why not CameraX for the main engine?** CameraX abstracts away `RAW_SENSOR`, `DngCreator`, `captureBurst()`, manual `CONTROL_AE_MODE_OFF` (ISO/shutter), manual focus distance, and hidden camera ID probing. Furthermore, `Camera2Interop` is being deprecated in newer CameraX releases ([Android Docs: Migrate Camera2 to CameraX](https://developer.android.com/agents/skills/camera/camerax/references/camera2-to-camerax)). Use pure Camera2 for full control. |
-| **CameraX Extensions (Optional Probe Only)** | `androidx.camera:camera-core`, `camera-camera2`, `camera-lifecycle`, `camera-extensions` | `1.5.1` (stable on Maven) | Medium | Include **only in Phase 0** to test whether Samsung's `com.android.cameraextensions` exposes `NIGHT` or `HDR` modes. If Extensions Night Mode works well, it can be an optional mode; otherwise drop CameraX from the production app to keep the binary lean. ([Maven Repository](https://mvnrepository.com/artifact/androidx.camera/camera-core)) |
+| **Camera API** | **Camera2 API (Primary)** | Android Platform SDK 36 | High | Use Camera2 for `RAW_SENSOR`, `DngCreator`, burst capture, manual exposure/focus, and the two supported public IDs. Hidden-ID probing and CameraX integration are dropped per constraints. |
+| **CameraX Extensions** | None | N/A | Out of scope | Dropped per constraints; no CameraX dependency or extension probe is included. |
 | **UI Framework** | Jetpack Compose + Material 3 | Compose BOM `2025.10.00` (or latest stable) | High | Fast to build pro camera HUDs (manual sliders, histogram, focus peaking, lens switcher) with clean unidirectional state flow. Use `AndroidView` wrapping a `SurfaceView` for the zero-copy camera preview. |
 | **DNG Writing** | `android.hardware.camera2.DngCreator` | Platform SDK 36 | High | Reads `CameraCharacteristics` (black level `64`, white level `1023`, Bayer `GBRG` on ID 0/1, `BGGR` on ID 20/51, color matrices `colorTransform1/2`, `forwardMatrix1/2`, `calibrationTransform1/2`) and `TotalCaptureResult` (`dynamicBlackLevel`, `neutralColorPoint`, `noiseProfile`) automatically to emit spec-compliant DNGs. ([Android Camera2 Docs](https://developer.android.com/reference/android/hardware/camera2/package-summary)) |
 | **EXIF / MediaStore** | `androidx.exifinterface:exifinterface` | `1.3.7` | High | Reliable EXIF tagging for JPEGs and proper `MediaStore.Images.Media` scoped-storage writes on Android 16. |
@@ -47,7 +47,7 @@
    - `CapturePipeline`: Configures output surfaces (`SurfaceView` preview, `ImageReader(JPEG)`, `ImageReader(RAW_SENSOR)`), dispatches single, RAW+JPEG, and burst requests.
    - `DngWriter` & `JpegWriter`: Pairs `Image` buffers with their matching `TotalCaptureResult` by `SENSOR_TIMESTAMP` and writes to `MediaStore`.
 3. `:night-processor` *(V2 only, NDK C++20)* — JNI bridge + native Bayer align-and-merge engine, outputting a denoised 16-bit Bayer buffer back to `DngCreator` (or a tone-mapped JPEG).
-4. `:probe` *(Phase 0 only)* — Standalone diagnostic screen/app to test all open questions on SM-M556B.
+4. The historical `:probe` module is dropped per constraints; validation uses only supported public IDs and recorded profile evidence.
 
 ### Threading Model
 - **Main Thread (UI):** Compose rendering, user input, `SurfaceView` lifecycle. Never touches `Image` buffers or disk I/O.
@@ -91,7 +91,7 @@
   - Exposure Compensation (`-2.0` to `+2.0 EV` in `1/6 EV` steps, `-12..+12`).
   - White Balance (Auto + presets + manual Kelvin/RGB gains via `COLOR_CORRECTION_GAINS`).
 - **Tap-to-Focus & AE/AF Lock:** Metering regions (`maxRegions = [1, 0, 1]` on ID 0).
-- **Lens Switching (Proven IDs Only):** Initially `0` (Main) and `1` (Front); dynamically add `20` (Ultrawide) / `37` (50MP) / `51` (Macro) **only if Phase 0 proves they open**.
+- **Lens Switching:** Public IDs `0` (Main) and `1` (Front) only. Hidden IDs are dropped per constraints.
 - **Minimal HUD:** Live exposure readout (ISO/shutter), 3x3 grid, level indicator, quick-view last photo.
 
 ### Tier 2: V2 (Quality & Computational Photography — ~3–5 Weeks)
@@ -99,36 +99,42 @@
 - **Zero-Shutter-Lag (ZSL) Ring Buffer:** Keep last 3–4 RAW frames in memory for instant daytime capture.
 - **Live Luma Histogram & Focus Peaking:** Lightweight YUV/GLES shader on preview.
 - **Exposure Bracketing (AEB):** 3-frame (`-2, 0, +2 EV`) RAW burst for external HDR merging (e.g., Lightroom/Darktable).
-- **50MP Mode (Conditional):** Enabled *only* if Phase 0 proves ID `37` opens and produces real remosaic detail.
+- **50 MP / ID 37 mode:** Dropped per constraints; do not implement or claim.
 
 ### Tier 3: V3 (Nice-to-Have / Polish)
 - **Custom Local Tone Mapping (HDR+ style):** Exposure fusion / Laplacian pyramid in C++ for night JPEGs directly on-device.
 - **Pro Presets:** Save/load custom manual profiles (e.g., "Astro 6s ISO 800", "Street 1/500s").
 - **Thermal & Battery Guard:** Monitor `PowerManager.getCurrentThermalStatus()` and throttle burst count if thermal status $\ge$ `THERMAL_STATUS_MODERATE`.
-- **CameraX Extensions Night/HDR Toggle:** Included *only* if Phase 0 proves Samsung's Extensions vendor library delivers superior results.
+- **CameraX Extensions Night/HDR Toggle:** Dropped per constraints; not part of the supported capture path.
 
 ---
 
 ## 5. Phase Plan & Phase 0 Decision Tree
 
-### Phase 0: Capability Probe App (2–3 Days — Mandatory First Step)
-Build a minimal single-Activity Kotlin app (`:probe`) with a scrollable `TextView` / "Export Log" button that runs 6 automated tests on your SM-M556B and prints PASS/FAIL + exact exception/metrics:
-1. **Hidden ID Probe:** Loop `["0", "1", "20", "24", "37", "38", "51"]`. For each, call `getCameraCharacteristics(id)` and `openCamera(id, ...)`. Log whether it opens, creates a preview session, and captures 1 JPEG + 1 RAW frame.
-2. **ID 37 50MP Probe:** If ID `37` opens, configure `ImageReader(8160, 6120, JPEG)` and `ImageReader(8160, 6144, RAW_SENSOR)` with `SENSOR_PIXEL_MODE_MAXIMUM_RESOLUTION`. Save both and inspect 100% crop vs ID `0` upscaled 2x.
-3. **OIS Empirical Probe:** Capture 5 handheld shots at `1/4s` (`250ms`) on ID `0` in Camera2 vs Samsung Stock Pro Mode at `1/4s`. Compare motion blur visually to confirm whether hardware OIS runs automatically.
-4. **Vendor Session Key Probe:** Construct `CaptureRequest.Key("org.codeaurora.qcamera3.sessionParameters.enableMFNR", Int::class.java)` and pass it in `SessionConfiguration.setSessionParameters()`. Log whether the session configures without error and compare low-light JPEG noise with `enableMFNR = 1` vs `0`.
-5. **CameraX Extensions Probe:** Query `ExtensionsManager.isExtensionAvailable(cameraSelector, ExtensionMode.NIGHT)` and `ExtensionMode.HDR` on ID `0`.
-6. **Ultra HDR (`JPEG_R`) Probe:** Attempt to open a `JPEG_R` (`ImageFormat.JPEG_R`) `ImageReader` on ID `0` to confirm if `ro.camera.disableJpegR=true` blocks it.
+### Archived Phase 0 probe plan — dropped per constraints
 
-### Decision Tree (Driven by Phase 0 Results)
-- **If ID `37` opens AND 100% crops beat 2x-upscaled ID `0`:** Add a "50MP Daylight" mode in V2 (cap burst size to 1 frame; warn user max exposure is `0.25s`).
-  - **Else:** Drop ID `37` completely; stay on 12.5MP binned ID `0` for all modes.
-- **If ID `20` (Ultrawide) or `24` (Logical) opens:** Add `0.5x` Ultrawide button to the lens switcher in MVP (respecting ID `20`'s fixed focus, `BGGR` Bayer, black level `65`, max exposure `0.33s`).
-  - **Else:** Restrict lens switcher to `1x` (ID `0`) and `Front` (ID `1`). Do **not** waste time on package-name spoofing (blocked by preinstalled `com.samsung.android.scan3d` without root).
-- **If OIS is confirmed active in Camera2:** Set handheld Night Mode per-frame exposure ceiling to `1/8s–1/4s` (`125–250 ms`).
-  - **Else (OIS inactive):** Cap handheld Night Mode per-frame exposure to `1/20s–1/15s` (`50–66 ms`) and rely on more frames (8–10) + alignment.
-- **If `enableMFNR` works AND reduces JPEG noise:** Enable it for standard Auto JPEG mode (keep OFF for RAW bursts).
-  - **Else:** Ignore vendor session keys; rely on our own RAW pipeline.
+The legacy probe plan below is retained only as history. Do not implement or run
+it: the supported surface is public Camera2 IDs `0` and `1`, 12.5 MP maximum,
+and 4K30 maximum. Hidden-ID enumeration, ID 37 / 50 MP, vendor `enableMFNR`,
+CameraX extensions, and `JPEG_R` probes are **dropped per constraints**. The
+observed public-camera profile and factual capability tables remain in
+`camera_profile_M55.md`.
+
+- The old hidden-ID open/capture loop (including IDs `20`, `24`, `37`, `38`,
+  and `51`) is dropped per constraints; use only IDs `0` and `1`.
+- The old ID 37 50 MP `ImageReader` and maximum-resolution path is dropped per
+  constraints; do not configure or claim a 50 MP mode.
+- The OIS empirical test remains a manual validation question only; it does not
+  authorize changing exposure policy based on assumption.
+- The vendor session-key, CameraX extension, and Ultra HDR (`JPEG_R`) probes
+  are dropped per constraints.
+
+### Decision tree — superseded
+
+- Hidden-camera and 50 MP branches are dropped per constraints. Keep capture
+  sizes at or below the public 12.5 MP profiles in `camera_profile_M55.md`.
+- The switcher is restricted to public ID `0` (rear) and ID `1` (front).
+- No vendor session-key or unsupported extension path is enabled.
 
 ### Subsequent Phases
 - **Phase 1 (MVP):** Camera2 core, preview, JPEG + DNG capture, full manual controls, lens switcher for proven IDs.
@@ -171,7 +177,7 @@ Based on Hasinoff et al., *"Burst Photography for High Dynamic Range and Low-Lig
 
 | Risk / Unknown | Severity | Mitigation |
 |---|---|---|
-| **Hidden IDs (`20`, `24`, `37`, `51`) blocked by Samsung CameraService** | High | Test in Phase 0. Design MVP around public IDs `0` and `1` so the app is 100% useful even if hidden IDs fail. |
+| Hidden camera IDs outside the public pair | Out of scope | Enumeration and opening are dropped per constraints; use only public IDs `0` and `1`. |
 | **OIS disabled in Camera2** | Medium | Test empirically in Phase 0. If off, lower handheld shutter ceiling to `1/15s` and rely on burst merging. |
 | **`ro.camera.disableJpegR=true` blocks Ultra HDR** | Low | Do not depend on `JPEG_R`; use standard 8-bit JPEG + 10-bit/16-bit DNG. |
 | **JDM ODM (`com.hq.metadata`) Camera2 quirks** | Medium | M55 is a JDM device (`com.sec.feature.jdm_sensoralgo`). Test `CONTROL_AE_MODE_OFF` + `RAW_SENSOR` + `DngCreator` color matrices carefully in Phase 0/MVP for tint or black-level drift. |
@@ -186,7 +192,7 @@ Compare **Custom App (MVP & V2)** vs. **Samsung Stock Camera** vs. **GCam 9.4.10
 
 | Scene | Lighting | Settings / Mode | What to Inspect (100% Crop & Histogram) |
 |---|---|---|---|
-| **1. Daylight High-Detail** (brick wall, tree foliage, text sign) | Bright sun | Auto + RAW+JPEG (and 50MP if ID 37 works) | Fine texture, oversharpening halos (Samsung tends to oversharpen), DNG color accuracy in Lightroom/Snapseed. |
+| **1. Daylight High-Detail** (brick wall, tree foliage, text sign) | Bright sun | Auto + RAW+JPEG, public IDs 0/1, within 12.5 MP; prior ID 37 / 50 MP branch dropped per constraints | Fine texture, oversharpening halos (Samsung tends to oversharpen), DNG color accuracy in Lightroom/Snapseed. |
 | **2. High-Contrast Backlit** (window interior / sunset) | High DR | Auto + `-1.0 EV` RAW | Highlight clipping, shadow recovery latitude in DNG vs Stock/GCam HDR. |
 | **3. Handheld Low-Light** (dim street / indoor lamp) | ~5–20 lux | Custom Night Burst (6–8 frames) vs Stock Night vs GCam Night Sight | Shadow noise, chroma blotching, motion blur (OIS check), ghosting on moving cars/people. |
 | **4. Long Exposure Tripod** (night sky / static street) | < 1 lux | Manual `4s–6s`, ISO `400–800`, RAW | Hot pixels, amp glow, black-level uniformity (`64`), focus infinity accuracy. |

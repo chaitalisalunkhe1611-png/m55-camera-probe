@@ -25,9 +25,9 @@ internal object AudioSourcePolicy {
         else -> MediaRecorder.AudioSource.CAMCORDER
     }
 
-    /** True when the advertised property value actually claims support. */
+    /** CDD §5.11 [C-2-1]: only the literal advertised value "true" enables UNPROCESSED. */
     fun unprocessedSupported(unprocessedProperty: String?): Boolean =
-        unprocessedProperty != null && unprocessedProperty.isNotBlank()
+        unprocessedProperty.equals("true", ignoreCase = true)
 }
 
 /**

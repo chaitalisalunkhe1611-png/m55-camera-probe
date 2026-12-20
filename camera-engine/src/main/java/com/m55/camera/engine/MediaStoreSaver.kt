@@ -109,7 +109,7 @@ internal object MediaStoreSaver {
                     })
                 }
                 CaptureMode.NIGHT -> batch.night(base, shot, frames)
-                CaptureMode.PORTRAIT -> batch.portrait(base, shot.portrait, checkNotNull(frames.single().jpeg))
+                CaptureMode.PORTRAIT -> batch.portrait(base, shot, shot.portrait, checkNotNull(frames.single().jpeg))
                 else -> error("Unexpected still mode")
             }
             batch.publish()
@@ -200,7 +200,7 @@ internal object MediaStoreSaver {
         }
     }
 
-    private fun PendingMedia.portrait(base: String, settings: PortraitSettings, source: ByteBuffer): SavedShot {
+    private fun PendingMedia.portrait(base: String, shot: StillCapture, settings: PortraitSettings, source: ByteBuffer): SavedShot {
         val result = runCatching {
             PortraitCapture.render(source, settings.aperture) { elapsed -> shot.nativePortraitMs = elapsed }
         }

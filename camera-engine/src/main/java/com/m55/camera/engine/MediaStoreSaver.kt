@@ -220,7 +220,7 @@ internal object MediaStoreSaver {
             FloatArray(9) { i -> cst.getElement(i % 3, i / 3).toFloat() }
         }
         val wb = renderWb(result)
-        return ColorPipeline.matrix(transform, redGain = wb[0], blueGain = wb[3]) ?: FloatArray(0)
+        return ColorPipeline.matrix(transform, redGain = wb[0], greenGain = wb[1], blueGain = wb[3]) ?: FloatArray(0)
     }
 
     /** Remaining-correction shading gains + (cols, rows); empty pair when the map is absent or out of contract. */

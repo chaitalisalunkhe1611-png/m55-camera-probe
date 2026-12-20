@@ -166,4 +166,57 @@ inline void suppressHotPixels(uint16_t* raw, int w, int h) {
         }
     });
 }
+
+// ---------------------------------------------------------------------
+// Clip-aware highlight chroma protection (docs/research-pass-4.md §1.3).
+// A Bayer channel at the sensor white level carries no chroma; demosaic +
+// white balance + colour matrix otherwise paint it magenta or green. The
+// roll-off replaces a clipped channel with the level implied by the
+// surviving channels (chroma roll-off — honest label: NOT radiance
+// reconstruction) with a soft knee over the top 6% of the range. Real
+// saturated colours below the knee are never touched.
+// ---------------------------------------------------------------------
+
+struct ClipStrength {
+    float r = 0.f, g = 0.f, b = 0.f;
+};
+
+// Soft clip strength of one RAW site: 0 below the knee (white − 6% of
+// range), 1 at/above white, linear in between.
+inline float clipStrengthOf(uint16_t site, int blackLevel, int whiteLevel) {
+    const float range = float(std::max(1, whiteLevel - blackLevel));
+    const float knee = float(whiteLevel) - 0.06f * range;
+    const float v = float(site);
+    if (v <= knee) return 0.f;
+    const float top = float(whiteLevel);
+    if (v >= top) return 1.f;
+    return (v - knee) / std::max(1.f, top - knee);
+}
+
+// GBRG quad at (x, y): R at (x, y+1), G at (x, y) + (x+1, y+1), B at (x+1, y).
+inline ClipStrength quadClipStrength(const uint16_t* raw, int w, int x, int y,
+                                     int blackLevel, int whiteLevel) {
+    ClipStrength s;
+    s.r = clipStrengthOf(raw[(y + 1) * w + x], blackLevel, whiteLevel);
+    s.g = 0.5f * (clipStrengthOf(raw[y * w + x], blackLevel, whiteLevel) +
+                  clipStrengthOf(raw[(y + 1) * w + x + 1], blackLevel, whiteLevel));
+    s.b = clipStrengthOf(raw[y * w + x + 1], blackLevel, whiteLevel);
+    return s;
+}
+
+// Replace clipped channels with the level implied by the survivors.
+// r, g, b are white-balanced linear values (a neutral clip renders as
+// (1, 1, 1) here), called after white balance and before the colour
+// matrix — the all-clipped target is exact only in this space. s = 0
+// leaves the channel untouched.
+inline void highlightChromaRollOff(float& r, float& g, float& b, const ClipStrength& s) {
+    const float wr = 1.f - s.r, wg = 1.f - s.g, wb = 1.f - s.b;
+    const float wsum = wr + wg + wb;
+    if (wsum >= 2.999f) return;
+    if (wsum <= 1e-3f) { r = g = b = 1.f; return; }
+    const float neutral = (wr * r + wg * g + wb * b) / wsum;
+    r += (neutral - r) * s.r;
+    g += (neutral - g) * s.g;
+    b += (neutral - b) * s.b;
+}
 } // namespace m55

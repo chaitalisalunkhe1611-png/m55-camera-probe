@@ -8,12 +8,15 @@ import kotlin.math.abs
  * Per-shot [android.hardware.camera2.CaptureResult.COLOR_CORRECTION_GAINS] and
  * COLOR_CORRECTION_TRANSFORM are preferred (the HAL's own white balance and
  * colour correction into linear sRGB). Otherwise the static DNG forward
- * matrices are used: ForwardMatrix1 (D65) when the scene is daylight-balanced
- * (blueGain >= redGain), ForwardMatrix2 (Std-A) for tungsten. DNG forward
- * matrices map white-balanced sensor RGB to XYZ D50 (the DNG profile
- * connection space), so they compose with the standard ICC XYZ-D50 to linear
- * sRGB matrix below. With neither available the renderer stays in sensor RGB
- * and logs the limitation instead of inventing a matrix.
+ * matrices are blended smoothly: ForwardMatrix1 (D65) for daylight-like gain
+ * ratios and ForwardMatrix2 (Std-A) for tungsten-like ratios, interpolated in
+ * mired space from the illuminant implied by the gains (Camera2
+ * COLOR_CORRECTION_GAINS are multipliers, so a tungsten shot carries
+ * low-red / high-blue gains). DNG forward matrices map white-balanced sensor
+ * RGB to XYZ D50 (the DNG profile connection space), so they compose with the
+ * standard ICC XYZ-D50 to linear sRGB matrix below. With neither available the
+ * renderer stays in sensor RGB and logs the limitation instead of inventing a
+ * matrix.
  *
  * Pure Kotlin on purpose: the camera glue adapts camera2 types, this object is
  * host-unit-tested.
@@ -45,6 +48,10 @@ internal object ColorPipeline {
     private const val MIN_ENTRY = -4f
     private const val MAX_ENTRY = 8f
 
+    /** DNG reference illuminants in mired (1e6/K): D65 = 6504 K, Std-A = 2856 K. */
+    const val MIRED_D65 = 153.75f
+    const val MIRED_STD_A = 350.14f
+
     /**
      * White-balance gains [red, greenEven, greenOdd, blue], clamped to a sane
      * envelope and with the green pair averaged to one shared green multiplier.
@@ -64,20 +71,73 @@ internal object ColorPipeline {
 
     /**
      * Compose the render matrix into linear sRGB. Preference order: valid
-     * per-shot transform, then the illuminant-matched static forward matrix,
-     * then null (caller renders without a colour matrix and says so).
+     * per-shot transform, then the smooth dual-illuminant blend of the static
+     * forward matrices (mired-space interpolation, docs/research-pass-4.md
+     * §1.2), then null (caller renders without a colour matrix and says so).
      */
     fun matrix(
         perShotTransform: FloatArray?,
         forwardD65: FloatArray? = M55_FORWARD_D65,
         forwardStdA: FloatArray? = M55_FORWARD_STD_A,
         redGain: Float,
+        greenGain: Float = 1f,
         blueGain: Float,
     ): FloatArray? {
         if (usable(perShotTransform)) return perShotTransform!!.copyOf()
-        val forward = if (blueGain >= redGain) forwardD65 else forwardStdA
-        if (!usable(forward)) return null
-        return multiply(XYZ_D50_TO_LINEAR_SRGB, forward!!)
+        val forward = blendForward(forwardD65, forwardStdA, illuminantT(redGain, greenGain, blueGain))
+            ?: return null
+        return multiply(XYZ_D50_TO_LINEAR_SRGB, forward)
+    }
+
+    /**
+     * Convex blend of the two static forward matrices. t = 0 is D65 (matrix 1),
+     * t = 1 is Std-A (matrix 2). A single valid matrix is returned unchanged.
+     */
+    fun blendForward(forwardD65: FloatArray?, forwardStdA: FloatArray?, t: Float): FloatArray? {
+        val a = forwardD65?.takeIf { usable(it) }
+        val b = forwardStdA?.takeIf { usable(it) }
+        if (a == null && b == null) return null
+        if (b == null) return a!!.copyOf()
+        if (a == null) return b!!.copyOf()
+        val w = if (t.isFinite()) t.coerceIn(0f, 1f) else 0f
+        return FloatArray(9) { i -> a[i] + (b[i] - a[i]) * w }
+    }
+
+    /**
+     * Interpolation weight in mired space: 0 = D65 daylight, 1 = Std-A
+     * tungsten. The scene illuminant is estimated from the white-balance gains
+     * (sensor illuminant is proportional to the reciprocal gains) through the
+     * D65 forward matrix — a documented circularity approximation — then
+     * McCamy (1992) for CCT. The final clamp keeps off-locus estimates from
+     * extrapolating past the calibrated illuminants.
+     */
+    fun illuminantT(redGain: Float, greenGain: Float, blueGain: Float): Float {
+        val mired = estimateMired(redGain, greenGain, blueGain)
+        return ((mired - MIRED_D65) / (MIRED_STD_A - MIRED_D65)).coerceIn(0f, 1f)
+    }
+
+    /** McCamy (1992) CCT through the gain-implied illuminant chromaticity; mired = 1e6/K. */
+    fun estimateMired(redGain: Float, greenGain: Float, blueGain: Float): Float {
+        val r = if (redGain.isFinite() && redGain > 0.01f) redGain else 1f
+        val g = if (greenGain.isFinite() && greenGain > 0.01f) greenGain else 1f
+        val b = if (blueGain.isFinite() && blueGain > 0.01f) blueGain else 1f
+        val ir = 1f / r
+        val ig = 1f / g
+        val ib = 1f / b
+        val f = M55_FORWARD_D65
+        val x = f[0] * ir + f[1] * ig + f[2] * ib
+        val y = f[3] * ir + f[4] * ig + f[5] * ib
+        val z = f[6] * ir + f[7] * ig + f[8] * ib
+        val s = x + y + z
+        if (!s.isFinite() || s <= 1e-6f) return 0.5f * (MIRED_D65 + MIRED_STD_A)
+        val xc = x / s
+        val yc = y / s
+        val denom = 0.1858f - yc
+        if (!denom.isFinite() || kotlin.math.abs(denom) < 0.005f) return 0.5f * (MIRED_D65 + MIRED_STD_A)
+        val n = (xc - 0.3320f) / denom
+        val cct = 449f * n * n * n + 3525f * n * n + 6823.3f * n + 5520.33f
+        if (!cct.isFinite() || cct <= 500f) return MIRED_STD_A
+        return (1_000_000f / cct).coerceIn(MIRED_D65, MIRED_STD_A)
     }
 
     /** True when a 3x3 row-major matrix is finite, in range and not degenerate. */

@@ -104,8 +104,18 @@ time, real-world shading-map correctness and DNG metadata round-trip.
 | `66b4648` | RGB guided-filter portrait matting + cat's-eye falloff + matte quality battery |
 | `7d47f59` | MHC demosaic primitive + demosaic/Wiener A/B benchmarks with measured verdicts |
 | `7c5bac9` | gated UNPROCESSED audio selector + dBFS metering + controller audit |
+| `6a09d09` | this report |
+| `b2e3082` | CI fixups: illuminantT zero anchored to the daylight reference; audio policy honours blank property values |
 
-**CI**: Actions run attached to PR #4 (run URL above this table in the PR checks).
+**CI**: [run 50585035522](https://github.com/chaitalisalunkhe1611-png/m55-camera-probe/actions/runs/50585035522)
+— `b2e3082`, all steps green (verify + native host tests, module JUnit +
+lint, arm64/16 KB/JNI APK checks). The first two runs caught two regressions
+that a no-JDK sandbox cannot see locally: the mired interpolant's zero point
+broke the Pass-1 pin `d50WhiteReachesNeutralSrgbThroughTheStaticChain`
+(fixed by calibrating `illuminantT` to the documented daylight reference —
+the pin's exact-value asserts are untouched), and the audio selector treated
+a blank property as supported (fixed to match `unprocessedSupported`).
+Both fixes are in `b2e3082` with the tests that pin them.
 
 ### Research A/B verdicts — shipped vs rejected, with numbers
 

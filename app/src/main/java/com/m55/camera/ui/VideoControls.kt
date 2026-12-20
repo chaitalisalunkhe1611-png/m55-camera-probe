@@ -74,6 +74,12 @@ fun VideoSettingsRow(state: CameraEngineState, vm: CameraViewModel, onEnableMic:
         HudToggleChip(if (video.microphone) "MIC ON" else "MUTED", video.microphone, {
             if (video.microphone) vm.microphone(false) else onEnableMic()
         }, activeColor = ProGreen, enabled = !state.busy)
+        if (video.microphone) {
+            // Preference only: AudioSourcePolicy still gates UNPROCESSED on the
+            // device advertising PROPERTY_SUPPORT_AUDIO_SOURCE_UNPROCESSED.
+            HudToggleChip(if (video.unprocessedAudio) "CLEAN MIC" else "STD MIC",
+                video.unprocessedAudio, vm::toggleUnprocessedAudio, enabled = !state.busy)
+        }
         if (state.capabilities?.hasTorch == true) {
             HudToggleChip("TORCH", video.torch, vm::toggleTorch, enabled = state.ready)
         }

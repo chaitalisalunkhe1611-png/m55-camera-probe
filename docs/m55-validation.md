@@ -91,3 +91,128 @@ sRGB matrix; a naive D65 sRGB matrix tints neutrals by ~0.2).
 Unverified on device (SM-M556B checklist above applies): absolute quality,
 processing latency, thermal behaviour of 6–8 frame merges, AEB fusion wall
 time, real-world shading-map correctness and DNG metadata round-trip.
+
+## Pass-4 Quality Hardening — Engineering Report (2026-12-19)
+
+**Branch**: `arena/7488194e-m55-camera-probe` (session branch; the requested name
+`arena/pass-4-quality` is not used — the session branch is fixed). Base `main`
+`516a651`. Commits, in order:
+
+| Commit | Content |
+|---|---|
+| `385ba08` | research doc §2 + mired CCT interpolation + clip-aware highlight roll-off + AEB alignment clip fix + MediaStore flags |
+| `66b4648` | RGB guided-filter portrait matting + cat's-eye falloff + matte quality battery |
+| `7d47f59` | MHC demosaic primitive + demosaic/Wiener A/B benchmarks with measured verdicts |
+| `7c5bac9` | gated UNPROCESSED audio selector + dBFS metering + controller audit |
+| `6a09d09` | this report |
+| `b2e3082` | CI fixups: illuminantT zero anchored to the daylight reference; audio policy honours blank property values |
+
+**CI**: [run 50585035522](https://github.com/chaitalisalunkhe1611-png/m55-camera-probe/actions/runs/50585035522)
+— `b2e3082`, all steps green (verify + native host tests, module JUnit +
+lint, arm64/16 KB/JNI APK checks). The first two runs caught two regressions
+that a no-JDK sandbox cannot see locally: the mired interpolant's zero point
+broke the Pass-1 pin `d50WhiteReachesNeutralSrgbThroughTheStaticChain`
+(fixed by calibrating `illuminantT` to the documented daylight reference —
+the pin's exact-value asserts are untouched), and the audio selector treated
+a blank property as supported (fixed to match `unprocessedSupported`).
+Both fixes are in `b2e3082` with the tests that pin them.
+
+### Research A/B verdicts — shipped vs rejected, with numbers
+
+1. **Portrait matte refinement — SHIPPED.** RGB guided filter (He et al. 2013,
+   3×3 covariance solve, quarter-res r=8, eps=1e-3) over ML Kit trimaps, against
+   the Pass-3 bilateral baseline on the equal-luma bleed scene (12.5 MP):
+   bleed-zone |I−bg| **17 984 vs 25 152** (0.715×, pin ≤0.85×); trimap-prior
+   bleed 23 456 → 17 984 (0.768×, pin ≤0.8×); A/B edge profile at d=0..3:
+   guided 83/74/66/58 vs bilateral 123/107/91/72 (guided snaps the edge; only
+   d=5..6 tail is slightly fatter). Hair comb IoU **0.976** / MAE **16.91**
+   (pins ≥0.9 / ≤24). Specular peak retained **255** (pin ≥235). Cat's-eye
+   falloff corner ratio **0.937** at f/1.4 (pin 0.90–0.98), **1.000** at f/8
+   (pin |k8/c8−1|<0.02), measured in the background corner — subject untouched.
+   Host kernel 106.3 → 198.9 ms (this is host x86-64 timing, not phone timing).
+2. **MHC full-res demosaic — PRIMITIVE LANDED, SHIP DEFERRED TO A HYBRID.**
+   `demosaicMhc5x5` implements the exact Malvar/He/Cutler ICASSP 2004 kernels
+   (α=1/2, β=5/8, γ=3/4; unity gain hand-verified). A/B vs the shipped half-res
+   `demosaicQuad` (MHC at the exact site; quad against its 2×2 ground-truth
+   average): slanted neutral edge **54.95 vs 63.24 dB** (quad wins; false
+   colour 0.0037 vs 0.0002), fine near-Nyquist texture **40.45 vs 24.78 dB**
+   (MHC +15.7), saturated red→blue edge **55.40 vs 44.86 dB** (MHC +10.5).
+   Exact blocker for shipping pure MHC: the 8.3 dB neutral-edge regression vs
+   the edge-directed quad. Verified ship path: edge-directed green (quad's)
+   + MHC colour-difference reconstruction, driven by the strip-safe per-site
+   primitive (5-row RAW window, mirrored CFA-phase borders, no full-res float
+   plane). Pinned by `tests/night_test.cpp` (3 scenes).
+3. **2D DFT pairwise Wiener merge — REJECTED AS MEASURED.** Hasinoff'16
+   semantics (ref+alt pair, 32×32 tiles, per-bin noise-var fall-back at 4σ²)
+   vs the Pass-3 spatial merge (Tukey ρ² gate, same noise model), σ=3/959:
+   flat **51.85 vs 51.56 dB**, high-contrast edge **52.21 vs 51.57**, fine
+   texture **52.14 vs 51.52**, moving ghost **51.56 vs 49.68**; runtime
+   **0 vs ~20 ms** per tile. The spatial merge wins all four scenes; the ghost
+   deficit is structural (motion spreads across all bins). The Pass-3 merge
+   stays. Caveat recorded: the prototype uses a box-windowed DFT (leakage); a
+   windowed FFT would close part of the 0.3–0.6 dB gap but not the ghost gap.
+4. **Audio source — SHIPPED (capability-gated).** CDD 5.11: UNPROCESSED only
+   when `AudioManager.PROPERTY_SUPPORT_AUDIO_SOURCE_UNPROCESSED` is non-null,
+   camcorder path otherwise; per-sample-true RMS is not achievable through
+   MediaRecorder, so the meter is exact peak dBFS over the ~50 ms
+   `maxAmplitude` window plus an 8-tick windowed RMS (documented limitation).
+
+### Pass-3 audit verdicts
+
+- **Hard-switch line was inverted** (original code multiplied the
+  white-balanced result by `transform = WB⁻¹·CCM·WB`, undoing WB at the
+  switch; the mired-continuous identity keeps it). Fixed as a defect, not
+  restored; Option B (CCT-scaled matrix-element blend) is **not viable** —
+  at CCT = 6578 K it cancels WB to identity and drops the sRGB primaries
+  (test pins: 229/95/43 → 252/252/253 at D65).
+- **AEB Block-F ghost root cause found and fixed**: extrapolated under-frame
+  norms were compared against per-frame whites (26× scale error) → false
+  motion masks → glitch bands at the zero-mean stripe. The clip clamp
+  (`min(norm, refWhites)` with ≤8 % silhouette regression) removes the defect
+  (Block-F smoke 112 → 0.0). Related (documented, not shipped): OOB mired
+  estimates can drift millions of mired beyond the guard — fixed by clamping
+  the estimate to the per-frame reference-white range.
+- Controller race/lifecycle audit (PHOTO→NIGHT→AEB→PORTRAIT→VIDEO→PRO
+  VIDEO→FRONT, both lenses): no races found. Every UI action re-checks state
+  on the camera queue; stale callbacks are identity-checked (session targets,
+  device, focus sequence counter, recorder instance); teardown is symmetric
+  (retire→drain→onClosed→finishRecorder; recorderFailed drops unpublishable
+  files). No helper extraction needed.
+
+### Host metrics vs device results — strict separation
+
+Everything above is **host x86-64, `-O3`, synthetic 12.5 MP scenes**. These are
+NOT SM-M556B results. Unverified until the physical checklist runs: on-device
+frame-rate/drop-rate for the MHC and guided paths, real 50 MP capture (the
+NOTICE-honoring half-res display path), WB bracketed vs single-shot
+micro-check, audio UNPROCESSED property value on SM-M556B.
+
+### JUnit
+
+36 tests across 6 classes: CaptureMetadataTest 9, ColorPipelineTest 10 (mired
+interpolation pins included), FramePairerTest 6, MediaPolicyTest 6 (meter
+elapsed/peak pins unchanged; rms column added and pinned), AudioPolicyTest 4,
+CaptureMemoryLaneTest 1. All run in the module-level Gradle build; the no-JDK
+sandbox means they execute in CI, not locally.
+
+### Prioritized physical test checklist (SM-M556B, both lenses)
+
+1. **Priority 1 — portrait matting**: human subject with backlit hair +
+   glasses against a wall at equal luma; compare hair edges/glasses rims vs
+   the build before this branch (halo/bleed), confirm no bleed at f/1.4;
+   check the cat's-eye falloff is visible in background highlights only.
+2. **Priority 1 — highlight roll-off**: mixed warm+cool highlights (tungsten
+   lamp + sky); verify clipped highlights stay neutral-white with no pink/
+   cyan fringe at the clip boundary.
+3. **Priority 2 — AEB stability**: dusk street scene, 3-frame AEB; zero-mean
+   silk stripe scene (the stress test); moving subject = no ghost bands.
+4. **Priority 2 — demosaic A/B on device**: fine texture + saturated edges at
+   12.5 MP; pixel-peep zipper/false-colour with the MHC hybrid plan in mind.
+5. **Priority 3 — audio**: record Pro Video with CLEAN MIC; check logcat for
+   the chosen source + whether the UNPROCESSED property exists on SM-M556B;
+   verify the meter peaks track a loud sound and decay over ~1 s.
+6. **Priority 3 — mode-transition soak**: PHOTO→NIGHT→AEB→PORTRAIT→VIDEO→PRO
+   VIDEO→FRONT loop under thermal load; no frozen preview, no stuck shutter,
+   no orphaned files.
+7. **Priority 4 — long-exposure and thermal**: 30 s night exposure + 4K60
+   heat soak; the thermal guard should stop recording before corruption.

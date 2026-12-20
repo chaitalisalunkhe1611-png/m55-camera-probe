@@ -105,6 +105,7 @@ class CameraViewModel(appContext: Context, private val shutterFeedback: () -> Un
     fun toggleTorch() = controller.toggleTorch()
     fun cycleBitrate() = controller.cycleBitrate()
     fun microphone(enabled: Boolean, denied: Boolean = false) = controller.microphone(enabled, denied)
+    fun toggleUnprocessedAudio() = controller.toggleUnprocessedAudio()
     fun pauseOrResume() = controller.pauseOrResume()
     fun setAperture(f: Float) = controller.setAperture(f)
     fun toggleOriginal() = controller.toggleOriginal()

@@ -42,12 +42,14 @@ class MediaPolicyTest {
     @Test fun clockExcludesPausesAndMeterHasBoundedPeaks() {
         val clock = RecordingClock()
         clock.resume(100)
-        assertEquals(RecordingMeter(1, 0), clock.meter(1100, 32767))
+        // Elapsed/peak pins unchanged; the meter gained an rmsDbfs column
+        // (windowed RMS of maxAmplitude samples, docs/research-pass-4.md §2.4).
+        assertEquals(RecordingMeter(1, 0, 0), clock.meter(1100, 32767))
         clock.pause(1600)
-        assertEquals(RecordingMeter(1, -60), clock.meter(8000, 0))
+        assertEquals(RecordingMeter(1, -60, -3), clock.meter(8000, 0))
         clock.resume(8100)
-        assertEquals(RecordingMeter(2, -6), clock.meter(8600, 16384))
-        assertEquals(RecordingMeter(3, null), clock.meter(9600, null))
+        assertEquals(RecordingMeter(2, -6, -4), clock.meter(8600, 16384))
+        assertEquals(RecordingMeter(3, null, -4), clock.meter(9600, null))
     }
 
     @Test fun guardStopsUhdBeforeAllVideo() {

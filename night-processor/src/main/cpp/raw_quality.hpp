@@ -166,4 +166,108 @@ inline void suppressHotPixels(uint16_t* raw, int w, int h) {
         }
     });
 }
+
+// ---------------------------------------------------------------------
+// Clip-aware highlight chroma protection (docs/research-pass-4.md §1.3).
+// A Bayer channel at the sensor white level carries no chroma; demosaic +
+// white balance + colour matrix otherwise paint it magenta or green. The
+// roll-off replaces a clipped channel with the level implied by the
+// surviving channels (chroma roll-off — honest label: NOT radiance
+// reconstruction) with a soft knee over the top 6% of the range. Real
+// saturated colours below the knee are never touched.
+// ---------------------------------------------------------------------
+
+struct ClipStrength {
+    float r = 0.f, g = 0.f, b = 0.f;
+};
+
+// Soft clip strength of one RAW site: 0 below the knee (white − 6% of
+// range), 1 at/above white, linear in between.
+inline float clipStrengthOf(uint16_t site, int blackLevel, int whiteLevel) {
+    const float range = float(std::max(1, whiteLevel - blackLevel));
+    const float knee = float(whiteLevel) - 0.06f * range;
+    const float v = float(site);
+    if (v <= knee) return 0.f;
+    const float top = float(whiteLevel);
+    if (v >= top) return 1.f;
+    return (v - knee) / std::max(1.f, top - knee);
+}
+
+// GBRG quad at (x, y): R at (x, y+1), G at (x, y) + (x+1, y+1), B at (x+1, y).
+inline ClipStrength quadClipStrength(const uint16_t* raw, int w, int x, int y,
+                                     int blackLevel, int whiteLevel) {
+    ClipStrength s;
+    s.r = clipStrengthOf(raw[(y + 1) * w + x], blackLevel, whiteLevel);
+    s.g = 0.5f * (clipStrengthOf(raw[y * w + x], blackLevel, whiteLevel) +
+                  clipStrengthOf(raw[(y + 1) * w + x + 1], blackLevel, whiteLevel));
+    s.b = clipStrengthOf(raw[y * w + x + 1], blackLevel, whiteLevel);
+    return s;
+}
+
+// Replace clipped channels with the level implied by the survivors.
+// r, g, b are white-balanced linear values (a neutral clip renders as
+// (1, 1, 1) here), called after white balance and before the colour
+// matrix — the all-clipped target is exact only in this space. s = 0
+// leaves the channel untouched.
+inline void highlightChromaRollOff(float& r, float& g, float& b, const ClipStrength& s) {
+    const float wr = 1.f - s.r, wg = 1.f - s.g, wb = 1.f - s.b;
+    const float wsum = wr + wg + wb;
+    if (wsum >= 2.999f) return;
+    if (wsum <= 1e-3f) { r = g = b = 1.f; return; }
+    const float neutral = (wr * r + wg * g + wb * b) / wsum;
+    r += (neutral - r) * s.r;
+    g += (neutral - g) * s.g;
+    b += (neutral - b) * s.b;
+}
+
+// ---------------------------------------------------------------------
+// Malvar-He-Cutler (ICASSP 2004) 5x5 gradient-corrected linear demosaic,
+// exact published constants (alpha = 1/2, beta = 5/8, gamma = 3/4) in the
+// paper's closed form. GBRG phase: G at (even, even) and (odd, odd), B at
+// (even, odd), R at (odd, even). Per-site entry point: a strip/tile driver
+// only needs a 5-row sliding window of RAW — no full-res float plane.
+// ---------------------------------------------------------------------
+inline void demosaicMhc5x5(const uint16_t* raw, int w, int h, int x, int y,
+                           int black, float inv, float& r, float& g, float& b) {
+    auto sample = [&](int xx, int yy) {
+        if (xx < 0) xx = -xx;
+        if (yy < 0) yy = -yy;
+        if (xx >= w) xx = 2 * w - 2 - xx;
+        if (yy >= h) yy = 2 * h - 2 - yy;
+        return float(raw[yy * w + xx]) - float(black);
+    };
+    // Native channel at this site per GBRG parity.
+    const int phase = (y & 1) * 2 + (x & 1); // 0=G 1=B 2=R 3=G
+    // MHC cross kernel (G at R/B sites): G = bilinear(G at +-1 axis)
+    //   + 1/2 * (native - mean(native at +-2 axis)).
+    // MHC checker kernel (opposite colour at R/B sites): 2/8 diag + 6/8
+    //   centre - 1.5/8 axis-2 (published gamma = 3/4).
+    // MHC red-row/red-col kernel (R/B at G sites): 4/8 native +-1 axis +
+    //   5/8 centre G + 0.5/8 G at +-2 (interpolation axis) - 1/8 G at +-2
+    //   (native axis) - 1/8 G at the 4 diagonals (published beta = 5/8).
+    const float gAx = sample(x, y-1) + sample(x, y+1) + sample(x-1, y) + sample(x+1, y);
+    const float gDiag = sample(x-1, y-1) + sample(x+1, y-1) + sample(x-1, y+1) + sample(x+1, y+1);
+    const float nAxis2 = sample(x, y-2) + sample(x, y+2) + sample(x-2, y) + sample(x+2, y);
+    const float c = sample(x, y);
+    auto crossG = [&]() { return (0.25f*gAx + 0.5f*(c - 0.25f*nAxis2)) * inv; };
+    if (phase == 2) { // R native
+        r = c * inv;
+        g = crossG();
+        b = (0.25f*gDiag + 0.75f*(c - 0.25f*nAxis2)) * inv;
+    } else if (phase == 1) { // B native
+        b = c * inv;
+        g = crossG();
+        r = (0.25f*gDiag + 0.75f*(c - 0.25f*nAxis2)) * inv;
+    } else { // G native: R and B neighbours sit on opposite axes
+        g = c * inv;
+        const float rAx = sample(x, y-1) + sample(x, y+1);   // R column
+        const float bAx = sample(x-1, y) + sample(x+1, y);   // B row
+        const float rAxis2 = sample(x, y-2) + sample(x, y+2);   // interpolation axis
+        const float bAxis2 = sample(x-2, y) + sample(x+2, y);
+        const float bAxis2b = sample(x, y-2) + sample(x, y+2);
+        const float rAxis2b = sample(x-2, y) + sample(x+2, y);
+        r = (0.5f*rAx + 0.625f*c + 0.0625f*rAxis2 - 0.125f*rAxis2b - 0.125f*gDiag) * inv;
+        b = (0.5f*bAx + 0.625f*c + 0.0625f*bAxis2 - 0.125f*bAxis2b - 0.125f*gDiag) * inv;
+    }
+}
 } // namespace m55

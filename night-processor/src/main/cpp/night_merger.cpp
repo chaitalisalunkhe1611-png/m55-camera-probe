@@ -495,6 +495,29 @@ void upsampleFloatBilinear(const float* src, int sw, int sh, float* dst, int dw,
     m55::parallel(worker);
 }
 
+// Clip strengths per channel, examining exactly the Bayer sites demosaicQuad
+// reads (GBRG quad at the even coordinate (px, py); mirror at the border).
+// clipPlane carries per-site soft strengths 0..255 from multi-frame fusion
+// (a site is only untrustworthy when every frame's sample was clipped);
+// null means detect from the merged raw directly (docs/research-pass-4.md §1.3).
+m55::ClipStrength clipStrengthsAt(const uint16_t* raw, const uint8_t* clipPlane,
+                                  int w, int h, int px, int py,
+                                  int blackLevel, int whiteLevel) {
+    auto mirror = [](int v, int n) { return v < 0 ? -v : (v >= n ? 2 * n - 2 - v : v); };
+    auto siteS = [&](int sx, int sy) {
+        const int mx = mirror(sx, w);
+        const int my = mirror(sy, h);
+        return clipPlane != nullptr
+            ? clipPlane[static_cast<size_t>(my) * w + mx] * (1.0f / 255.0f)
+            : m55::clipStrengthOf(raw[static_cast<size_t>(my) * w + mx], blackLevel, whiteLevel);
+    };
+    m55::ClipStrength s;
+    s.r = siteS(px, py + 1);
+    s.g = 0.5f * (siteS(px, py) + siteS(px + 1, py + 1));
+    s.b = siteS(px + 1, py);
+    return s;
+}
+
 void renderPreviewLocalToneMap(
     const uint16_t* mergedRaw,
     int width,
@@ -506,6 +529,7 @@ void renderPreviewLocalToneMap(
     float bGain,
     const m55::ShadingField& shading,
     const m55::ColorMatrix& ccm,
+    const uint8_t* clipPlane,
     uint8_t* outRgba
 ) {
     const int pw = width / 2;
@@ -531,7 +555,10 @@ void renderPreviewLocalToneMap(
                     m55::demosaicQuad(mergedRaw, width, height, x, py*2, blackLevel, invRange, r, g, b);
                     m55::applyQuadShading(shading, x, py*2, r, g, b);
                     r*=rGain; g*=gGain; b*=bGain;
-                    m55::applyColor(ccm, r, g, b);
+                    m55::highlightChromaRollOff(r, g, b,
+                                 clipStrengthsAt(mergedRaw, clipPlane, width, height, x, py * 2,
+                                                 blackLevel, whiteLevel));
+                m55::applyColor(ccm, r, g, b);
 
                     float lum = 0.2126f * r + 0.7152f * g + 0.0722f * b;
 
@@ -643,6 +670,9 @@ void renderPreviewLocalToneMap(
                 m55::demosaicQuad(mergedRaw, width, height, x, py*2, blackLevel, invRange, r, g, b);
                 m55::applyQuadShading(shading, x, py*2, r, g, b);
                 r*=rGain; g*=gGain; b*=bGain;
+                m55::highlightChromaRollOff(r, g, b,
+                                 clipStrengthsAt(mergedRaw, clipPlane, width, height, x, py * 2,
+                                                 blackLevel, whiteLevel));
                 m55::applyColor(ccm, r, g, b);
 
                 float lumLin = 0.2126f * r + 0.7152f * g + 0.0722f * b;
@@ -679,6 +709,7 @@ void renderPreviewGlobalFilmic(
     float bGain,
     const m55::ShadingField& shading,
     const m55::ColorMatrix& ccm,
+    const uint8_t* clipPlane,
     uint8_t* outRgba
 ) {
     const int pw = width / 2;
@@ -705,6 +736,9 @@ void renderPreviewGlobalFilmic(
                 m55::demosaicQuad(mergedRaw, width, height, x, py*2, blackLevel, invRange, r, g, b);
                 m55::applyQuadShading(shading, x, py*2, r, g, b);
                 r*=rGain; g*=gGain; b*=bGain;
+                m55::highlightChromaRollOff(r, g, b,
+                                 clipStrengthsAt(mergedRaw, clipPlane, width, height, x, py * 2,
+                                                 blackLevel, whiteLevel));
                 m55::applyColor(ccm, r, g, b);
 
                 int ri = std::clamp(static_cast<int>(r * (kLutSize - 1)), 0, kLutSize - 1);
@@ -863,8 +897,13 @@ bool fuseBracket(
             uint16_t* dstRow = norm.data() + static_cast<size_t>(y) * w;
             for (int x = 0; x < w; ++x) {
                 const int channel = (y % 2) * 2 + x % 2;
+                // A clipped sample is only a lower bound on its radiance, so
+                // the exposure-normalized value must not exceed the reference
+                // clip ceiling: otherwise the alignment matches a flat clipped
+                // block against background (SAD 2877 vs 767 per sample) and
+                // ghosts it into the fused output.
                 const float v = (float(srcRow[x]) - blacks[f][channel]) * invScale + float(refBlack);
-                dstRow[x] = uint16_t(std::clamp(v, 0.f, 65535.f));
+                dstRow[x] = uint16_t(std::clamp(v, 0.f, float(whites[kRef])));
             }
         }
         Pyramid altPyr = buildPyramid(norm.data(), w, h, refBlack);
@@ -873,6 +912,8 @@ bool fuseBracket(
 
     const float fallbackVar = std::max(25.f, noiseSigma * noiseSigma);
     const float eps = 1e-6f;
+    // Per-site soft clip strengths for the renderers (docs/research-pass-4.md §1.3).
+    std::vector<uint8_t> clipPlane(static_cast<size_t>(w) * h, 0);
 
     auto fusionWorker = [&](int tIdx) {
         const int tyStart = (tilesY * tIdx) / kNumThreads;
@@ -902,6 +943,7 @@ bool fuseBracket(
                 for (int y = y0; y < y1; ++y) {
                     const uint16_t* rRow = frames[kRef] + static_cast<size_t>(y) * w;
                     uint16_t* oRow = fusedRaw + static_cast<size_t>(y) * w;
+                    uint8_t* cRow = clipPlane.data() + static_cast<size_t>(y) * w;
                     for (int x = x0; x < x1; ++x) {
                         const int channel = (y % 2) * 2 + x % 2;
                         const float refRaw = float(rRow[x]);
@@ -921,6 +963,11 @@ bool fuseBracket(
                             ? m55::noiseVariance(refRaw, refBlackCh, refRange, noise[kRef] + channel * 2)
                             : fallbackVar;
                         varRef = std::max(varRef, eps);
+                        // Highlight clip strength: a site is only untrustworthy
+                        // when every usable frame's sample is at/past its own clip
+                        // knee, so a highlight rescued by the short frame keeps hue.
+                        float sMin = m55::clipStrengthOf(static_cast<uint16_t>(refRaw),
+                                                         int(refBlackCh), whiteLvl);
                         float sumW = wRefRaw / varRef;
                         float sumWv = wRefRaw / varRef * vRef;
 
@@ -932,6 +979,15 @@ bool fuseBracket(
                             const float altBlackCh = blacks[f][channel];
                             const float altRange = float(whites[f]) - altBlackCh;
                             const float vAlt = (altRaw - altBlackCh) / scale[f];
+                            {
+                                const uint16_t* base = frames[f] + static_cast<size_t>(y + oy[f]) * w + (x + ox[f]);
+                                float sAlt = 0.f;
+                                sAlt = std::max(sAlt, m55::clipStrengthOf(base[0], int(altBlackCh), whites[f]));
+                                sAlt = std::max(sAlt, m55::clipStrengthOf(base[2], int(altBlackCh), whites[f]));
+                                sAlt = std::max(sAlt, m55::clipStrengthOf(base[static_cast<size_t>(2) * w], int(altBlackCh), whites[f]));
+                                sAlt = std::max(sAlt, m55::clipStrengthOf(base[static_cast<size_t>(2) * w + 2], int(altBlackCh), whites[f]));
+                                sMin = std::min(sMin, sAlt);
+                            }
                             float varAlt = calibrated[f]
                                 ? m55::noiseVariance(altRaw, altBlackCh, altRange, noise[f] + channel * 2) / (scale[f] * scale[f])
                                 : fallbackVar / (scale[f] * scale[f]);
@@ -954,6 +1010,7 @@ bool fuseBracket(
                         float fused = (sumW > 1e-6f) ? sumWv / sumW : vRef;
                         long merged = long(fused + refBlackCh + 0.5f);
                         oRow[x] = uint16_t(std::clamp(merged, 0L, 65535L));
+                        cRow[x] = uint8_t(std::lround(std::clamp(sMin, 0.f, 1.f) * 255.f));
                     }
                 }
             }
@@ -964,11 +1021,11 @@ bool fuseBracket(
     if (useLocalToneMapping) {
         renderPreviewLocalToneMap(fusedRaw, w, h, refBlack, whiteLvl,
                                   params.rGain, params.gGain, params.bGain,
-                                  params.shading, params.ccm, outRgba);
+                                  params.shading, params.ccm, clipPlane.data(), outRgba);
     } else {
         renderPreviewGlobalFilmic(fusedRaw, w, h, refBlack, whiteLvl,
                                   params.rGain, params.gGain, params.bGain,
-                                  params.shading, params.ccm, outRgba);
+                                  params.shading, params.ccm, clipPlane.data(), outRgba);
     }
     return true;
 }
@@ -1254,12 +1311,12 @@ Java_com_m55_camera_night_NightBurstProcessor_nativeMergeAndFinish(
         if (useLocalToneMapping) {
             renderPreviewLocalToneMap(
                 outRaw, w, h, refBlack, whiteLvl,
-                params.rGain, params.gGain, params.bGain, params.shading, params.ccm, outRgba
+                params.rGain, params.gGain, params.bGain, params.shading, params.ccm, nullptr, outRgba
             );
         } else {
             renderPreviewGlobalFilmic(
                 outRaw, w, h, refBlack, whiteLvl,
-                params.rGain, params.gGain, params.bGain, params.shading, params.ccm, outRgba
+                params.rGain, params.gGain, params.bGain, params.shading, params.ccm, nullptr, outRgba
             );
         }
     }

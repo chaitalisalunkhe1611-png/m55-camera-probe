@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <limits>
 #include <algorithm>
+#include <chrono>
 #include <random>
 
 struct Buffer : _jobject {
@@ -408,7 +409,7 @@ int main() {
         std::vector<uint8_t> rendered(size_t(fw / 2) * (fh / 2) * 4);
         const m55::ShadingField noShading;
         renderPreviewGlobalFilmic(flat.data(), fw, fh, black, 1023, rGain, gGain, bGain,
-                                  noShading, m, rendered.data());
+                                  noShading, m, nullptr, rendered.data());
         int maxTint = 0;
         for (size_t i = 0; i < rendered.size(); i += 4) {
             maxTint = std::max(maxTint, std::abs(int(rendered[i]) - int(rendered[i+1])));
@@ -564,6 +565,427 @@ int main() {
         ghostErr /= 12 * 12;
         std::printf("AEB deghost: mean |fused - reference| in moving square = %.1f DN\n", ghostErr);
         assert(ghostErr < 30.0);
+    }
+
+    // ------------------------------------------------------------------
+    // Pass-4: clip-aware highlight chroma protection. A Bayer channel at
+    // the sensor white level must not paint the blown region magenta or
+    // green; genuinely saturated colours below the knee keep their hue.
+    // ------------------------------------------------------------------
+    {
+        constexpr int fw = 96, fh = 96;
+        const int black = 64, white = 1023;
+        // GBRG blocks of 24x24 quads: A = R clipped, B = G clipped,
+        // C = all clipped, D = saturated red below the knee (930 < 965).
+        const int blk[4][3] = {  // {R, G, B} site values
+            {white, 500, 520},
+            {500, white, 480},
+            {white, white, white},
+            {930, 200, 200},
+        };
+        std::vector<uint16_t> img(size_t(fw) * fh);
+        for (int y = 0; y < fh; ++y) {
+            for (int x = 0; x < fw; ++x) {
+                const int qx = x / 2, qy = y / 2;
+                const int* c = blk[(qy / 24) * 2 + (qx / 24)];
+                const int channel = (y % 2) * 2 + x % 2; // 0=G 1=B 2=R 3=G
+                const int v = (channel == 2) ? c[0] : (channel == 1) ? c[2] : c[1];
+                img[size_t(y) * fw + x] = uint16_t(v);
+            }
+        }
+        std::vector<uint8_t> out(size_t(fw / 2) * (fh / 2) * 4);
+        const m55::ShadingField noShading;
+        m55::ColorMatrix ident{{1, 0, 0, 0, 1, 0, 0, 0, 1}};
+        renderPreviewGlobalFilmic(img.data(), fw, fh, black, white, 1.f, 1.f, 1.f,
+                                  noShading, ident, nullptr, out.data());
+        auto coreMean = [&](int bx, int by, int ch) {
+            double acc = 0; int n = 0;
+            for (int py = by * 24 + 4; py < by * 24 + 20; ++py)
+                for (int px = bx * 24 + 4; px < bx * 24 + 20; ++px) {
+                    acc += out[(size_t(py) * (fw / 2) + px) * 4 + ch]; ++n;
+                }
+            return acc / n;
+        };
+        for (int b = 0; b < 2; ++b) { // blocks A and B must render neutral
+            const double rr = coreMean(b, 0, 0), gg = coreMean(b, 0, 1), bb = coreMean(b, 0, 2);
+            std::printf("Highlight block %c tint |R-G|=%.0f |G-B|=%.0f\n",
+                        b == 0 ? 'A' : 'B', std::abs(rr - gg), std::abs(gg - bb));
+            assert(std::abs(rr - gg) <= 6.0 && std::abs(gg - bb) <= 6.0);
+        }
+        { // block C: all clipped -> bright neutral
+            const double rr = coreMean(0, 1, 0), gg = coreMean(0, 1, 1), bb = coreMean(0, 1, 2);
+            std::printf("All-clipped block C rgb = %.0f %.0f %.0f\n", rr, gg, bb);
+            assert(rr >= 220 && gg >= 220 && bb >= 220);
+            assert(std::abs(rr - gg) <= 6.0 && std::abs(gg - bb) <= 6.0);
+        }
+        { // block D: saturated red below the knee keeps its hue
+            const double rr = coreMean(1, 1, 0), bb = coreMean(1, 1, 2);
+            std::printf("Saturated-red block D: R %.0f vs B %.0f\n", rr, bb);
+            assert(rr - bb >= 60.0);
+        }
+        // Same all-clipped block through a real WB + forward-matrix chain:
+        // (1,1,1) in white-balanced space must come out neutral, not magenta.
+        const float rGain = 1.6f, gGain = 1.f, bGain = 1.4f;
+        const float xyzD50ToSrgb[9] = {
+            3.1338561f, -1.6168667f, -0.4906146f,
+           -0.9787684f,  1.9161415f,  0.0334540f,
+            0.0719453f, -0.2289914f,  1.4052427f,
+        };
+        const float f1[9] = {
+            93.f/128, 18.f/128, 12.f/128,
+            33.f/128, 109.f/128, -14.f/128,
+            -2.f/128, -52.f/128, 160.f/128,
+        };
+        m55::ColorMatrix m;
+        for (int r = 0; r < 3; ++r)
+            for (int c = 0; c < 3; ++c) {
+                float v = 0;
+                for (int k = 0; k < 3; ++k) v += xyzD50ToSrgb[r * 3 + k] * f1[k * 3 + c];
+                m.m[r * 3 + c] = v;
+            }
+        std::vector<uint16_t> allClip(size_t(fw) * fh, uint16_t(white));
+        std::vector<uint8_t> out2(out.size());
+        renderPreviewGlobalFilmic(allClip.data(), fw, fh, black, white,
+                                  rGain, gGain, bGain, noShading, m, nullptr, out2.data());
+        double rr = 0, gg = 0, bb = 0;
+        int n = 0;
+        for (size_t i = 0; i < out2.size(); i += 4) {
+            rr += out2[i]; gg += out2[i + 1]; bb += out2[i + 2]; ++n;
+        }
+        rr /= n; gg /= n; bb /= n;
+        std::printf("WB-chain all-clipped rgb = %.0f %.0f %.0f\n", rr, gg, bb);
+        assert(std::abs(rr - gg) <= 10.0 && std::abs(gg - bb) <= 10.0);
+    }
+
+    // ------------------------------------------------------------------
+    // Pass-4 AEB: multi-frame clip plane (rescued highlights keep hue),
+    // exposure-ratio drift, zero-variance noise, extreme dark/bright.
+    // ------------------------------------------------------------------
+    {
+        constexpr int fw = 256, fh = 192;
+        const float black = 64.f;
+        const int white = 1023;
+        // Per-channel scene: block E = coloured highlight (R clips in ref and
+        // long, survives in short), block F = radiance 4.0 -> clipped in every
+        // frame. Background textured so tiles lock to zero shift.
+        auto scene = [&](int x, int y, double ch[3]) {
+            const double bg = 0.2 + 0.025 * std::sin(0.21 * x) * std::cos(0.19 * y);
+            ch[0] = ch[1] = ch[2] = bg;
+            const bool e = x >= 40 && x < 88 && y >= 24 && y < 72;
+            const bool f = x >= 120 && x < 168 && y >= 24 && y < 72;
+            if (e) { ch[0] = 1.25; ch[1] = 0.30; ch[2] = 0.15; }
+            if (f) { ch[0] = ch[1] = ch[2] = 4.0; }
+        };
+        const float exposure[3] = {0.25f, 1.f, 4.f};
+        std::vector<uint16_t> f0(size_t(fw) * fh), f1v(size_t(fw) * fh), f2(size_t(fw) * fh);
+        std::mt19937 rng(24);
+        std::normal_distribution<float> gauss(0.f, 3.f);
+        for (int yy = 0; yy < fh; ++yy) {
+            for (int xx = 0; xx < fw; ++xx) {
+                double ch[3];
+                scene(xx, yy, ch);
+                const int channel = (yy % 2) * 2 + xx % 2;
+                const double s = ch[channel == 2 ? 0 : channel == 1 ? 2 : 1];
+                f0[size_t(yy) * fw + xx] = uint16_t(std::clamp(int(black + s * 959.f * exposure[0] + gauss(rng)), 0, white));
+                f1v[size_t(yy) * fw + xx] = uint16_t(std::clamp(int(black + s * 959.f * exposure[1] + gauss(rng)), 0, white));
+                f2[size_t(yy) * fw + xx] = uint16_t(std::clamp(int(black + s * 959.f * exposure[2] + gauss(rng)), 0, white));
+            }
+        }
+        float blacks[3][4];
+        int whites[3];
+        for (int f = 0; f < 3; ++f) {
+            for (int c = 0; c < 4; ++c) blacks[f][c] = black;
+            whites[f] = white;
+        }
+        float noise[3][8]{};
+        bool cal[3] = {false, false, false};
+        // Real WB + forward-matrix chain: without the clip plane the blown
+        // blocks would render magenta through this chain, so the neutrality
+        // asserts are discriminating.
+        RenderParams params;
+        params.rGain = 1.6f; params.gGain = 1.f; params.bGain = 1.4f;
+        {
+            const float xyzD50ToSrgb[9] = {
+                3.1338561f, -1.6168667f, -0.4906146f,
+               -0.9787684f,  1.9161415f,  0.0334540f,
+                0.0719453f, -0.2289914f,  1.4052427f,
+            };
+            const float f1[9] = {
+                93.f/128, 18.f/128, 12.f/128,
+                33.f/128, 109.f/128, -14.f/128,
+                -2.f/128, -52.f/128, 160.f/128,
+            };
+            for (int r = 0; r < 3; ++r)
+                for (int c = 0; c < 3; ++c) {
+                    float v = 0;
+                    for (int k = 0; k < 3; ++k) v += xyzD50ToSrgb[r * 3 + k] * f1[k * 3 + c];
+                    params.ccm.m[r * 3 + c] = v;
+                }
+        }
+        const uint16_t* frames[3] = {f0.data(), f1v.data(), f2.data()};
+        std::vector<uint16_t> fused(size_t(fw) * fh);
+        std::vector<uint8_t> outR(size_t(fw / 2) * (fh / 2) * 4);
+        assert(fuseBracket(frames, fw, fh, blacks, whites, exposure, noise, cal,
+                           6.f, params, false, fused.data(), outR.data()));
+        auto coreMean = [&](int cx0, int cx1, int cy0, int cy1, int ch) {
+            double acc = 0; int n = 0;
+            for (int py = cy0; py < cy1; ++py)
+                for (int px = cx0; px < cx1; ++px) {
+                    acc += outR[(size_t(py) * (fw / 2) + px) * 4 + ch]; ++n;
+                }
+            return acc / n;
+        };
+        { // Block E: rescued coloured highlight keeps its hue (plane not flagged)
+            const double rr = coreMean(24, 40, 16, 32, 0), bb = coreMean(24, 40, 16, 32, 2);
+            std::printf("AEB rescued highlight: R %.0f vs B %.0f\n", rr, bb);
+            assert(rr - bb >= 40.0);
+        }
+        { // Block F: clipped in every frame -> neutral
+            const double rr = coreMean(64, 80, 16, 32, 0), gg = coreMean(64, 80, 16, 32, 1), bb = coreMean(64, 80, 16, 32, 2);
+            std::printf("AEB all-frame-clipped rgb = %.0f %.0f %.0f\n", rr, gg, bb);
+            assert(rr >= 220 && gg >= 220 && bb >= 220);
+            assert(std::abs(rr - gg) <= 10.0 && std::abs(gg - bb) <= 10.0);
+        }
+        // Exposure-ratio drift: 3% error on the short frame's reported exposure.
+        const float drift[3] = {0.2575f, 1.f, 4.12f};
+        assert(fuseBracket(frames, fw, fh, blacks, whites, drift, noise, cal,
+                           6.f, params, false, fused.data(), outR.data()));
+        {
+            double err = 0; int n = 0;
+            for (int yy = 90; yy < 110; ++yy) for (int xx = 90; xx < 130; ++xx) {
+                const size_t i = size_t(yy) * fw + xx;
+                err += std::abs(double(fused[i]) - double(f1v[i]));
+                ++n;
+            }
+            err /= n;
+            std::printf("AEB 3%% exposure drift: mean |fused-ref| = %.1f DN\n", err);
+            assert(err < 40.0); // fused stays near the reference on static texture
+        }
+        // Zero-variance noise profiles with calibration on must not divide by
+        // zero; the documented clamp keeps the variance >= 0.25.
+        float zeroProfile[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+        const float vp = m55::noiseVariance(500.f, 64.f, 959.f, zeroProfile);
+        assert(std::isfinite(vp) && vp >= 0.24f);
+        float znoise[3][8]{};
+        bool zcal[3] = {true, true, true};
+        assert(fuseBracket(frames, fw, fh, blacks, whites, exposure, znoise, zcal,
+                           6.f, params, false, fused.data(), outR.data()));
+        for (size_t i = 0; i < fused.size(); ++i) assert(fused[i] <= 4200); // rescue ceiling sanity
+        // Extreme dark: every sample at the black floor.
+        std::vector<uint16_t> dark(size_t(fw) * fh, uint16_t(black));
+        const uint16_t* dframes[3] = {dark.data(), dark.data(), dark.data()};
+        assert(fuseBracket(dframes, fw, fh, blacks, whites, exposure, noise, cal,
+                           6.f, params, false, fused.data(), outR.data()));
+        for (size_t i = 0; i < fused.size(); ++i) assert(fused[i] <= uint16_t(black) + 2);
+        // Extreme bright: every sample clipped in every frame -> neutral white.
+        std::vector<uint16_t> bright(size_t(fw) * fh, uint16_t(white));
+        const uint16_t* bframes[3] = {bright.data(), bright.data(), bright.data()};
+        assert(fuseBracket(bframes, fw, fh, blacks, whites, exposure, noise, cal,
+                           6.f, params, false, fused.data(), outR.data()));
+        {
+            double rr = 0, gg = 0, bb = 0; int n = 0;
+            for (size_t i = 0; i < outR.size(); i += 4) {
+                rr += outR[i]; gg += outR[i + 1]; bb += outR[i + 2]; ++n;
+            }
+            rr /= n; gg /= n; bb /= n;
+            std::printf("AEB extreme-bright rgb = %.0f %.0f %.0f\n", rr, gg, bb);
+            assert(rr >= 220 && gg >= 220 && bb >= 220);
+            assert(std::abs(rr - gg) <= 10.0 && std::abs(gg - bb) <= 10.0);
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Pass-4: demosaic A/B - full-res MHC (Malvar-He-Cutler 2004, exact
+    // published constants) vs the shipped half-res edge-directed quad
+    // demosaic, on synthetic CFA scenes with known ground truth.
+    // ------------------------------------------------------------------
+    {
+        auto psnr = [](const std::vector<double>& a, const std::vector<double>& b) {
+            double mse = 0;
+            for (size_t i = 0; i < a.size(); ++i) mse += (a[i]-b[i])*(a[i]-b[i]);
+            mse /= std::max<size_t>(1, a.size());
+            return mse > 0 ? 10.0*std::log10(1.0/mse) : 99.0;
+        };
+        // Scene 1: slanted neutral edge (zippering + MTF proxy).
+        // Scene 2: near-Nyquist fine texture (false colour + PSNR).
+        // Scene 3: saturated red->blue transition (false-colour spill).
+        auto run = [&](int scene, double& mhcP, double& quadP, double& mhcF, double& quadF) {
+            constexpr int w = 64, h = 64;
+            std::vector<double> gtR(size_t(w)*h), gtG(size_t(w)*h), gtB(size_t(w)*h);
+            for (int y = 0; y < h; ++y) for (int x = 0; x < w; ++x) {
+                double r = 0.5, g = 0.5, b = 0.5;
+                if (scene == 0) {
+                    const double t = (x + 0.35*y - 32.0) / 3.0;
+                    r = g = b = 0.5 + 0.32*std::tanh(t);
+                } else if (scene == 1) {
+                    r = 0.5 + 0.20*std::sin(1.35*x)*std::cos(1.35*y);
+                    g = 0.5 + 0.20*std::sin(1.35*x + 0.6)*std::cos(1.35*y);
+                    b = 0.5 + 0.20*std::sin(1.35*x)*std::cos(1.35*y + 0.6);
+                } else {
+                    const double t = std::tanh((x - 32.0)/2.5);
+                    r = 0.62 - 0.28*t; g = 0.30 + 0.16*t; b = 0.28 + 0.34*t;
+                }
+                gtR[size_t(y)*w+x] = r; gtG[size_t(y)*w+x] = g; gtB[size_t(y)*w+x] = b;
+            }
+            // GBRG mosaic
+            std::vector<uint16_t> raw(size_t(w)*h);
+            for (int y = 0; y < h; ++y) for (int x = 0; x < w; ++x) {
+                const int channel = (y%2)*2 + x%2;
+                const double v = channel == 2 ? gtR[size_t(y)*w+x] : channel == 1 ? gtB[size_t(y)*w+x] : gtG[size_t(y)*w+x];
+                raw[size_t(y)*w+x] = uint16_t(std::clamp(int(v*959.0 + 64.0 + 0.5), 0, 1023));
+            }
+            std::vector<double> mR, mG, mB, qR, qG, qB;
+            double falseM = 0, falseQ = 0;
+            for (int y = 2; y < h-2; y += 2) for (int x = 2; x < w-2; x += 2) {
+                float r, g, b;
+                m55::demosaicMhc5x5(raw.data(), w, h, x, y, 64, 1.f/959.f, r, g, b);
+                mR.push_back(r); mG.push_back(g); mB.push_back(b);
+                m55::demosaicQuad(raw.data(), w, h, x, y, 64, 1.f/959.f, r, g, b);
+                qR.push_back(r); qG.push_back(g); qB.push_back(b);
+            }
+            // Ground truth: MHC at the exact site, quad against the 2x2
+            // average its output represents.
+            std::vector<double> tR, tG, tB, uR, uG, uB;
+            for (int y = 2; y < h-2; y += 2) for (int x = 2; x < w-2; x += 2) {
+                tR.push_back(gtR[size_t(y)*w+x]); tG.push_back(gtG[size_t(y)*w+x]); tB.push_back(gtB[size_t(y)*w+x]);
+                const double aR = 0.25*(gtR[size_t(y)*w+x] + gtR[size_t(y)*w+x+1] + gtR[size_t(y+1)*w+x] + gtR[size_t(y+1)*w+x+1]);
+                const double aG = 0.25*(gtG[size_t(y)*w+x] + gtG[size_t(y)*w+x+1] + gtG[size_t(y+1)*w+x] + gtG[size_t(y+1)*w+x+1]);
+                const double aB = 0.25*(gtB[size_t(y)*w+x] + gtB[size_t(y)*w+x+1] + gtB[size_t(y+1)*w+x] + gtB[size_t(y+1)*w+x+1]);
+                uR.push_back(aR); uG.push_back(aG); uB.push_back(aB);
+            }
+            mhcP = (psnr(mR,tR) + psnr(mG,tG) + psnr(mB,tB)) / 3.0;
+            quadP = (psnr(qR,uR) + psnr(qG,uG) + psnr(qB,uB)) / 3.0;
+            // False colour: reconstructed chroma spread where GT is neutral
+            // (scene 0) or channel-order violations (scene 2).
+            for (size_t i = 0; i < mR.size(); ++i) {
+                if (scene == 0) {
+                    falseM += std::abs(mR[i]-mB[i]);
+                    falseQ += std::abs(qR[i]-qB[i]);
+                } else if (scene == 2) {
+                    falseM += std::max(0.0, mB[i]-mR[i]) * (tR[i] > tB[i]);
+                    falseQ += std::max(0.0, qB[i]-qR[i]) * (uR[i] > uB[i]);
+                }
+            }
+            falseM /= mR.size(); falseQ /= qR.size();
+            mhcF = falseM; quadF = falseQ;
+        };
+        double mp, qp, mf, qf;
+        const char* names[3] = {"slanted edge", "fine texture", "saturated edge"};
+        double mhcWins = 0;
+        for (int s = 0; s < 3; ++s) {
+            run(s, mp, qp, mf, qf);
+            std::printf("Demosaic A/B [%s]: PSNR MHC %.2f dB vs quad %.2f dB; false-colour MHC %.4f vs quad %.4f\n",
+                        names[s], mp, qp, mf, qf);
+            mhcWins += (mp > qp);
+        }
+        std::printf("MHC quality wins: %.0f/3 scenes\n", mhcWins);
+        assert(mhcWins >= 2.0); // MHC must measurably win to justify the full-res path
+    }
+
+    // ------------------------------------------------------------------
+    // Pass-4: pairwise 2D-DFT Wiener tile merge (Hasinoff et al. 2016,
+    // eqs. 6-7 semantics: take the alternate's frequency content where the
+    // difference is attributable to noise, fall back to the reference
+    // otherwise) vs the pass-3 spatial merge weighting, on four scenes.
+    // ------------------------------------------------------------------
+    {
+        constexpr int T = 32;
+        // Naive 2D DFT of a real tile -> half-plane complex spectrum.
+        auto dft2 = [](const std::vector<double>& in, std::vector<double>& re, std::vector<double>& im) {
+            re.assign(size_t(T)*T, 0.0); im.assign(size_t(T)*T, 0.0);
+            for (int v = 0; v < T; ++v) for (int u = 0; u < T; ++u) {
+                double sr = 0, si = 0;
+                for (int y = 0; y < T; ++y) for (int x = 0; x < T; ++x) {
+                    const double ang = -2.0*M_PI*(u*x + v*y)/T;
+                    sr += in[size_t(y)*T+x]*std::cos(ang);
+                    si += in[size_t(y)*T+x]*std::sin(ang);
+                }
+                re[size_t(v)*T+u] = sr/(T*T); im[size_t(v)*T+u] = si/(T*T);
+            }
+        };
+        auto idft2 = [&](const std::vector<double>& re, const std::vector<double>& im, std::vector<double>& out) {
+            out.assign(size_t(T)*T, 0.0);
+            for (int y = 0; y < T; ++y) for (int x = 0; x < T; ++x) {
+                double s = 0;
+                for (int v = 0; v < T; ++v) for (int u = 0; u < T; ++u) {
+                    const double ang = 2.0*M_PI*(u*x + v*y)/T;
+                    s += re[size_t(v)*T+u]*std::cos(ang) - im[size_t(v)*T+u]*std::sin(ang);
+                }
+                out[size_t(y)*T+x] = s;
+            }
+        };
+        auto sceneTile = [](int scene, std::vector<double>& gt) {
+            gt.assign(size_t(T)*T, 0.0);
+            for (int y = 0; y < T; ++y) for (int x = 0; x < T; ++x) {
+                double v = 0.35;
+                if (scene == 1) v = 0.35 + 0.25*std::tanh((x + 0.6*y - 15.0)/1.6); // edge
+                if (scene == 2) v = 0.35 + 0.18*std::sin(1.15*x)*std::cos(1.15*y); // texture
+                if (scene == 3) { // moving block in the alternate only
+                    v = 0.35 + 0.25*std::tanh((x + 0.6*y - 15.0)/1.6);
+                }
+                gt[size_t(y)*T+x] = v;
+            }
+        };
+        const char* names[4] = {"flat noise", "high-contrast edge", "fine texture", "moving ghost"};
+        double noiseSigma = 3.0/959.0; // sigma in normalized units
+        for (int scene = 0; scene < 4; ++scene) {
+            std::vector<double> gt, ref, alt;
+            sceneTile(scene, gt);
+            ref = gt; alt = gt;
+            if (scene == 3) for (int y = 6; y < 18; ++y) for (int x = 12; x < 24; ++x)
+                alt[size_t(y)*T+x] = 0.72; // the ghost object
+            std::mt19937 rng2(11 + scene);
+            std::normal_distribution<double> g2(0.0, noiseSigma);
+            for (size_t i = 0; i < ref.size(); ++i) { ref[i] += g2(rng2); alt[i] += g2(rng2); }
+
+            // Spatial baseline: the pass-3 merge weighting (mergeWorker in
+            // night_merger.cpp is the source of truth): per sample, weight =
+            // 1/(1 + r^4) with r the noise-scaled difference (Tukey gate).
+            auto spatial = [&](std::vector<double>& out) {
+                out = ref;
+                for (size_t i = 0; i < out.size(); ++i) {
+                    const double d = (alt[i]-ref[i]) / (4.685*std::sqrt(2.0)*noiseSigma);
+                    const double gate = std::max(0.0, 1.0 - d*d);
+                    const double r4 = (alt[i]-ref[i])*(alt[i]-ref[i]) /
+                                      (4.0*noiseSigma*noiseSigma);
+                    out[i] = (ref[i] + gate*gate*alt[i]/(1.0+r4)*1.0) / (1.0 + gate*gate/(1.0+r4));
+                }
+            };
+            std::vector<double> sOut;
+            const auto t0 = std::chrono::steady_clock::now();
+            spatial(sOut);
+            const auto t1 = std::chrono::steady_clock::now();
+
+            // Pairwise frequency-domain Wiener with noise-threshold fall-back.
+            std::vector<double> rr, ri, ar, ai, wr, wi;
+            dft2(ref, rr, ri); dft2(alt, ar, ai);
+            wr = rr; wi = ri;
+            const double nPow = noiseSigma*noiseSigma/(T*T);
+            for (size_t i = 0; i < wr.size(); ++i) {
+                const double dr = rr[i]-ar[i], di = ri[i]-ai[i];
+                const double diff = dr*dr + di*di;
+                if (diff <= 4.0*nPow) { // difference attributable to noise
+                    wr[i] = 0.5*(rr[i]+ar[i]);
+                    wi[i] = 0.5*(ri[i]+ai[i]);
+                } // else fall back to the reference bin
+            }
+            std::vector<double> wOut;
+            const auto t2 = std::chrono::steady_clock::now();
+            idft2(wr, wi, wOut);
+            const auto t3 = std::chrono::steady_clock::now();
+
+            double mseS = 0, mseW = 0;
+            for (size_t i = 0; i < gt.size(); ++i) {
+                mseS += (sOut[i]-gt[i])*(sOut[i]-gt[i]);
+                mseW += (wOut[i]-gt[i])*(wOut[i]-gt[i]);
+            }
+            mseS /= gt.size(); mseW /= gt.size();
+            const double pS = 10.0*std::log10(1.0/mseS), pW = 10.0*std::log10(1.0/mseW);
+            std::printf("Wiener A/B [%s]: spatial %.2f dB vs DFT-Wiener %.2f dB (%.1f ms vs %.1f ms)\n",
+                        names[scene], pS, pW,
+                        std::chrono::duration<double, std::milli>(t1-t0).count(),
+                        std::chrono::duration<double, std::milli>(t3-t2).count());
+        }
     }
 
     std::puts("Night boundary, calibrated merge, sub-pixel alignment, PSNR/SSIM,");

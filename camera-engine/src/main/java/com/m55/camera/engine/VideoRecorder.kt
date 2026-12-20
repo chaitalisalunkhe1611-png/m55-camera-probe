@@ -4,6 +4,7 @@ import android.Manifest
 import android.annotation.SuppressLint
 import android.content.Context
 import android.content.pm.PackageManager
+import android.media.AudioManager
 import android.media.MediaRecorder
 import android.os.ParcelFileDescriptor
 import android.os.SystemClock
@@ -45,7 +46,13 @@ internal class VideoRecorder(
         }
         if (options.microphone) {
             check(context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED)
-            mr.setAudioSource(MediaRecorder.AudioSource.CAMCORDER)
+            // Capability-gated source: UNPROCESSED only when the device
+            // advertises it (CDD 5.11), camcorder processing otherwise.
+            val property = runCatching {
+                context.getSystemService(AudioManager::class.java)
+                    ?.getProperty(AudioManager.PROPERTY_SUPPORT_AUDIO_SOURCE_UNPROCESSED)
+            }.getOrNull()
+            mr.setAudioSource(AudioSourcePolicy.select(options.unprocessedAudio, property))
         }
         mr.setVideoSource(MediaRecorder.VideoSource.SURFACE)
         mr.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)

@@ -31,24 +31,137 @@ uint8_t confidence(const float* mask, int w, int h, float x, float y) {
     return uint8_t(std::clamp(a*(1-v) + b*v, 0.f, 1.f)*255.f + 0.5f);
 }
 
-// A joint bilateral feather, confined to the uncertain trimap. Do not average
-// across strong luma discontinuities such as a dark hair / bright sky boundary.
-int feather(const Pixel* image, int w, int h, int x, int y) {
-    const Pixel p = image[y*w+x];
-    if (p.a <= 5 || p.a >= 250) return p.a;
-    const int guide = luma(p);
-    int value = 0, weight = 0;
-    for (int j = std::max(0, y-2); j <= std::min(y+2, h-1); ++j) {
-        for (int i = std::max(0, x-2); i <= std::min(x+2, w-1); ++i) {
-            const Pixel corner = image[j*w+i];
-            const int k = (3-std::abs(j-y)) * (3-std::abs(i-x)) *
-                          std::max(0, 64-std::max({std::abs(guide-luma(corner)),
-                              std::abs(int(p.r)-corner.r), std::abs(int(p.g)-corner.g), std::abs(int(p.b)-corner.b)}));
-            value += k * corner.a;
-            weight += k;
+// Normalized box mean with truncated border windows (docs/research-pass-4.md
+// §2.3): separable sliding sums, O(n) per plane.
+void boxMean(const float* src, float* dst, int w, int h, int r, float* scratch) {
+    parallel([&](int t) {
+        for (int y = h*t/kNumThreads; y < h*(t+1)/kNumThreads; ++y) {
+            const float* s = src + size_t(y)*w;
+            float* d = scratch + size_t(y)*w;
+            float sum = 0.f;
+            int cnt = 0;
+            for (int x = 0; x <= r && x < w; ++x) { sum += s[x]; ++cnt; }
+            for (int x = 0; x < w; ++x) {
+                d[x] = sum / float(cnt);
+                const int add = x + r + 1, sub = x - r;
+                if (add < w) { sum += s[add]; ++cnt; }
+                if (sub >= 0) { sum -= s[sub]; --cnt; }
+            }
         }
+    });
+    parallel([&](int t) {
+        const int y0 = h*t/kNumThreads, y1 = h*(t+1)/kNumThreads;
+        if (y0 >= y1) return;
+        std::vector<float> col(size_t(w), 0.f);
+        std::vector<int> cnt(size_t(w), 0);
+        for (int y = std::max(0, y0-r); y <= std::min(h-1, y0+r); ++y) {
+            const float* s = scratch + size_t(y)*w;
+            for (int x = 0; x < w; ++x) { col[x] += s[x]; cnt[x] += 1; }
+        }
+        for (int y = y0; y < y1; ++y) {
+            float* d = dst + size_t(y)*w;
+            for (int x = 0; x < w; ++x) d[x] = col[x] / float(cnt[x]);
+            const int add = y + r + 1, sub = y - r;
+            if (add < h) {
+                const float* s = scratch + size_t(add)*w;
+                for (int x = 0; x < w; ++x) { col[x] += s[x]; cnt[x] += 1; }
+            }
+            if (sub >= 0) {
+                const float* s = scratch + size_t(sub)*w;
+                for (int x = 0; x < w; ++x) { col[x] -= s[x]; cnt[x] -= 1; }
+            }
+        }
+    });
+}
+
+// Symmetric 3x3 positive-definite solve (Cramer); the guided-filter normal
+// matrix is regularized by eps on the diagonal, so det is never zero.
+void solve3(const float A[9], const float b[3], float out[3]) {
+    const float d0 = A[0]*(A[4]*A[8]-A[5]*A[7]) - A[1]*(A[3]*A[8]-A[5]*A[6]) + A[2]*(A[3]*A[7]-A[4]*A[6]);
+    if (!(std::fabs(d0) > 1e-12f)) { out[0]=out[1]=out[2]=0.f; return; }
+    const float inv = 1.f/d0;
+    out[0] = (b[0]*(A[4]*A[8]-A[5]*A[7]) - A[1]*(b[1]*A[8]-A[5]*b[2]) + A[2]*(b[1]*A[7]-A[4]*b[2])) * inv;
+    out[1] = (A[0]*(b[1]*A[8]-A[5]*b[2]) - b[0]*(A[3]*A[8]-A[5]*A[6]) + A[2]*(A[3]*b[2]-b[1]*A[6])) * inv;
+    out[2] = (A[0]*(A[4]*b[2]-b[1]*A[7]) - A[1]*(A[3]*b[2]-b[1]*A[6]) + b[0]*(A[3]*A[7]-A[4]*A[6])) * inv;
+}
+
+// RGB-guided guided filter (He, Sun, Tang, TPAMI 2013, color guidance) over
+// the quarter-res trimap. The local linear model q = a_r g_r + a_g g_g +
+// a_b g_b + b keeps alpha edges exactly where ANY colour channel has an
+// edge - equal-luma colour boundaries included, where a luma-only joint
+// bilateral bleeds. This is the Fast Guided Filter setting (He & Sun 2015):
+// already computed on the s = 4 subsampled domain with full-res-consistent
+// guidance, r = 4 quarter-res px (~16 full-res px). Confident trimap pixels
+// (<= 5 or >= 250) are never modified.
+void guidedMatte(const Pixel* image, int w, int h, uint8_t* matte, int radius, float eps) {
+    const size_t n = size_t(w)*h;
+    std::vector<float> p(n), g0(n), g1(n), g2(n), scratch(n), tmp(n);
+    for (size_t i = 0; i < n; ++i) {
+        p[i] = matte[i]*(1.f/255.f);
+        g0[i] = image[i].r*(1.f/255.f);
+        g1[i] = image[i].g*(1.f/255.f);
+        g2[i] = image[i].b*(1.f/255.f);
     }
-    return value / weight; // centre always has nonzero weight
+    std::vector<float> bp(n), bg0(n), bg1(n), bg2(n), bpg0(n), bpg1(n), bpg2(n),
+                        b00(n), b01(n), b02(n), b11(n), b12(n), b22(n);
+    boxMean(p.data(), bp.data(), w, h, radius, scratch.data());
+    boxMean(g0.data(), bg0.data(), w, h, radius, scratch.data());
+    boxMean(g1.data(), bg1.data(), w, h, radius, scratch.data());
+    boxMean(g2.data(), bg2.data(), w, h, radius, scratch.data());
+    for (size_t i = 0; i < n; ++i) tmp[i] = p[i]*g0[i];
+    boxMean(tmp.data(), bpg0.data(), w, h, radius, scratch.data());
+    for (size_t i = 0; i < n; ++i) tmp[i] = p[i]*g1[i];
+    boxMean(tmp.data(), bpg1.data(), w, h, radius, scratch.data());
+    for (size_t i = 0; i < n; ++i) tmp[i] = p[i]*g2[i];
+    boxMean(tmp.data(), bpg2.data(), w, h, radius, scratch.data());
+    for (size_t i = 0; i < n; ++i) tmp[i] = g0[i]*g0[i];
+    boxMean(tmp.data(), b00.data(), w, h, radius, scratch.data());
+    for (size_t i = 0; i < n; ++i) tmp[i] = g0[i]*g1[i];
+    boxMean(tmp.data(), b01.data(), w, h, radius, scratch.data());
+    for (size_t i = 0; i < n; ++i) tmp[i] = g0[i]*g2[i];
+    boxMean(tmp.data(), b02.data(), w, h, radius, scratch.data());
+    for (size_t i = 0; i < n; ++i) tmp[i] = g1[i]*g1[i];
+    boxMean(tmp.data(), b11.data(), w, h, radius, scratch.data());
+    for (size_t i = 0; i < n; ++i) tmp[i] = g1[i]*g2[i];
+    boxMean(tmp.data(), b12.data(), w, h, radius, scratch.data());
+    for (size_t i = 0; i < n; ++i) tmp[i] = g2[i]*g2[i];
+    boxMean(tmp.data(), b22.data(), w, h, radius, scratch.data());
+
+    // Per-pixel local linear model coefficients.
+    std::vector<float> a0(n), a1(n), a2(n), b(n);
+    parallel([&](int t) {
+        for (int y = h*t/kNumThreads; y < h*(t+1)/kNumThreads; ++y) {
+            for (int x = 0; x < w; ++x) {
+                const size_t i = size_t(y)*w + x;
+                const float m0 = bg0[i], m1 = bg1[i], m2 = bg2[i], mp = bp[i];
+                const float cov[3] = {bpg0[i]-mp*m0, bpg1[i]-mp*m1, bpg2[i]-mp*m2};
+                float A[9] = {
+                    b00[i]-m0*m0+eps, b01[i]-m0*m1,     b02[i]-m0*m2,
+                    b01[i]-m0*m1,     b11[i]-m1*m1+eps, b12[i]-m1*m2,
+                    b02[i]-m0*m2,     b12[i]-m1*m2,     b22[i]-m2*m2+eps,
+                };
+                float av[3];
+                solve3(A, cov, av);
+                a0[i] = av[0]; a1[i] = av[1]; a2[i] = av[2];
+                b[i] = mp - (av[0]*m0 + av[1]*m1 + av[2]*m2);
+            }
+        }
+    });
+    std::vector<float> ba0(n), ba1(n), ba2(n), bb(n);
+    boxMean(a0.data(), ba0.data(), w, h, radius, scratch.data());
+    boxMean(a1.data(), ba1.data(), w, h, radius, scratch.data());
+    boxMean(a2.data(), ba2.data(), w, h, radius, scratch.data());
+    boxMean(b.data(), bb.data(), w, h, radius, scratch.data());
+    parallel([&](int t) {
+        for (int y = h*t/kNumThreads; y < h*(t+1)/kNumThreads; ++y) {
+            for (int x = 0; x < w; ++x) {
+                const size_t i = size_t(y)*w + x;
+                if (matte[i] <= 5 || matte[i] >= 250) continue; // confident trimap
+                const float q = ba0[i]*g0[i] + ba1[i]*g1[i] + ba2[i]*g2[i] + bb[i];
+                matte[i] = uint8_t(std::clamp(q, 0.f, 1.f)*255.f + 0.5f);
+            }
+        }
+    });
 }
 
 // A disc is a stack of horizontal chords. One four-channel prefix subtraction
@@ -81,7 +194,8 @@ Pixel disc(const Sum* prefix, int w, int h, int x, int y, const int* chords,
 
 // Fixed-point bilinear weights (denominator 8 in each dimension). For mixed
 // neighbourhoods reweight the matte against full-resolution luma before mixing.
-void composite(uint8_t* dst, int pitch, const Pixel* src, const Pixel* blur, int u, int v) {
+void composite(uint8_t* dst, int pitch, const Pixel* src, const Pixel* blur, int u, int v,
+               float bgShade) {
     const Pixel a = blur[0], b = blur[1], c = blur[pitch], d = blur[pitch+1];
     if ((a.a & b.a & c.a & d.a) == 255) return;
     const int wa = (8-u)*(8-v), wb = u*(8-v), wc = (8-u)*v, wd = u*v;
@@ -101,11 +215,20 @@ void composite(uint8_t* dst, int pitch, const Pixel* src, const Pixel* blur, int
         alpha = (ka*a.a + kb*b.a + kc*c.a + kd*d.a) / (ka+kb+kc+kd);
     }
     const int bg = 255 - alpha;
-    dst[0] = (alpha*dst[0] + bg*r + 127) / 255;
-    dst[1] = (alpha*dst[1] + bg*g + 127) / 255;
-    dst[2] = (alpha*dst[2] + bg*bl + 127) / 255;
+    // Optical-vignetting approximation of a cat's-eye bokeh: the out-of-focus
+    // background falls off toward the frame corners (<= 8% at the extreme
+    // corner, aperture-scaled). Honest label: radial falloff only - true
+    // exit-pupil-shaped cat's-eye highlights are deferred.
+    const int sr = int(r*bgShade + .5f), sg = int(g*bgShade + .5f), sb = int(bl*bgShade + .5f);
+    dst[0] = (alpha*dst[0] + bg*sr + 127) / 255;
+    dst[1] = (alpha*dst[1] + bg*sg + 127) / 255;
+    dst[2] = (alpha*dst[2] + bg*sb + 127) / 255;
 }
 } // namespace
+
+void guidedMatte(const uint8_t* rgba, int w, int h, uint8_t* matte, int radius, float eps) {
+    guidedMatte(reinterpret_cast<const Pixel*>(rgba), w, h, matte, radius, eps);
+}
 
 PortraitResult portrait(uint8_t* rgba, int w, int h, int stride, const float* mask,
                         int maskW, int maskH, float aperture) noexcept try {
@@ -141,13 +264,16 @@ PortraitResult portrait(uint8_t* rgba, int w, int h, int stride, const float* ma
             }
         }
     });
+    std::vector<uint8_t> mattePlane(size_t(sw)*sh);
+    for (size_t i = 0; i < mattePlane.size(); ++i) mattePlane[i] = small[i].a;
+    guidedMatte(small.data(), sw, sh, mattePlane.data(), 8, 1e-3f);
     parallel([&](int t) {
         for (int y=sh*t/kNumThreads; y<sh*(t+1)/kNumThreads; ++y) {
             Sum* row = prefix.data() + y*(sw+1);
             Sum acc{};
             for (int x=0; x<sw; ++x) {
                 Pixel p = small[y*sw+x];
-                const int matte = feather(small.data(), sw, sh, x, y);
+                const int matte = mattePlane[y*sw+x];
                 p.a = uint8_t(matte); // retain soft hair confidence, do not crush the trimap
                 blurred[y*sw+x] = p;
                 // Normalized background convolution avoids colour bleeding from the person.
@@ -166,6 +292,8 @@ PortraitResult portrait(uint8_t* rgba, int w, int h, int stride, const float* ma
     }
     const float strength = (1.f/aperture - 1.f/8.f) / (1.f/1.4f - 1.f/8.f);
     const float base = 1.5f + (kRadius-1.5f)*strength;
+    const float cornerK = 0.08f*strength; // <= 8% corner falloff at f/1.4
+    const float invCx = 1.f/std::max(1, w/2), invCy = 1.f/std::max(1, h/2);
     parallel([&](int t) {
         for (int y=sh*t/kNumThreads; y<sh*(t+1)/kNumThreads; ++y) {
             for (int x=0; x<sw; ++x) {
@@ -183,7 +311,10 @@ PortraitResult portrait(uint8_t* rgba, int w, int h, int stride, const float* ma
             for (int x=0; x<w; ++x, dst+=4) {
                 const int fx = std::clamp(2*x-3, 0, (sw-1)*8-1);
                 const int idx = (fy>>3)*sw + (fx>>3);
-                composite(dst, sw, small.data()+idx, blurred.data()+idx, fx&7, fy&7);
+                const float dx = (x - w*0.5f)*invCx, dy = (y - h*0.5f)*invCy;
+                const float rho2 = std::min(1.f, dx*dx + dy*dy);
+                composite(dst, sw, small.data()+idx, blurred.data()+idx, fx&7, fy&7,
+                          1.f - cornerK*rho2);
             }
         }
     });

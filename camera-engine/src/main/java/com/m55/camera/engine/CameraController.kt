@@ -751,6 +751,12 @@ class CameraController(private val appContext: Context) {
         state = state.copy(video = state.video.copy(bitrate = level))
     }
 
+    fun toggleUnprocessedAudio() = post {
+        if (!state.busy && state.captureMode.isVideo) {
+            state = state.copy(video = state.video.copy(unprocessedAudio = !state.video.unprocessedAudio))
+        }
+    }
+
     fun toggleEis() = post {
         if (state.captureMode.isVideo && !state.busy && requests?.caps?.supportsEis == true) {
             state = state.copy(video = state.video.copy(eis = !state.video.eis))

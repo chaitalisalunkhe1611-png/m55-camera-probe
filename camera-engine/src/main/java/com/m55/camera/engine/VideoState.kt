@@ -1,6 +1,5 @@
 package com.m55.camera.engine
 
-import kotlin.math.log10
 import kotlin.math.roundToInt
 
 enum class VideoQuality(val width: Int, val height: Int, val fps: Int, val label: String) {
@@ -38,6 +37,7 @@ data class VideoState(
     val eis: Boolean = false,
     val torch: Boolean = false,
     val flat: Boolean = false,
+    val unprocessedAudio: Boolean = false,
     val stage: RecordingStage = RecordingStage.IDLE,
 ) {
     val active get() = stage == RecordingStage.RECORDING || stage == RecordingStage.PAUSED
@@ -51,7 +51,11 @@ data class VideoState(
     }
 }
 
-data class RecordingMeter(val elapsedSeconds: Long = 0L, val dbfs: Int? = null)
+data class RecordingMeter(
+    val elapsedSeconds: Long = 0L,
+    val dbfs: Int? = null,
+    val rmsDbfs: Int? = null,
+)
 
 /** Monotonic active time; a paused recorder must not accumulate wall time. */
 internal class RecordingClock {
@@ -65,11 +69,16 @@ internal class RecordingClock {
     }
     private fun elapsed(now: Long) = accumulated + (started?.let { (now - it).coerceAtLeast(0L) } ?: 0L)
 
+    private val window = ArrayDeque<Int>()
+
     fun meter(now: Long, amplitude: Int?): RecordingMeter {
-        val peak = amplitude?.let {
-            (20.0 * log10(it.coerceIn(1, 32767) / 32767.0)).roundToInt().coerceIn(-60, 0)
+        if (amplitude != null) {
+            window.addLast(amplitude)
+            while (window.size > 8) window.removeFirst()
         }
-        return RecordingMeter(elapsed(now) / 1000L, peak)
+        val peak = amplitude?.let { AudioLevels.peakDbfs(it) }
+        val rms = if (window.isEmpty()) null else AudioLevels.rmsDbfs(window.toIntArray())
+        return RecordingMeter(elapsed(now) / 1000L, peak, rms)
     }
 }
 

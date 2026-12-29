@@ -16,6 +16,7 @@ import android.provider.MediaStore.MediaColumns
 import android.util.Log
 import android.util.Size
 import com.m55.camera.night.AebFusion
+import com.m55.camera.night.FocusStackProcessor
 import com.m55.camera.night.NightBurstProcessor
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -102,6 +103,160 @@ class DurableJobQueue(
     fun newSpoolSession(): SpoolSession {
         val jobId = store.newJobId(System.currentTimeMillis())
         return SpoolSession(store, jobId, store.createJobDir(jobId))
+    }
+
+    /** Pass 8C: enqueue a completed focus bracket. Called on the save thread;
+     *  moves the bracket spool dir into the pending queue and commits the
+     *  manifest atomically. Throws when the job could not be committed. */
+    internal fun commitFocusStack(
+        sourceDir: File,
+        frameNames: List<String>,
+        width: Int,
+        height: Int,
+        cameraId: String,
+        orientationDeg: Int,
+        createdMs: Long,
+    ): QueueManifest {
+        require(frameNames.isNotEmpty()) { "Focus stack needs at least one frame" }
+        val jobId = sourceDir.name
+        val base = mediaName(cameraId, "FOCUS")
+        val frames = frameNames.mapIndexed { i, name ->
+            FrameMeta(
+                file = name, timestamp = 0L, acquisitionIndex = i, requestIndex = i,
+                exposureNs = 0L, iso = 0,
+                dynamicBlack = FloatArray(4), dynamicWhite = 0,
+                noiseProfile = FloatArray(8) { Float.NaN },
+                wbGains = floatArrayOf(1f, 1f, 1f, 1f),
+            )
+        }
+        val outputs = mutableListOf(OutputMeta("${base}_STACK.jpg", "image/jpeg"))
+        frameNames.forEachIndexed { i, _ -> outputs += OutputMeta("${base}_${i + 1}.jpg", "image/jpeg") }
+        val manifest = QueueManifest(
+            jobId = jobId,
+            kind = QueueKind.FOCUS_STACK,
+            state = JobState.COMMITTED,
+            createdAtMs = createdMs,
+            cameraId = cameraId,
+            width = width,
+            height = height,
+            cfa = "GBRG",
+            sessionBlack = 0,
+            sessionWhite = 0,
+            orientationDeg = orientationDeg,
+            lookId = "ORIGINAL",
+            customLookName = null,
+            outputBase = base,
+            activeRect = IntRect(0, 0, width, height),
+            forwardD65 = FloatArray(9),
+            forwardStdA = FloatArray(9),
+            renderFrameAcquisition = frames.size / 2,
+            renderWb = floatArrayOf(1f, 1f, 1f),
+            colorMatrix = FloatArray(0),
+            shadingGains = FloatArray(0),
+            shadingWidth = 0,
+            shadingHeight = 0,
+            frames = frames,
+            exposuresUnit = FloatArray(0),
+            localToneMapping = false,
+            outputs = outputs,
+        )
+        val targetDir = File(store.pendingRoot, jobId)
+        if (sourceDir != targetDir) {
+            store.pendingRoot.mkdirs()
+            java.nio.file.Files.move(sourceDir.toPath(), targetDir.toPath())
+        }
+        store.writeManifest(targetDir, manifest)
+        updateUi()
+        serviceStarter?.let { runCatching { it.invoke() } }
+        kick()
+        onCommitted(manifest.jobId)
+        return manifest
+    }
+
+    private fun decodeJpegRgba(file: File): Pair<android.graphics.Bitmap, ByteBuffer> {
+        val opts = android.graphics.BitmapFactory.Options().apply {
+            inPreferredConfig = Bitmap.Config.ARGB_8888
+        }
+        val bitmap = android.graphics.BitmapFactory.decodeFile(file.path, opts)
+            ?: throw IOException("Cannot decode ${file.name}")
+        val rgba = bitmap.config == Bitmap.Config.ARGB_8888
+        val usable = if (rgba) bitmap else bitmap.copy(Bitmap.Config.ARGB_8888, true) ?: bitmap
+        val buffer = ByteBuffer.allocateDirect(usable.width * usable.height * 4)
+        usable.copyPixelsToBuffer(buffer)
+        buffer.flip()
+        if (usable !== bitmap) usable.recycle()
+        return bitmap to buffer
+    }
+
+    private fun processFocusStack(dir: File, m: QueueManifest) {
+        val frames = m.frames.sortedBy { it.requestIndex }
+        require(frames.isNotEmpty()) { "Focus stack job has no frames" }
+        val stacked = checkNotNull(m.outputNamed("${m.outputBase}_STACK.jpg")) { "Missing stacked output" }
+        if (stacked.complete) return
+        val stacker = FocusStackProcessor()
+        var failure: String? = null
+        var result: FocusStackProcessor.Result? = null
+        try {
+            val reference = frames.size / 2
+            require(runCatching { stacker.begin(m.width, m.height, reference, frames.size) }.isSuccess) { "Focus stack begin failed" }
+            for (frame in frames) {
+                val (bitmap, rgba) = decodeJpegRgba(File(dir, frame.file))
+                try {
+                    when (val add = stacker.addFrame(rgba, frame.requestIndex)) {
+                        is FocusStackProcessor.AddResult.Ok -> Unit
+                        is FocusStackProcessor.AddResult.BadRegistration ->
+                            failure = "Frame ${frame.requestIndex + 1} could not be aligned"
+                        is FocusStackProcessor.AddResult.Failed ->
+                            failure = "Frame ${frame.requestIndex + 1} failed to load"
+                    }
+                } finally {
+                    bitmap.recycle()
+                }
+                if (failure != null) break
+            }
+            if (failure == null) {
+                result = stacker.finish()
+                if (result == null) failure = "Focus stacking failed"
+            }
+        } finally {
+            stacker.close()
+        }
+        val bracketOutputs = frames.map { frame ->
+            checkNotNull(m.outputNamed("${m.outputBase}_${frame.requestIndex + 1}.jpg")) { "Missing bracket output" }
+        }
+        if (result != null) {
+            val uri = ensurePendingUri(dir, m, stacked)
+            val bitmap = Bitmap.createBitmap(result.width, result.height, Bitmap.Config.ARGB_8888)
+            try {
+                bitmap.copyPixelsFromBuffer(result.rgba)
+                val upright = rotateIfNeeded(bitmap, m.orientationDeg)
+                try {
+                    writeBytesToUri(uri) { out ->
+                        check(upright.compress(Bitmap.CompressFormat.JPEG, 95, out)) { "JPEG encode failed" }
+                    }
+                } finally {
+                    if (upright !== bitmap) upright.recycle()
+                }
+            } finally {
+                bitmap.recycle()
+            }
+            publishUri(uri)
+            stacked.complete = true
+            for (b in bracketOutputs) if (!b.complete) { b.skipped = "stacked into ${stacked.name}"; b.uri = null }
+            store.writeManifest(dir, m)
+            return
+        }
+        // Registration failure: save the bracket frames only (design §5C).
+        stacked.skipped = failure ?: "registration failed"
+        for ((frame, out) in frames.zip(bracketOutputs)) {
+            if (out.complete) continue
+            val uri = ensurePendingUri(dir, m, out)
+            writeBytesToUri(uri) { stream -> File(dir, frame.file).inputStream().use { it.copyTo(stream) } }
+            publishUri(uri)
+            out.complete = true
+            store.writeManifest(dir, m)
+        }
+        store.writeManifest(dir, m)
     }
 
     fun setForeground(value: Boolean) {
@@ -223,6 +378,7 @@ class DurableJobQueue(
                 when (m.kind) {
                     QueueKind.NIGHT -> processNight(dir, m)
                     QueueKind.AEB -> processAeb(dir, m)
+                    QueueKind.FOCUS_STACK -> processFocusStack(dir, m)
                 }
             }
             m.state = JobState.PUBLISHED
@@ -611,7 +767,11 @@ class DurableJobQueue(
         val summaries = store.scan().mapNotNull { entry ->
             when (entry) {
                 is SpoolStore.ScanEntry.Valid -> entry.manifest.let { m ->
-                    QueueJobSummary(m.jobId, if (m.kind == QueueKind.NIGHT) "Night" else "AEB",
+                    QueueJobSummary(m.jobId, when (m.kind) {
+                        QueueKind.NIGHT -> "Night"
+                        QueueKind.AEB -> "AEB"
+                        QueueKind.FOCUS_STACK -> "Focus stack"
+                    },
                         m.state, m.attempts, m.createdAtMs, m.outputBase, m.lastError)
                 }
                 is SpoolStore.ScanEntry.Corrupt -> QueueJobSummary(

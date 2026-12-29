@@ -3,7 +3,7 @@ package com.m55.camera.engine
 import java.util.Locale
 import kotlin.math.abs
 
-enum class QueueKind { NIGHT, AEB }
+enum class QueueKind { NIGHT, AEB, FOCUS_STACK }
 
 enum class JobState { SPOOLING, COMMITTED, PROCESSING, PUBLISHED, FAILED }
 

@@ -4,6 +4,14 @@ import android.Manifest
 import android.content.Context
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Matrix
+import android.hardware.Sensor
+import android.hardware.SensorEvent
+import android.hardware.SensorEventListener
+import android.hardware.SensorManager
+import android.hardware.camera2.DngCreator
+import android.hardware.camera2.params.ColorSpaceTransform
 import android.hardware.camera2.CameraCaptureSession
 import android.hardware.camera2.CameraDevice
 import android.hardware.camera2.CameraMetadata
@@ -20,11 +28,19 @@ import android.util.Log
 import android.util.Range
 import android.util.Size
 import android.view.Surface
+import com.m55.camera.night.LongExposureProcessor
 import com.m55.camera.night.PreviewAnalyzer
+import com.m55.camera.night.SharpnessScorer
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import java.util.concurrent.Executor
+import java.io.File
+import java.io.IOException
+import java.nio.ByteBuffer
 import java.util.concurrent.Executors
+import kotlin.math.abs
+import kotlin.math.max
+import kotlin.math.sqrt
 
 /**
  * One serialized owner for lifecycle, surfaces, Camera2 callbacks, acquired images and recorder.
@@ -108,6 +124,91 @@ class CameraController(private val appContext: Context) {
         }
     }
 
+    // ---------------------------------------------------------- pass 8 state
+    private val flagshipStores = FlagshipStores(appContext.noBackupFilesDir)
+    private val gyroGate = GyroMovementGate()
+    private val _sharpestJobs = MutableStateFlow<List<FlagshipStores.SharpestJob>>(emptyList())
+    val sharpestJobs = _sharpestJobs.asStateFlow()
+    private var leAccumulator: LongExposureProcessor? = null
+    private var leRun: LeRun? = null
+    private var bracketMachine: FocusBracketMachine? = null
+    private var bracketSession: BracketSession? = null
+    private var bracketSeq = 0
+    private var bracketRequest: CaptureRequest? = null
+    private var bracketStillRequest: CaptureRequest? = null
+    private var pendingStill: PendingBracketStill? = null
+    private var sharpestSession: SharpestSession? = null
+
+    private class LeRun(
+        val token: Any,
+        val presetSeconds: Int,
+        val trails: Boolean,
+        val saveDng: Boolean,
+        val startElapsedNs: Long,
+        val orientation: Int,
+        val exposureNs: Long,
+        val iso: Int,
+    ) {
+        var frames: Int = 0
+        var lastTsNs: Long? = null
+        var lastExposureNs: Long = exposureNs
+        var largestGapNs: Long = 0L
+        var firstResult: TotalCaptureResult? = null
+        var noiseProfileSent: Boolean = false
+    }
+
+    private class BracketSession(
+        val token: Any,
+        val jobId: String,
+        val dir: File,
+        val createdMs: Long,
+        val steps: List<Float>,
+        val savedManual: ManualControlsState,
+        val savedZoom: Float,
+    ) {
+        val savedFrames: MutableList<String> = mutableListOf()
+    }
+
+    private class PendingBracketStill(val step: Int, val startedMs: Long) {
+        var distance: Float? = null
+        var distanceResolved: Boolean = false
+        var saved: Boolean = false
+        var failed: Boolean = false
+        var fileName: String? = null
+    }
+
+    private class SharpestSession(
+        val token: Any,
+        val jobId: String,
+        val dir: File,
+        val createdMs: Long,
+    ) {
+        var arrived: Int = 0
+        val frames: MutableList<String> = mutableListOf()
+    }
+
+    private val bracketTick = object : Runnable {
+        override fun run() {
+            if (released) return
+            val machine = bracketMachine
+            if (machine != null) {
+                val now = SystemClock.elapsedRealtime()
+                val pend = pendingStill
+                if (pend != null && !pend.distanceResolved && now - pend.startedMs > 5_000L) {
+                    pend.distanceResolved = true
+                    if (!pend.saved) {
+                        pend.saved = true
+                        pend.failed = true
+                    }
+                    checkBracketStillComplete()
+                } else if (pend == null && machine.phase == FocusBracketMachine.Phase.WAITING) {
+                    machine.onTick(now)?.let { handleBracketAction(it) }
+                }
+                if (bracketMachine != null) handler.postDelayed(this, 100L)
+            }
+        }
+    }
+
     private data class Preview(val owner: Any, val surface: Surface, val size: Size)
 
     init {
@@ -119,6 +220,18 @@ class CameraController(private val appContext: Context) {
                 if (state.lastSavedMedia == null && latest != null) state = state.copy(lastSavedMedia = latest)
             }
         }
+        saves.execute {
+            runCatching {
+                flagshipStores.sweepUncommittedBrackets()
+                flagshipStores.sweepUncommittedSharpest()
+                flagshipStores.pruneSharpest(System.currentTimeMillis())
+            }.onFailure { Log.w(DeviceProfile.LOG_TAG, "Pass-8 spool sweep failed", it) }
+            refreshSharpestJobs()
+        }
+    }
+
+    private fun refreshSharpestJobs() {
+        _sharpestJobs.value = runCatching { flagshipStores.listSharpest() }.getOrDefault(emptyList())
     }
 
     private fun post(block: () -> Unit) {
@@ -224,7 +337,16 @@ class CameraController(private val appContext: Context) {
     }
 
     private fun syncProfile(r: CameraRequests) {
-        val mode = state.captureMode
+        var mode = state.captureMode
+        if (mode == CaptureMode.FOCUS_BRACKET && !r.caps.focusBracketSupported) {
+            mode = CaptureMode.PHOTO
+            state = state.copy(captureMode = mode,
+                statusMessage = "Focus Bracketing unavailable on this lens")
+        } else if (mode == CaptureMode.LONG_EXPOSURE && !r.caps.longExposureSupported) {
+            mode = CaptureMode.PHOTO
+            state = state.copy(captureMode = mode,
+                statusMessage = "Long Exposure unavailable on this lens")
+        }
         var video = state.video
         if (mode.isVideo && video.formats.isEmpty()) {
             val formats = runCatching { VideoProfiles.query(r.chars, r.caps) }
@@ -340,6 +462,7 @@ class CameraController(private val appContext: Context) {
     }
 
     private fun detachRequests() {
+        stopFlagshipForTeardown()
         focusSequence++
         handler.removeCallbacks(countdownTick)
         val shot = acquiring
@@ -397,8 +520,15 @@ class CameraController(private val appContext: Context) {
         val b = device.createCaptureRequest(template)
         b.addTarget(target.preview)
         target.movie?.let { b.addTarget(it) }
-        if (flags.enabled) target.analysis?.let { b.addTarget(it.surface) }
-        checkNotNull(requests).apply(b, state, manual.value, trigger = trigger)
+        val req = checkNotNull(requests)
+        if (leRun != null && leAccumulator != null) {
+            // Pass 8A: repeating RAW stream into the native accumulator.
+            target.raw?.let { b.addTarget(it.surface) }
+            applyLongExposureSettings(b, req)
+        } else {
+            if (flags.enabled) target.analysis?.let { b.addTarget(it.surface) }
+            req.apply(b, state, manual.value, trigger = trigger)
+        }
         return b.build()
     }
 
@@ -427,6 +557,22 @@ class CameraController(private val appContext: Context) {
             requests?.observe(result, now - lastTelemetry >= 220L)?.let {
                 lastTelemetry = now
                 live.value = it
+            }
+            if (leRun != null) onLeResult(result)
+            val machine = bracketMachine
+            if (machine != null && request === bracketRequest) {
+                machine.onResult(
+                    bracketSeq,
+                    result[CaptureResult.LENS_FOCUS_DISTANCE],
+                    result[CaptureResult.LENS_STATE],
+                    now,
+                )?.let { handleBracketAction(it) }
+            }
+            val pend = pendingStill
+            if (pend != null && request === bracketStillRequest) {
+                pend.distance = result[CaptureResult.LENS_FOCUS_DISTANCE]
+                pend.distanceResolved = true
+                checkBracketStillComplete()
             }
         }
 
@@ -464,7 +610,13 @@ class CameraController(private val appContext: Context) {
         try {
             val image = if (yuv) reader.acquireLatestImage() else reader.acquireNextImage()
             image?.use {
-                if (yuv) analyze(it) else shot?.image(it)
+                when {
+                    yuv -> analyze(it)
+                    leRun != null && reader === target.raw -> onLeImage(it)
+                    pendingStill != null && reader === target.jpeg -> onBracketStillImage(it)
+                    sharpestSession != null && reader === target.jpeg -> onSharpestImage(it)
+                    else -> shot?.image(it)
+                }
             } ?: return
             if (!yuv && shot != null) checkCapture(shot)
         } catch (failure: Throwable) {
@@ -474,6 +626,16 @@ class CameraController(private val appContext: Context) {
                 analysis.value = PreviewAnalysisState()
                 state = state.copy(analysisAvailable = false, statusMessage = "Analysis paused")
                 refreshPreview()
+            } else if (leRun != null) {
+                Log.e(DeviceProfile.LOG_TAG, "Long Exposure frame failed", failure)
+                finishLongExposure(save = false, message = "Long Exposure frame failed")
+            } else if (bracketMachine != null) {
+                Log.e(DeviceProfile.LOG_TAG, "Bracket still failed", failure)
+                bracketMachine?.onCancel()?.let { handleBracketAction(it) }
+            } else if (sharpestSession != null) {
+                Log.e(DeviceProfile.LOG_TAG, "Sharpest frame failed", failure)
+                cancelSharpest()
+                state = state.copy(errorMessage = "Sharpest capture failed")
             } else if (shot != null) abortCapture(shot, "Failed to read image")
         }
     }
@@ -511,7 +673,19 @@ class CameraController(private val appContext: Context) {
 
     fun setCaptureMode(mode: CaptureMode) = post {
         if (state.busy || state.captureMode == mode) return@post
+        val caps = requests?.caps
+        if (mode == CaptureMode.FOCUS_BRACKET && caps != null && !caps.focusBracketSupported) {
+            state = state.copy(errorMessage = "Focus Bracketing unavailable on this lens")
+            return@post
+        }
+        if (mode == CaptureMode.LONG_EXPOSURE && caps != null && !caps.longExposureSupported) {
+            state = state.copy(errorMessage = "Long Exposure unavailable on this lens")
+            return@post
+        }
         changeMode(mode, state.captureFormat, manual.value, mode.label)
+        if (mode == CaptureMode.LONG_EXPOSURE && state.timerSeconds == 0) {
+            state = state.copy(timerSeconds = 2)
+        }
     }
 
     fun applyPreset(name: String, mode: CaptureMode, format: CaptureFormat, controls: ManualControlsState) = post {
@@ -729,6 +903,13 @@ class CameraController(private val appContext: Context) {
         val target = outputs ?: return
         val session = target.session ?: return
         if (target.video || state.busy || !state.ready) return
+        // Pass 8 modes have their own sequential capture engines.
+        when (state.captureMode) {
+            CaptureMode.LONG_EXPOSURE -> { startLongExposure(); return }
+            CaptureMode.FOCUS_BRACKET -> { startBracket(); return }
+            CaptureMode.SHARPEST -> { startSharpest(); return }
+            else -> Unit
+        }
         // Pass 7: the focus loupe is always restored before a still capture.
         restoreLoupe()
         var spoolSession: SpoolSession? = null
@@ -805,7 +986,37 @@ class CameraController(private val appContext: Context) {
         }
     }
 
-    fun cancelCapture() = post { acquiring?.let { abortCapture(it, null) } }
+    fun cancelCapture() = post {
+        when {
+            leRun != null -> finishLongExposure(save = false, message = "Long Exposure cancelled")
+            bracketMachine != null -> {
+                bracketMachine?.onCancel()?.let { handleBracketAction(it) }
+            }
+            sharpestSession != null -> cancelSharpest()
+            else -> acquiring?.let { abortCapture(it, null) }
+        }
+    }
+
+    /** Pass 8 settings (UI calls; ignored while a run is active). */
+    fun setLongExposurePreset(seconds: Int) = post {
+        if (leRun == null) state = state.copy(longExposure = state.longExposure.copy(presetSeconds = seconds.coerceIn(1, 30)))
+    }
+
+    fun setLongExposureTrails(trails: Boolean) = post {
+        if (leRun == null) state = state.copy(longExposure = state.longExposure.copy(trails = trails))
+    }
+
+    fun setLongExposureDng(save: Boolean) = post {
+        if (leRun == null) state = state.copy(longExposure = state.longExposure.copy(saveDng = save))
+    }
+
+    fun setBracketFrameCount(count: Int) = post {
+        if (bracketMachine == null) state = state.copy(focusBracket = state.focusBracket.copy(frameCount = count.coerceIn(3, 10)))
+    }
+
+    fun stopLongExposure() = post {
+        if (leRun != null) finishLongExposure(save = true, message = null)
+    }
 
     private fun abortCapture(shot: StillCapture, failure: String?) {
         if (acquiring !== shot) return
@@ -878,6 +1089,668 @@ class CameraController(private val appContext: Context) {
 
     private fun clearCapture() {
         state = state.copy(isCapturing = false, canCancelCapture = false, longExposureMs = 0L, burstProgress = BurstProgress())
+    }
+
+
+    // ---------------------------------------------------------- pass 8A: Long Exposure
+
+    private val sensorManager: SensorManager? =
+        appContext.getSystemService(Context.SENSOR_SERVICE) as? SensorManager
+    private val gyroListener = object : SensorEventListener {
+        override fun onSensorChanged(event: SensorEvent) {
+            if (leRun == null) return
+            val v = event.values
+            val rate = sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2])
+            if (gyroGate.onRate(rate, SystemClock.elapsedRealtime())) {
+                state = state.copy(longExposureRun = state.longExposureRun?.copy(moved = true))
+            }
+        }
+        override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) = Unit
+    }
+
+    private fun applyLongExposureSettings(b: CaptureRequest.Builder, req: CameraRequests) {
+        val run = leRun ?: return
+        val caps = req.caps
+        b.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_OFF)
+        b.set(CaptureRequest.SENSOR_SENSITIVITY, run.iso)
+        b.set(CaptureRequest.SENSOR_EXPOSURE_TIME, run.exposureNs)
+        b.set(CaptureRequest.SENSOR_FRAME_DURATION,
+            LongExposurePolicy.frameDurationNs(run.exposureNs, caps.rawMinFrameDurationNs))
+        b.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_OFF)
+        if (caps.hasAutoFocus) {
+            val focus = (manual.value.focusDistance ?: live.value.focusDistance)
+                .coerceIn(0f, caps.minFocusDistance)
+            b.set(CaptureRequest.LENS_FOCUS_DISTANCE, focus)
+        }
+        // WB locked too: manual gains from the dial kelvin (same construction
+        // as the manual path in CameraRequests.apply).
+        val controls = manual.value
+        b.set(CaptureRequest.CONTROL_AWB_MODE, CameraMetadata.CONTROL_AWB_MODE_OFF)
+        b.set(CaptureRequest.COLOR_CORRECTION_MODE, CameraMetadata.COLOR_CORRECTION_MODE_TRANSFORM_MATRIX)
+        b.set(CaptureRequest.COLOR_CORRECTION_GAINS, ColorTemperature.kelvinToRggbGains(controls.wbKelvin))
+        b.set(CaptureRequest.COLOR_CORRECTION_TRANSFORM, ColorSpaceTransform(IntArray(18) { i ->
+            if (i % 2 == 1 || i % 8 == 0) 1 else 0
+        }))
+    }
+
+    private fun startLongExposure() {
+        val req = requests ?: return
+        val caps = req.caps
+        val size = caps.rawSize
+        if (size == null || !caps.longExposureSupported) {
+            state = state.copy(errorMessage = "Long Exposure unavailable on this lens")
+            return
+        }
+        val settings = state.longExposure
+        val base = req.base(manual.value)
+        val expNs = LongExposurePolicy.frameExposureNs(
+            settings.presetSeconds, settings.trails, base.ns,
+            caps.exposureTimeRangeNs.lower, caps.exposureTimeRangeNs.upper,
+        )
+        val iso = if (settings.trails) {
+            LongExposurePolicy.trailsIso(manual.value.iso ?: base.iso, caps.isoRange.lower, caps.isoRange.upper)
+        } else {
+            base.iso
+        }
+        val acc = LongExposureProcessor()
+        try {
+            acc.begin(
+                size = size,
+                trails = settings.trails,
+                blacks = FloatArray(4) { caps.blackLevels.getOrElse(it) { caps.blackLevel }.toFloat() },
+                white = caps.whiteLevel,
+                noiseProfile = FloatArray(8) { Float.NaN },
+                fallbackSigma = (6f + iso / 400f * 3.5f).coerceIn(8f, 36f),
+            )
+        } catch (failure: Throwable) {
+            Log.e(DeviceProfile.LOG_TAG, "Long Exposure begin failed", failure)
+            acc.cancel()
+            state = state.copy(errorMessage = "Long Exposure unavailable · ${failure.message ?: "session failed"}")
+            return
+        }
+        val run = LeRun(
+            token = Any(),
+            presetSeconds = settings.presetSeconds.coerceIn(1, 30),
+            trails = settings.trails,
+            saveDng = settings.saveDng,
+            startElapsedNs = SystemClock.elapsedRealtimeNanos(),
+            orientation = outputOrientation(req),
+            exposureNs = expNs,
+            iso = iso,
+        )
+        leAccumulator = acc
+        leRun = run
+        gyroGate.reset()
+        runCatching {
+            sensorManager?.registerListener(
+                gyroListener, sensorManager.getDefaultSensor(Sensor.TYPE_GYROSCOPE),
+                SensorManager.SENSOR_DELAY_GAME, handler,
+            )
+        }
+        state = state.copy(
+            isCapturing = true, canCancelCapture = true, errorMessage = null, statusMessage = null,
+            longExposureRun = LongExposureRunUi(
+                frames = 0, elapsedMs = 0L, presetSeconds = run.presetSeconds, trails = run.trails,
+            ),
+            burstProgress = BurstProgress(true, "Long Exposure · accumulating", 0, LongExposurePolicy.MAX_FRAMES, false),
+        )
+        analysis.value = PreviewAnalysisState()
+        refreshPreview()
+    }
+
+    private fun onLeResult(result: TotalCaptureResult) {
+        val run = leRun ?: return
+        if (run.firstResult == null) run.firstResult = result
+        val ts = result[CaptureResult.SENSOR_TIMESTAMP] ?: return
+        val prev = run.lastTsNs
+        if (prev != null) {
+            val gap = LongExposurePolicy.gapNs(prev, ts, run.lastExposureNs)
+            if (gap > run.largestGapNs) run.largestGapNs = gap
+        }
+        run.lastTsNs = ts
+        result[CaptureResult.SENSOR_EXPOSURE_TIME]?.let { run.lastExposureNs = it }
+        val elapsedNs = SystemClock.elapsedRealtimeNanos() - run.startElapsedNs
+        state = state.copy(
+            longExposureRun = LongExposureRunUi(
+                frames = run.frames,
+                elapsedMs = elapsedNs / 1_000_000L,
+                presetSeconds = run.presetSeconds,
+                trails = run.trails,
+                largestGapMs = run.largestGapNs / 1_000_000f,
+                moved = gyroGate.moved,
+            ),
+        )
+        if (LongExposurePolicy.shouldFinish(run.frames, elapsedNs, run.presetSeconds)) {
+            finishLongExposure(save = true, message = null)
+        }
+    }
+
+    private fun onLeImage(image: Image) {
+        val acc = leAccumulator ?: return
+        val run = leRun ?: return
+        run.frames = acc.addFrame(image)
+        state = state.copy(
+            longExposureRun = (state.longExposureRun ?: LongExposureRunUi(
+                presetSeconds = run.presetSeconds, trails = run.trails,
+            )).copy(frames = run.frames, moved = gyroGate.moved),
+            burstProgress = BurstProgress(
+                true, "Long Exposure · ${run.frames} frames", run.frames, LongExposurePolicy.MAX_FRAMES, false,
+            ),
+        )
+    }
+
+    private fun finishLongExposure(save: Boolean, message: String?) {
+        val run = leRun ?: return
+        val acc = leAccumulator
+        leRun = null
+        leAccumulator = null
+        runCatching { sensorManager?.unregisterListener(gyroListener) }
+        gyroGate.reset()
+        if (!save || acc == null || run.frames < 4) {
+            acc?.cancel()
+            state = state.copy(
+                isCapturing = false, canCancelCapture = false, longExposureRun = null,
+                burstProgress = BurstProgress(),
+                statusMessage = message,
+                errorMessage = if (save && run.frames < 4)
+                    "Long Exposure discarded · need at least 4 frames (${run.frames})" else null,
+            )
+            refreshPreview()
+            return
+        }
+        val req = requests
+        val caps = req?.caps
+        val chars = req?.chars
+        val first = run.firstResult
+        val wb = first?.let { MediaStoreSaver.renderWb(it) } ?: floatArrayOf(1f, 1f, 1f, 1f)
+        val frames = run.frames
+        val moved = gyroGate.moved
+        val presetLabel = if (run.trails) "TRAILS" else "LONGEXP"
+        saves.execute {
+            val saved = runCatching {
+                val out = checkNotNull(acc.finish(wb[0], wb[1], wb[3])) { "Long Exposure render failed" }
+                val base = mediaName(caps?.cameraId ?: "0", presetLabel)
+                PendingMedia(appContext).use { batch ->
+                    if (run.saveDng && first != null && chars != null && caps?.rawSize != null) {
+                        batch.write("$base.dng", "image/x-adobe-dng") { stream ->
+                            DngCreator(chars, first).use { creator ->
+                                creator.setOrientation(MediaStoreSaver.degreesToExifOrientation(run.orientation))
+                                creator.writeByteBuffer(stream, out.rawSize, out.mosaicBuffer.slice(), 0L)
+                            }
+                        }
+                    }
+                    val bitmap = Bitmap.createBitmap(
+                        out.previewSize.width, out.previewSize.height, Bitmap.Config.ARGB_8888,
+                    )
+                    try {
+                        bitmap.copyPixelsFromBuffer(out.previewRgbaBuffer)
+                        val upright = if (run.orientation == 0) bitmap else Bitmap.createBitmap(
+                            bitmap, 0, 0, bitmap.width, bitmap.height,
+                            Matrix().apply { postRotate(run.orientation.toFloat()) }, true,
+                        )
+                        try {
+                            val jpeg = batch.write("$base.jpg", "image/jpeg") { stream ->
+                                check(upright.compress(Bitmap.CompressFormat.JPEG, 95, stream)) { "JPEG encoding failed" }
+                            }
+                            batch.publish()
+                            jpeg
+                        } finally {
+                            if (upright !== bitmap) upright.recycle()
+                        }
+                    } finally {
+                        bitmap.recycle()
+                    }
+                }
+            }
+            saved.exceptionOrNull()?.let { Log.e(DeviceProfile.LOG_TAG, "Long Exposure save failed", it) }
+            post {
+                val info = saved.getOrNull()
+                state = state.copy(
+                    isCapturing = false, canCancelCapture = false, longExposureRun = null,
+                    burstProgress = BurstProgress(),
+                    lastSavedMedia = info ?: state.lastSavedMedia,
+                    statusMessage = if (info != null)
+                        message ?: ("Saved Long Exposure · $frames frames" + if (moved) " · camera moved" else "")
+                    else null,
+                    errorMessage = if (info == null)
+                        "Long Exposure save failed: ${saved.exceptionOrNull()?.message ?: "render failed"}" else null,
+                )
+                refreshPreview()
+            }
+        }
+    }
+
+    // ---------------------------------------------------------- pass 8B: Focus Bracketing
+
+    private fun startBracket() {
+        val req = requests ?: return
+        val caps = req.caps
+        if (!caps.focusBracketSupported) {
+            state = state.copy(errorMessage = "Focus Bracketing unavailable on this lens")
+            return
+        }
+        restoreLoupe()
+        val settings = state.focusBracket
+        val maxD = caps.minFocusDistance
+        var near = (settings.nearDioptres ?: maxD).coerceIn(0f, maxD)
+        var far = (settings.farDioptres ?: 0f).coerceIn(0f, maxD)
+        if (far > near) {
+            val tmp = near; near = far; far = tmp
+        }
+        val steps = FocusBracketPolicy.steps(near, far, settings.frameCount)
+        val tolerance = FocusBracketPolicy.tolerance(
+            abs(near - far), FocusBracketPolicy.stepSize(near, far, settings.frameCount),
+        )
+        val nowMs = System.currentTimeMillis()
+        val jobId = flagshipStores.newJobId(nowMs)
+        val dir = runCatching { flagshipStores.newBracketDir(jobId) }.getOrElse {
+            state = state.copy(errorMessage = "Storage unavailable · Focus Bracketing disabled")
+            return
+        }
+        bracketSession = BracketSession(
+            token = Any(), jobId = jobId, dir = dir, createdMs = nowMs,
+            steps = steps, savedManual = manual.value, savedZoom = state.zoom,
+        )
+        val machine = FocusBracketMachine(steps, tolerance, caps.lensStateInResults)
+        bracketMachine = machine
+        state = state.copy(
+            isCapturing = true, canCancelCapture = true, zoom = 1f,
+            errorMessage = null, statusMessage = null, bracketJobId = null,
+            bracketStatus = "Focus Bracketing · 0/${steps.size}",
+            burstProgress = BurstProgress(true, "Focus Bracketing · 0/${steps.size}", 0, steps.size, false),
+        )
+        handler.removeCallbacks(bracketTick)
+        handler.postDelayed(bracketTick, 50L)
+        handleBracketAction(machine.start(SystemClock.elapsedRealtime()))
+    }
+
+    private fun handleBracketAction(action: BracketAction) {
+        val machine = bracketMachine ?: return
+        val session = bracketSession ?: return
+        when (action) {
+            is BracketAction.SetFocus -> {
+                bracketSeq = action.seq
+                state = state.copy(
+                    bracketStatus = "Focus Bracketing · step ${machine.stepIndex + 1}/${session.steps.size}",
+                    burstProgress = BurstProgress(
+                        true, "Focus Bracketing · settle ${machine.stepIndex + 1}/${session.steps.size}",
+                        machine.capturedSteps.size, session.steps.size, false,
+                    ),
+                )
+                issueBracketPreview(action.seq, action.distance)
+            }
+            is BracketAction.CaptureStill -> captureBracketStill(action.step)
+            is BracketAction.Done -> finishBracket(
+                "Focus Bracketing · ${action.capturedSteps.size} frames captured · tap Stack to merge",
+                keepDir = action.capturedSteps.isNotEmpty(),
+            )
+            is BracketAction.Abort -> finishBracket(
+                "${action.reason} · kept ${action.capturedSteps.size} frame(s)",
+                keepDir = action.capturedSteps.isNotEmpty(),
+            )
+        }
+    }
+
+    private fun issueBracketPreview(seq: Int, distance: Float) {
+        val session = bracketSession ?: return
+        val req = requests ?: return
+        val target = outputs ?: return
+        val device = connection.device ?: return
+        val sess = target.session ?: return
+        try {
+            val b = device.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW)
+            b.addTarget(target.preview)
+            val saved = session.savedManual
+            req.apply(b, state, saved, still = false, burst = req.base(saved))
+            b.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_OFF)
+            b.set(CaptureRequest.LENS_FOCUS_DISTANCE, distance)
+            bracketSeq = seq
+            bracketRequest = b.build()
+            sess.setRepeatingRequest(bracketRequest, previewCallback, handler)
+        } catch (failure: Throwable) {
+            Log.e(DeviceProfile.LOG_TAG, "Bracket preview request failed", failure)
+            bracketMachine?.onCameraLost()?.let { handleBracketAction(it) }
+        }
+    }
+
+    private fun captureBracketStill(step: Int) {
+        val session = bracketSession ?: return
+        val req = requests ?: return
+        val target = outputs ?: return
+        val device = connection.device ?: return
+        val sess = target.session ?: return
+        val pend = PendingBracketStill(step, SystemClock.elapsedRealtime())
+        pendingStill = pend
+        try {
+            val b = device.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE)
+            b.addTarget(checkNotNull(target.jpeg).surface)
+            b.set(CaptureRequest.JPEG_ORIENTATION, outputOrientation(req))
+            b.set(CaptureRequest.JPEG_QUALITY, 100.toByte())
+            val saved = session.savedManual
+            req.apply(b, state, saved, still = true, burst = req.base(saved))
+            b.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_OFF)
+            b.set(CaptureRequest.LENS_FOCUS_DISTANCE, session.steps[step])
+            bracketStillRequest = b.build()
+            val callback = object : CameraCaptureSession.CaptureCallback() {
+                override fun onCaptureCompleted(
+                    session: CameraCaptureSession, request: CaptureRequest, result: TotalCaptureResult,
+                ) {
+                    if (pendingStill !== pend) return
+                    pend.distance = result[CaptureResult.LENS_FOCUS_DISTANCE]
+                    pend.distanceResolved = true
+                    checkBracketStillComplete()
+                }
+                override fun onCaptureFailed(
+                    session: CameraCaptureSession, request: CaptureRequest, failure: CaptureFailure,
+                ) {
+                    if (pendingStill !== pend) return
+                    pend.failed = true
+                    pend.distanceResolved = true
+                    checkBracketStillComplete()
+                }
+                override fun onCaptureSequenceAborted(session: CameraCaptureSession, sequenceId: Int) {
+                    if (pendingStill !== pend) return
+                    pend.failed = true
+                    pend.distanceResolved = true
+                    checkBracketStillComplete()
+                }
+            }
+            sess.capture(bracketStillRequest, callback, handler)
+        } catch (failure: Throwable) {
+            Log.e(DeviceProfile.LOG_TAG, "Bracket still failed to submit", failure)
+            pend.failed = true
+            pend.saved = true
+            checkBracketStillComplete()
+        }
+    }
+
+    private fun onBracketStillImage(image: Image) {
+        val pend = pendingStill ?: return
+        val session = bracketSession ?: return
+        val name = "frame${pend.step}.jpg"
+        val buffer = image.planes.single().buffer.slice()
+        val bytes = ByteArray(buffer.remaining())
+        buffer.get(bytes)
+        flagshipStores.writeBytes(File(session.dir, name), bytes)
+        if (name !in session.savedFrames) session.savedFrames += name
+        pend.fileName = name
+        pend.saved = true
+        checkBracketStillComplete()
+    }
+
+    private fun checkBracketStillComplete() {
+        val pend = pendingStill ?: return
+        val machine = bracketMachine ?: return
+        if (!pend.saved || !pend.distanceResolved) return
+        pendingStill = null
+        if (pend.failed || pend.fileName == null) {
+            handleBracketAction(machine.onCancel())
+            return
+        }
+        handleBracketAction(machine.onStillResult(pend.distance, SystemClock.elapsedRealtime()))
+    }
+
+    private fun finishBracket(message: String, keepDir: Boolean) {
+        val machine = bracketMachine
+        val session = bracketSession
+        bracketMachine = null
+        bracketSession = null
+        pendingStill = null
+        bracketRequest = null
+        bracketStillRequest = null
+        handler.removeCallbacks(bracketTick)
+        var committedJobId: String? = null
+        if (session != null) {
+            if (keepDir && machine != null && machine.capturedSteps.isNotEmpty()) {
+                val logs = machine.logs.filter { it.captured }
+                val frames = logs.map { "frame${it.step}.jpg" }.filter { File(session.dir, it).isFile }
+                if (frames.isNotEmpty()) {
+                    flagshipStores.commitManifest(
+                        session.dir, "bracket.txt",
+                        flagshipStores.bracketManifest(
+                            session.jobId, session.createdMs, logs.map { it.targetDioptres }, frames,
+                        ),
+                    )
+                    committedJobId = session.jobId
+                } else {
+                    flagshipStores.deleteJob(session.dir)
+                }
+            } else {
+                flagshipStores.deleteJob(session.dir)
+            }
+            // Restore the prior focus dial + zoom on every exit path.
+            manual.value = session.savedManual
+        }
+        state = state.copy(
+            isCapturing = false, canCancelCapture = false, zoom = session?.savedZoom ?: state.zoom,
+            burstProgress = BurstProgress(),
+            bracketJobId = committedJobId, bracketStatus = message, statusMessage = message,
+        )
+        refreshPreview()
+    }
+
+    /** Pass 8C enqueue: hand the committed bracket to the durable queue. */
+    fun enqueueFocusStack() = post {
+        val jobId = state.bracketJobId ?: return@post
+        val caps = requests?.caps ?: state.capabilities ?: return@post
+        val job = runCatching { flagshipStores.readBracket(File(flagshipStores.bracketsRoot, jobId)) }.getOrNull()
+        if (job == null || job.frames.size < 2) {
+            state = state.copy(errorMessage = "Bracket unavailable for stacking")
+            return@post
+        }
+        val jpegSize = caps.jpegSize
+        val orientationDeg = requests?.let { outputOrientation(it) } ?: 0
+        val cameraId = caps.cameraId
+        state = state.copy(
+            bracketJobId = null,
+            bracketStatus = "Focus stack queued · ${job.frames.size} frames · tripod + still subjects only",
+        )
+        saves.execute {
+            val committed = runCatching {
+                queue.commitFocusStack(
+                    sourceDir = job.dir, frameNames = job.frames,
+                    width = jpegSize.width, height = jpegSize.height,
+                    cameraId = cameraId, orientationDeg = orientationDeg, createdMs = job.createdMs,
+                )
+            }
+            committed.exceptionOrNull()?.let { Log.e(DeviceProfile.LOG_TAG, "Focus stack commit failed", it) }
+            post {
+                if (committed.isSuccess) {
+                    state = state.copy(statusMessage = "Focus stack queued · results in the saving queue")
+                } else {
+                    state = state.copy(
+                        errorMessage = "Focus stack failed to queue · bracket kept",
+                        bracketJobId = jobId,
+                    )
+                }
+            }
+        }
+    }
+
+    // ---------------------------------------------------------- pass 8D: Sharpest burst picker
+
+    private fun startSharpest() {
+        val req = requests ?: return
+        val target = outputs ?: return
+        if (target.video) return
+        restoreLoupe()
+        val nowMs = System.currentTimeMillis()
+        val jobId = flagshipStores.newJobId(nowMs)
+        val dir = runCatching { flagshipStores.newSharpestDir(jobId) }.getOrElse {
+            state = state.copy(errorMessage = "Storage unavailable · Sharpest disabled")
+            return
+        }
+        sharpestSession = SharpestSession(token = Any(), jobId = jobId, dir = dir, createdMs = nowMs)
+        state = state.copy(
+            isCapturing = true, canCancelCapture = true, errorMessage = null, sharpestBestName = null,
+            burstProgress = BurstProgress(true, "Sharpest · 0/8", 0, 8, false),
+        )
+        captureSharpestFrame()
+    }
+
+    private fun captureSharpestFrame() {
+        val session = sharpestSession ?: return
+        val req = requests ?: return
+        val target = outputs ?: return
+        val device = connection.device ?: return
+        val sess = target.session ?: return
+        try {
+            val b = device.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE)
+            b.addTarget(checkNotNull(target.jpeg).surface)
+            b.set(CaptureRequest.JPEG_ORIENTATION, outputOrientation(req))
+            b.set(CaptureRequest.JPEG_QUALITY, 97.toByte())
+            req.apply(b, state, manual.value, still = true)
+            sess.capture(b.build(), previewCallback, handler)
+        } catch (failure: Throwable) {
+            Log.e(DeviceProfile.LOG_TAG, "Sharpest frame failed", failure)
+            cancelSharpest()
+            state = state.copy(errorMessage = "Sharpest capture failed · ${failure.message ?: "unknown"}")
+        }
+    }
+
+    private fun onSharpestImage(image: Image) {
+        val session = sharpestSession ?: return
+        val buffer = image.planes.single().buffer.slice()
+        require(buffer.remaining() in 1..(32 * 1024 * 1024)) { "Invalid JPEG" }
+        val name = "frame${session.arrived}.jpg"
+        val bytes = ByteArray(buffer.remaining())
+        buffer.get(bytes)
+        flagshipStores.writeBytes(File(session.dir, name), bytes)
+        session.frames += name
+        session.arrived++
+        state = state.copy(
+            burstProgress = BurstProgress(true, "Sharpest · ${session.arrived}/8", session.arrived, 8, false),
+        )
+        if (session.arrived >= 8) finishSharpestScoring() else captureSharpestFrame()
+    }
+
+    private fun finishSharpestScoring() {
+        val session = sharpestSession ?: return
+        sharpestSession = null
+        state = state.copy(isCapturing = false, canCancelCapture = false, burstProgress = BurstProgress())
+        saves.execute {
+            val scores = scoreSharpestFrames(session.dir, session.frames)
+            val best = scores.maxByOrNull { it.value }?.key
+            runCatching {
+                flagshipStores.commitManifest(
+                    session.dir, "sharpest.txt",
+                    flagshipStores.sharpestManifest(session.jobId, session.createdMs, session.frames, best, scores),
+                )
+                flagshipStores.pruneSharpest(System.currentTimeMillis())
+            }.onFailure { Log.w(DeviceProfile.LOG_TAG, "Sharpest commit failed", it) }
+            refreshSharpestJobs()
+            post {
+                state = state.copy(
+                    sharpestBestName = best,
+                    statusMessage = if (best != null) "Sharpest ready · review to keep the best frame" else null,
+                )
+                refreshPreview()
+            }
+        }
+    }
+
+    private fun cancelSharpest() {
+        val session = sharpestSession ?: return
+        sharpestSession = null
+        runCatching { flagshipStores.deleteJob(session.dir) }
+        state = state.copy(
+            isCapturing = false, canCancelCapture = false, burstProgress = BurstProgress(),
+            statusMessage = "Sharpest cancelled",
+        )
+        refreshSharpestJobs()
+        refreshPreview()
+    }
+
+    private fun scoreSharpestFrames(dir: File, names: List<String>): Map<String, Float> {
+        val reticle = state.focusReticle
+        val centreX = (reticle?.normX ?: 0.5f).coerceIn(0f, 1f)
+        val centreY = (reticle?.normY ?: 0.5f).coerceIn(0f, 1f)
+        val out = mutableMapOf<String, Float>()
+        for (name in names) {
+            out[name] = runCatching {
+                val opts = BitmapFactory.Options().apply {
+                    inSampleSize = 4
+                    inPreferredConfig = Bitmap.Config.ARGB_8888
+                }
+                val bitmap = BitmapFactory.decodeFile(File(dir, name).path, opts) ?: return@runCatching 0f
+                try {
+                    val w = bitmap.width
+                    val h = bitmap.height
+                    if (w < 8 || h < 8) return@runCatching 0f
+                    val pixels = IntArray(w * h)
+                    bitmap.getPixels(pixels, 0, w, 0, 0, w, h)
+                    val luma = ByteBuffer.allocateDirect(w * h)
+                    for (c in pixels) {
+                        val y = (0.299f * ((c shr 16) and 0xFF) +
+                            0.587f * ((c shr 8) and 0xFF) +
+                            0.114f * (c and 0xFF)).toInt().coerceIn(0, 255)
+                        luma.put(y.toByte())
+                    }
+                    luma.flip()
+                    val rw = max(8, w / 5)
+                    val rh = max(8, h / 5)
+                    val roiL = (centreX * w - rw / 2).toInt().coerceIn(0, w - 1)
+                    val roiT = (centreY * h - rh / 2).toInt().coerceIn(0, h - 1)
+                    val roiR = (roiL + rw).coerceAtMost(w)
+                    val roiB = (roiT + rh).coerceAtMost(h)
+                    SharpnessScorer.score(luma, w, h, roiL, roiT, roiR, roiB)
+                } finally {
+                    bitmap.recycle()
+                }
+            }.getOrDefault(0f)
+        }
+        return out
+    }
+
+    /** Pass 8D confirm: publish the preselected sharpest frame, delete the rest. */
+    fun confirmSharpest(jobId: String) = post {
+        val cameraId = requests?.caps?.cameraId ?: state.capabilities?.cameraId ?: "0"
+        saves.execute {
+            val saved = runCatching {
+                val job = flagshipStores.listSharpest().firstOrNull { it.jobId == jobId }
+                    ?: throw IOException("Sharpest job no longer available")
+                val best = job.bestName ?: job.frames.first()
+                val base = mediaName(cameraId, "SHARPEST")
+                val info = PendingMedia(appContext).use { batch ->
+                    val item = batch.write("$base.jpg", "image/jpeg") { out ->
+                        File(job.dir, best).inputStream().use { it.copyTo(out) }
+                    }
+                    batch.publish()
+                    item
+                }
+                flagshipStores.deleteJob(job.dir)
+                info
+            }
+            saved.exceptionOrNull()?.let { Log.e(DeviceProfile.LOG_TAG, "Sharpest confirm failed", it) }
+            refreshSharpestJobs()
+            post {
+                val info = saved.getOrNull()
+                state = state.copy(
+                    lastSavedMedia = info ?: state.lastSavedMedia,
+                    sharpestBestName = if (info != null) null else state.sharpestBestName,
+                    statusMessage = if (info != null) "Saved sharpest frame · rest deleted" else null,
+                    errorMessage = if (info == null)
+                        "Sharpest save failed: ${saved.exceptionOrNull()?.message ?: "job missing"}" else null,
+                )
+            }
+        }
+    }
+
+    private fun stopFlagshipForTeardown() {
+        handler.removeCallbacks(bracketTick)
+        runCatching { sensorManager?.unregisterListener(gyroListener) }
+        gyroGate.reset()
+        leRun = null
+        leAccumulator?.cancel()
+        leAccumulator = null
+        bracketMachine = null
+        bracketSession?.let { runCatching { flagshipStores.deleteJob(it.dir) } }
+        bracketSession = null
+        pendingStill = null
+        bracketRequest = null
+        bracketStillRequest = null
+        sharpestSession?.let { runCatching { flagshipStores.deleteJob(it.dir) } }
+        sharpestSession = null
     }
 
     fun setZoom(ratio: Float) = post {
@@ -1079,6 +1952,13 @@ class CameraController(private val appContext: Context) {
         }
         if (thermal.burstBlocked) acquiring?.takeIf { it.mode == CaptureMode.NIGHT }?.let {
             abortCapture(it, "Thermal guard · burst cancelled")
+        }
+        if (leRun != null && (thermal.thermalStatus >= android.os.PowerManager.THERMAL_STATUS_SEVERE ||
+                thermal.batteryTempC >= 43f)) {
+            finishLongExposure(save = true, message = "Thermal guard · saving Long Exposure")
+        }
+        if (bracketMachine != null && thermal.burstBlocked) {
+            bracketMachine?.onCancel()?.let { handleBracketAction(it) }
         }
     }
 }

@@ -4,6 +4,7 @@ import android.graphics.ImageFormat
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraMetadata
 import android.hardware.camera2.CaptureRequest
+import android.hardware.camera2.CaptureResult
 import android.util.Range
 import android.util.Size
 
@@ -70,7 +71,33 @@ data class LensCapabilities(
     val activeArray: IntRect = IntRect(0, 0, 4096, 3072),
     /** CFA pattern string, e.g. "GBRG" — dump-verified for both public IDs (report lines 2466/3309). */
     val cfaPattern: String = "GBRG",
+    // Pass 8: runtime gates read from characteristics (UNKNOWN = absent key).
+    val focusDistanceCalibration: Int = 0,
+    val supportsManualSensor: Boolean = false,
+    val supportsRawCapability: Boolean = false,
+    val lensFocusDistanceInRequests: Boolean = false,
+    val lensFocusDistanceInResults: Boolean = false,
+    val lensStateInResults: Boolean = false,
+    val rawMinFrameDurationNs: Long = 0L,
+    val focalLengthMm: Float = 0f,
+    val aperture: Float = 0f,
+    val sensorPhysicalWidthMm: Float = 0f,
+    val sensorPhysicalHeightMm: Float = 0f,
+    val blackLevels: List<Int> = listOf(64, 64, 64, 64),
 ) {
+    val pixelPitchM: Float
+        get() = if (sensorPhysicalWidthMm > 0f && rawSize != null) {
+            sensorPhysicalWidthMm / 1000f / rawSize.width
+        } else 0f
+
+    /** Pass 8A gate: RAW + manual sensor on this lens (runtime values). */
+    val longExposureSupported: Boolean
+        get() = rawSize != null && supportsRawCapability && supportsManualSensor
+
+    /** Pass 8B gate: camera 0 only, with every required key present. */
+    val focusBracketSupported: Boolean
+        get() = lens == CameraLens.MAIN && supportsManualSensor &&
+            lensFocusDistanceInRequests && lensFocusDistanceInResults && minFocusDistance > 0f
     companion object {
         fun fromCharacteristics(
             cameraId: String,
@@ -129,6 +156,25 @@ data class LensCapabilities(
             val blackLevel = blackPattern?.getOffsetForIndex(0, 0) ?: 64
             val whiteLevel = chars.get(CameraCharacteristics.SENSOR_INFO_WHITE_LEVEL) ?: 1023
 
+            // Pass 8 runtime evidence: absent key = UNKNOWN (0/false), and the
+            // dependent modes stay hidden (docs/research-pass-8.md §1.3/§4).
+            val capabilities = chars.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES)
+                ?: intArrayOf()
+            val resultKeys = chars.availableCaptureResultKeys.orEmpty()
+            val physical = chars.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE)
+            val rawMinFrameNs = raw?.let { size ->
+                runCatching { map?.getOutputMinFrameDuration(ImageFormat.RAW_SENSOR, size) }
+                    .getOrNull() ?: 0L
+            } ?: 0L
+            val blackLevels = if (blackPattern != null) {
+                listOf(
+                    blackPattern.getOffsetForIndex(0, 0),
+                    blackPattern.getOffsetForIndex(1, 0),
+                    blackPattern.getOffsetForIndex(0, 1),
+                    blackPattern.getOffsetForIndex(1, 1),
+                )
+            } else listOf(64, 64, 64, 64)
+
             return LensCapabilities(
                 cameraId = cameraId,
                 lens = lens,
@@ -175,6 +221,26 @@ data class LensCapabilities(
                     IntRect(it.left, it.top, it.right, it.bottom)
                 } ?: IntRect(0, 0, if (lens == CameraLens.MAIN) 4080 else 4096, 3072),
                 cfaPattern = "GBRG",
+                focusDistanceCalibration = chars.get(
+                    CameraCharacteristics.LENS_INFO_FOCUS_DISTANCE_CALIBRATION,
+                ) ?: 0,
+                supportsManualSensor = capabilities.contains(
+                    CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR,
+                ),
+                supportsRawCapability = capabilities.contains(
+                    CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_RAW,
+                ),
+                lensFocusDistanceInRequests = CaptureRequest.LENS_FOCUS_DISTANCE in keys,
+                lensFocusDistanceInResults = CaptureResult.LENS_FOCUS_DISTANCE in resultKeys,
+                lensStateInResults = CaptureResult.LENS_STATE in resultKeys,
+                rawMinFrameDurationNs = rawMinFrameNs,
+                focalLengthMm = chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)
+                    ?.firstOrNull() ?: 0f,
+                aperture = chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_APERTURES)
+                    ?.firstOrNull() ?: 0f,
+                sensorPhysicalWidthMm = physical?.width ?: 0f,
+                sensorPhysicalHeightMm = physical?.height ?: 0f,
+                blackLevels = blackLevels,
             )
         }
 

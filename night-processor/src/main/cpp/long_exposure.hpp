@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <cstring>
 #include <vector>
 
@@ -32,8 +33,8 @@ public:
         fallbackVar_ = fallbackSigma * fallbackSigma;
         for (int i = 0; i < 4; ++i) {
             black_[i] = blacks ? int(blacks[i] + 0.5f) : 64;
-            noise_[i * 2] = noise ? noise[i * 2] : std::nan("");
-            noise_[i * 2 + 1] = noise ? noise[i * 2 + 1] : std::nan("");
+            noise_[i * 2] = noise ? noise[i * 2] : std::numeric_limits<float>::quiet_NaN();
+            noise_[i * 2 + 1] = noise ? noise[i * 2 + 1] : std::numeric_limits<float>::quiet_NaN();
         }
         const size_t n = static_cast<size_t>(w) * h;
         sum_.assign(n, 0);
@@ -271,8 +272,14 @@ private:
     int w_ = 0, h_ = 0, white_ = 1023;
     bool trails_ = false;
     int black_[4] = {64, 64, 64, 64};
-    float noise_[8] = {std::nan(""), std::nan(""), std::nan(""), std::nan(""),
-                       std::nan(""), std::nan(""), std::nan(""), std::nan("")};
+    float noise_[8] = {std::numeric_limits<float>::quiet_NaN(),
+                       std::numeric_limits<float>::quiet_NaN(),
+                       std::numeric_limits<float>::quiet_NaN(),
+                       std::numeric_limits<float>::quiet_NaN(),
+                       std::numeric_limits<float>::quiet_NaN(),
+                       std::numeric_limits<float>::quiet_NaN(),
+                       std::numeric_limits<float>::quiet_NaN(),
+                       std::numeric_limits<float>::quiet_NaN()};
     float fallbackVar_ = 144.f;
     std::vector<uint32_t> sum_;
     std::vector<uint16_t> peak_;

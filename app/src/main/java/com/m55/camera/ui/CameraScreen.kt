@@ -370,8 +370,9 @@ private fun Viewfinder(
                     fontSize = if (state.countdown > 0) 32.sp else 13.sp, fontWeight = FontWeight.Bold)
                 state.longExposureRun?.let { run ->
                     Text(
-                        "frames ${run.frames} · %.1fs/${run.presetSeconds}s · gap %.0fms%s".format(
-                            Locale.US, run.elapsedMs / 1000f, run.largestGapMs,
+                        String.format(
+                            Locale.US, "frames ${run.frames} · %.1fs/${run.presetSeconds}s · gap %.0fms%s",
+                            run.elapsedMs / 1000f, run.largestGapMs,
                             if (run.moved) " · MOVED" else "",
                         ),
                         color = if (run.moved) ProRed else Color.LightGray,

@@ -66,6 +66,10 @@ data class LensCapabilities(
      * Resolved once per lens; bursts and preview/video never set the key.
      */
     val stillAberrationMode: Int? = null,
+    /** Active array in sensor coordinates (for touch mapping / focus loupe). */
+    val activeArray: IntRect = IntRect(0, 0, 4096, 3072),
+    /** CFA pattern string, e.g. "GBRG" — dump-verified for both public IDs (report lines 2466/3309). */
+    val cfaPattern: String = "GBRG",
 ) {
     companion object {
         fun fromCharacteristics(
@@ -167,6 +171,10 @@ data class LensCapabilities(
                     CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE in keys,
                     singleFrameStill = true,
                 ),
+                activeArray = chars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)?.let {
+                    IntRect(it.left, it.top, it.right, it.bottom)
+                } ?: IntRect(0, 0, if (lens == CameraLens.MAIN) 4080 else 4096, 3072),
+                cfaPattern = "GBRG",
             )
         }
 

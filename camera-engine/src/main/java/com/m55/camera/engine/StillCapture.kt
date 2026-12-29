@@ -16,6 +16,9 @@ import kotlin.math.roundToInt
 internal sealed interface RawFrame {
     data class Packed(val bytes: ByteBuffer) : RawFrame
     data class Night(val slot: Int) : RawFrame
+
+    /** Pass-7 durable spool: plane copied to `frame<acquisitionIndex>.raw` in the job dir. */
+    data class Spool(val acquisitionIndex: Int, val timestamp: Long) : RawFrame
 }
 
 internal typealias StillFrame = FramePairer.Frame<TotalCaptureResult, RawFrame, ByteBuffer>
@@ -26,6 +29,8 @@ internal class StillCapture(
     private val controls: ManualControlsState,
     requests: CameraRequests,
     val orientation: Int,
+    /** Non-null for durable Night/AEB captures: RAW planes spool to disk instead of RAM/native. */
+    val spool: SpoolSession? = null,
 ) : AutoCloseable {
     val mode = state.captureMode
     val caps = requests.caps
@@ -34,6 +39,8 @@ internal class StillCapture(
     val ltm = state.localToneMappingEnabled
     val aebFusion = state.aebFusionEnabled && state.captureMode == CaptureMode.AEB
     val portrait = state.portrait
+    val colorLook = state.colorLook
+    val customLookName = state.customLookName
     private val base = requests.base(controls)
     private val exposures: List<Exposure> = when (mode) {
         CaptureMode.NIGHT -> {
@@ -59,7 +66,7 @@ internal class StillCapture(
     val pairer = FramePairer<TotalCaptureResult, RawFrame, ByteBuffer>(
         outputs, SystemClock.uptimeMillis() + exposureMs + 12_000L,
     )
-    val night = if (mode == CaptureMode.NIGHT) NightBurstProcessor() else null
+    val night = if (mode == CaptureMode.NIGHT && spool == null) NightBurstProcessor() else null
     init { check(CaptureMemoryLane.acquire(this)) { "Previous capture is still finishing" } }
 
     private fun scale(multiplier: Double, ceiling: Long): Exposure {
@@ -118,10 +125,22 @@ internal class StillCapture(
             ImageFormat.RAW_SENSOR -> {
                 val size = checkNotNull(caps.rawSize)
                 require(image.width == size.width && image.height == size.height)
-                val data = if (night != null) RawFrame.Night(night.addFrame(image)) else {
-                    val plane = image.planes.single()
-                    require(plane.pixelStride == 2)
-                    RawFrame.Packed(packRaw(plane.buffer, plane.rowStride, size.width, size.height))
+                val data = when {
+                    spool != null -> {
+                        val plane = image.planes.single()
+                        val index = spool.nextAcquisitionIndex()
+                        spool.store.writeFrame(
+                            spool.dir, index, plane.buffer.slice(), plane.rowStride,
+                            plane.pixelStride, size.width, size.height,
+                        )
+                        RawFrame.Spool(index, ts)
+                    }
+                    night != null -> RawFrame.Night(night.addFrame(image))
+                    else -> {
+                        val plane = image.planes.single()
+                        require(plane.pixelStride == 2)
+                        RawFrame.Packed(packRaw(plane.buffer, plane.rowStride, size.width, size.height))
+                    }
                 }
                 pairer.raw(ts, data)
             }
@@ -133,6 +152,7 @@ internal class StillCapture(
         try {
             pairer.clear()
             night?.close()
+            spool?.abort() // no-op once the job has committed
         } finally { CaptureMemoryLane.release(this) }
     }
 }

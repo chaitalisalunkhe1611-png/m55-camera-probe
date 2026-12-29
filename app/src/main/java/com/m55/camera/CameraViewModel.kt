@@ -1,9 +1,18 @@
 package com.m55.camera
 
 import android.content.Context
+import android.content.Intent
 import android.graphics.Bitmap
+import android.media.MediaActionSound
+import android.os.SystemClock
 import android.view.Surface
+import androidx.core.content.ContextCompat
 import com.m55.camera.engine.AnalysisFlags
+import com.m55.camera.engine.ColorLook
+import com.m55.camera.engine.CubeLutParser
+import com.m55.camera.engine.HapticEngine
+import com.m55.camera.engine.LevelSnapGate
+import com.m55.camera.engine.LookResolver
 import com.m55.camera.engine.VideoQuality
 import com.m55.camera.engine.CameraController
 import com.m55.camera.engine.CameraEngineState
@@ -11,10 +20,15 @@ import com.m55.camera.engine.CaptureMode
 import com.m55.camera.engine.ManualControlsState
 import com.m55.camera.engine.PreviewAnalysisState
 import com.m55.camera.engine.WhiteBalanceMode
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import java.io.InputStream
 
 enum class ManualTab(val label: String) {
     ISO("ISO"),
@@ -34,9 +48,18 @@ data class HudOverlayState(
     val showZebras: Boolean = false,
 )
 
-class CameraViewModel(appContext: Context, private val shutterFeedback: () -> Unit = {}) {
+class CameraViewModel(private val appContext: Context, private val haptics: HapticEngine) {
     private val controller = CameraController(appContext)
     private val presetRepo = ProPresetRepository(appContext)
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val shutterSoundPlayer = MediaActionSound()
+    private val levelGate = LevelSnapGate()
+
+    /** Regional shutter-sound mandate: when true the sound cannot be disabled (pass 7 §3B). */
+    val shutterSoundForced: Boolean =
+        runCatching { MediaActionSound.mustPlayShutterSound() }.getOrDefault(false)
+
+    val queueState = controller.queueState
 
     val engineState: StateFlow<CameraEngineState> = controller.engineState
     val manualControls: StateFlow<ManualControlsState> = controller.manualControls
@@ -57,6 +80,10 @@ class CameraViewModel(appContext: Context, private val shutterFeedback: () -> Un
     init {
         val h = _hudState.value
         controller.setAnalysisFlags(AnalysisFlags(h.showHistogram, h.showFocusPeaking, h.showZebras))
+        controller.queueServiceStarter = { startQueueService() }
+        scope.launch(Dispatchers.IO) {
+            runCatching { shutterSoundPlayer.load(MediaActionSound.SHUTTER_CLICK) }
+        }
     }
     private fun saveHud() {
         val h = _hudState.value
@@ -69,7 +96,19 @@ class CameraViewModel(appContext: Context, private val shutterFeedback: () -> Un
     private val _presets = MutableStateFlow(presetRepo.loadAll())
     val presets: StateFlow<List<ProPreset>> = _presets.asStateFlow()
 
-    fun onResumeWithPermission() = controller.start()
+    fun onResumeWithPermission() {
+        controller.start()
+        if (controller.queueState.value.pendingCount > 0) startQueueService()
+    }
+
+    /** Foreground service for the durable queue; refusal is fine (in-process + recovery cover it). */
+    fun startQueueService() {
+        runCatching {
+            ContextCompat.startForegroundService(
+                appContext, Intent(appContext, MediaProcessingService::class.java),
+            )
+        }
+    }
 
     fun onPause() = controller.stop()
 
@@ -83,13 +122,88 @@ class CameraViewModel(appContext: Context, private val shutterFeedback: () -> Un
     fun onDeviceOrientationChanged(degrees: Int) = controller.updateDeviceOrientation(degrees)
 
     fun onRollDegreesChanged(rollDeg: Float) {
-        if (rollDeg.isFinite()) roll.value = rollDeg
+        if (!rollDeg.isFinite()) return
+        roll.value = rollDeg
+        val st = engineState.value
+        // Pass 7 §3B: one CONFIRM on entering ±0.5° (pure gate, host-tested);
+        // never while capturing or recording.
+        if (!st.isCapturing && !st.video.active && _hudState.value.showLevel &&
+            levelGate.onRoll(rollDeg, SystemClock.uptimeMillis())
+        ) {
+            haptics.levelSnap()
+        }
     }
 
     fun shutter() {
         val state = engineState.value
-        if (state.ready && (!state.busy || state.video.active || state.countdown > 0 || state.canCancelCapture)) shutterFeedback()
+        val capture = state.ready &&
+            (!state.busy || state.video.active || state.countdown > 0 || state.canCancelCapture)
+        // No haptics or shutter sound during an exposure or video recording.
+        val quiet = state.isCapturing || state.video.active
+        val playSound = capture && !quiet && (state.shutterSound || shutterSoundForced)
+        if (capture && !quiet) {
+            val awaitClick = state.captureMode == CaptureMode.NIGHT || state.captureMode == CaptureMode.AEB
+            if (awaitClick) {
+                // Night/AEB: click first, wait for it to finish, then expose.
+                scope.launch {
+                    haptics.shutterClickAndAwait()
+                    if (playSound) runCatching { shutterSoundPlayer.play(MediaActionSound.SHUTTER_CLICK) }
+                    controller.shutter()
+                }
+                return
+            }
+            haptics.shutterClick()
+            if (playSound) runCatching { shutterSoundPlayer.play(MediaActionSound.SHUTTER_CLICK) }
+        }
         controller.shutter()
+    }
+
+    /** Dial detent tick (the dial owns the pure [com.m55.camera.engine.DetentTracker]). */
+    fun detentTick(dense: Boolean) {
+        val st = engineState.value
+        if (!st.isCapturing && !st.video.active) haptics.detent(dense)
+    }
+
+    fun loupeFocusMoved() = controller.loupeFocusMoved()
+    fun loupePanned(viewDx: Float, viewDy: Float) = controller.loupePanned(viewDx, viewDy)
+
+    fun retryQueueJob(jobId: String) = controller.retryQueueJob(jobId)
+    fun deleteQueueJob(jobId: String) = controller.deleteQueueJob(jobId)
+
+    fun setColorLook(look: ColorLook) = controller.setColorLook(look, null)
+    fun setCustomLook(name: String?) = controller.setColorLook(engineState.value.colorLook, name)
+    fun setShutterSound(enabled: Boolean) = controller.setShutterSound(enabled)
+
+    fun customLooks(): List<String> =
+        runCatching { LookResolver.listCustom(appContext.filesDir) }.getOrDefault(emptyList())
+
+    /**
+     * Copy a picked .cube into private storage (≤16 MB), validate it, and
+     * select it. Returns an error message, or null on success. Runs on the
+     * caller's thread — the picker callback should invoke it off-main.
+     */
+    fun importCube(displayName: String, input: InputStream): String? {
+        val safe = LookResolver.sanitize(displayName)
+        val bytes = runCatching {
+            val out = java.io.ByteArrayOutputStream()
+            val buf = ByteArray(64 * 1024)
+            var total = 0L
+            while (true) {
+                val n = input.read(buf)
+                if (n < 0) break
+                total += n
+                if (total > 16L * 1024 * 1024) throw IllegalArgumentException("File is over 16 MB")
+                out.write(buf, 0, n)
+            }
+            out.toByteArray()
+        }.getOrElse { return it.message ?: "Cannot read file" }
+        val error = runCatching { CubeLutParser.parseCanonical(String(bytes, Charsets.UTF_8)) }.exceptionOrNull()
+        if (error != null) return error.message ?: "Invalid .cube file"
+        return runCatching {
+            val dir = LookResolver.customDir(appContext.filesDir).apply { mkdirs() }
+            java.io.File(dir, safe).writeBytes(bytes)
+            controller.setColorLook(engineState.value.colorLook, safe)
+        }.exceptionOrNull()?.let { it.message ?: "Cannot store look" }
     }
     fun cancelCapture() = controller.cancelCapture()
     fun retry() = controller.retry()

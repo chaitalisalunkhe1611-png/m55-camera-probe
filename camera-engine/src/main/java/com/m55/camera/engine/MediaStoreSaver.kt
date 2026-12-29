@@ -92,7 +92,7 @@ internal object MediaStoreSaver {
                         RawCorrections.hotPixels(checkNotNull(raw).bytes, size.width, size.height)
                     }
                     if (raw != null) batch.dng(if (corrected) "${base}_HOTPIX" else base, shot, frame.result, raw.bytes)
-                    val jpeg = batch.original(base, checkNotNull(frame.jpeg))
+                    val jpeg = batch.original(base, lookJpegBytes(context, shot, checkNotNull(frame.jpeg)))
                     SavedShot(jpeg, if (corrected) "Saved corrected DNG + original JPG" else if (raw == null) "Saved JPG" else "Saved RAW + JPG")
                 }
                 CaptureMode.AEB -> {
@@ -100,7 +100,7 @@ internal object MediaStoreSaver {
                     frames.forEachIndexed { i, frame ->
                         batch.dng("${base}_${tags[i]}", shot, frame.result, (frame.raw as RawFrame.Packed).bytes)
                     }
-                    val jpeg = batch.original("${base}_0EV", checkNotNull(frames[1].jpeg))
+                    val jpeg = batch.original("${base}_0EV", lookJpegBytes(context, shot, checkNotNull(frames[1].jpeg)))
                     val fused = if (shot.aebFusion) batch.aebFusion(base, shot, frames) else null
                     SavedShot(jpeg, when {
                         fused != null -> "Saved AEB · 3 DNG + JPG + HDR"
@@ -109,10 +109,12 @@ internal object MediaStoreSaver {
                     })
                 }
                 CaptureMode.NIGHT -> batch.night(base, shot, frames)
-                CaptureMode.PORTRAIT -> batch.portrait(base, shot.portrait, checkNotNull(frames.single().jpeg))
+                CaptureMode.PORTRAIT -> batch.portrait(base, shot, checkNotNull(frames.single().jpeg), context.filesDir)
                 else -> error("Unexpected still mode")
             }
             batch.publish()
+            LookIndex.record(context.filesDir, saved.media.displayName,
+                LookResolver.label(shot.colorLook, shot.customLookName))
             saved
         }
     }
@@ -178,31 +180,65 @@ internal object MediaStoreSaver {
         }
     }
 
-    private fun PendingMedia.portrait(base: String, settings: PortraitSettings, source: ByteBuffer): SavedShot {
-        val result = runCatching { PortraitCapture.render(source, settings.aperture) }
+    private fun PendingMedia.portrait(
+        base: String, shot: StillCapture, source: ByteBuffer, filesDir: java.io.File,
+    ): SavedShot {
+        val settings = shot.portrait
+        val result = runCatching { PortraitCapture.renderWithBefore(source, settings.aperture) }
             .onFailure { Log.w(DeviceProfile.LOG_TAG, "Portrait processing failed", it) }
-        val bitmap = result.getOrNull()
+        val pair = result.getOrNull()
+        val bitmap = pair?.first
+        val before = pair?.second
         if (bitmap == null) {
+            before?.recycle()
             val reason = if (result.isSuccess) "No clear person" else "Portrait unavailable"
             return SavedShot(original("${base}_CLEAN", source), "$reason · saved original")
         }
         try {
+            if (before != null) {
+                runCatching {
+                    BeforeCache.write(BeforeCache.dir(filesDir), base) { out ->
+                        check(before.compress(Bitmap.CompressFormat.JPEG, 90, out)) { "before encode failed" }
+                    }
+                }.onFailure { Log.w(DeviceProfile.LOG_TAG, "Portrait before-preview failed", it) }
+            }
+            val lut = LookResolver.resolve(filesDir, shot.colorLook, shot.customLookName)
+            if (lut != null) {
+                runCatching { HeavyWorkGate.withGate { HalJpegLooker.applyLookToBitmap(bitmap, lut) } }
+                    .onFailure { Log.w(DeviceProfile.LOG_TAG, "Portrait look failed; saving unlooked render", it) }
+            }
             if (settings.saveOriginal) original("${base}_CLEAN", source)
             return SavedShot(jpeg(base, bitmap), if (settings.saveOriginal) "Saved portrait + original" else "Saved portrait")
         } finally {
             bitmap.recycle()
+            before?.recycle()
         }
     }
 
+    /**
+     * Pass-7 HAL-JPEG look: decode -> LUT -> encode q97 -> EXIF copy. The
+     * Original look returns [jpeg] untouched (bit-exact); any failure keeps
+     * the original HAL bytes. Caller must NOT hold [HeavyWorkGate] (the
+     * semaphore is not reentrant) — this helper takes it itself.
+     */
+    internal fun lookJpegBytes(context: Context, shot: StillCapture, jpeg: ByteBuffer): ByteBuffer {
+        val lut = LookResolver.resolve(context.filesDir, shot.colorLook, shot.customLookName) ?: return jpeg
+        val bytes = ByteArray(jpeg.remaining()).also { jpeg.duplicate().get(it) }
+        val looked = runCatching { HeavyWorkGate.withGate { HalJpegLooker.applyLookJpeg(context, bytes, lut) } }
+            .onFailure { Log.w(DeviceProfile.LOG_TAG, "HAL JPEG look failed; keeping original bytes", it) }
+            .getOrDefault(bytes)
+        return if (looked === bytes) jpeg else ByteBuffer.wrap(looked)
+    }
+
     /** SENSOR_NOISE_PROFILE is 4 android.util.Pair (S, O) entries; flatten for the native packer. */
-    private fun noiseProfileDoubles(result: TotalCaptureResult): DoubleArray? {
+    internal fun noiseProfileDoubles(result: TotalCaptureResult): DoubleArray? {
         val pairs = result[CaptureResult.SENSOR_NOISE_PROFILE] ?: return null
         if (pairs.size != 4) return null
         return DoubleArray(8) { i -> if (i % 2 == 0) pairs[i / 2].first else pairs[i / 2].second }
     }
 
     /** White-balance multipliers for the native renderer: [red, green, green, blue]. */
-    private fun renderWb(result: TotalCaptureResult): FloatArray {
+    internal fun renderWb(result: TotalCaptureResult): FloatArray {
         val gains = result[CaptureResult.COLOR_CORRECTION_GAINS]
         return ColorPipeline.wbGains(
             gains?.red ?: 1.6f,
@@ -213,7 +249,7 @@ internal object MediaStoreSaver {
     }
 
     /** Per-shot transform when usable, else the D50 forward matrix composed to linear sRGB; empty = no colour. */
-    private fun renderColorMatrix(result: TotalCaptureResult): FloatArray {
+    internal fun renderColorMatrix(result: TotalCaptureResult): FloatArray {
         val transform = result[CaptureResult.COLOR_CORRECTION_TRANSFORM]?.let { cst ->
             // ColorSpaceTransform.getElement is (column, row) returning Rational;
             // store the 3x3 row-major floats the native expects.
@@ -224,7 +260,7 @@ internal object MediaStoreSaver {
     }
 
     /** Remaining-correction shading gains + (cols, rows); empty pair when the map is absent or out of contract. */
-    private fun shadingGains(map: LensShadingMap?): Pair<FloatArray, Pair<Int, Int>> {
+    internal fun shadingGains(map: LensShadingMap?): Pair<FloatArray, Pair<Int, Int>> {
         if (map == null || map.rowCount < 2 || map.columnCount < 2 ||
             map.rowCount > 64 || map.columnCount > 64
         ) return FloatArray(0) to (0 to 0)

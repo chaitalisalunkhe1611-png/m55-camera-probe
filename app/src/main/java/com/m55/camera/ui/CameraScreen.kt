@@ -2,6 +2,7 @@ package com.m55.camera.ui
 
 import android.content.Intent
 import android.graphics.Bitmap
+import android.os.SystemClock
 import android.util.Size
 import android.view.SurfaceHolder
 import android.view.SurfaceView
@@ -9,11 +10,16 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectTransformGestures
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxScope
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -21,6 +27,7 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
@@ -28,20 +35,30 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
@@ -59,6 +76,8 @@ import com.m55.camera.CameraViewModel
 import com.m55.camera.HudOverlayState
 import com.m55.camera.engine.CameraEngineState
 import com.m55.camera.engine.CameraLens
+import com.m55.camera.engine.ColorLook
+import com.m55.camera.engine.JobState
 import com.m55.camera.engine.CaptureFormat
 import com.m55.camera.engine.CaptureMode
 import com.m55.camera.engine.RecordingStage
@@ -72,6 +91,7 @@ import com.m55.camera.ui.theme.ProRed
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.util.Locale
+import kotlin.math.roundToInt
 
 @Composable
 fun CameraScreen(
@@ -86,8 +106,13 @@ fun CameraScreen(
         return
     }
     val state by viewModel.engineState.collectAsStateWithLifecycle()
-    val controls by viewModel.manualControls.collectAsStateWithLifecycle()
+    // Pass 7 (§6): manualControls is collected inside ManualControlsPanel /
+    // Tools / EvReticleSlider only — never at the root — so dial drags do
+    // not recompose the root or the preview host (see RecompositionProbe).
     val hud by viewModel.hudState.collectAsStateWithLifecycle()
+    SideEffect { RecompositionProbe.root++ }
+    var showReview by remember { mutableStateOf(false) }
+    var showQueue by remember { mutableStateOf(false) }
     val mode = state.captureMode
     var savingPreset by remember { mutableStateOf(false) }
     if (savingPreset) SavePresetDialog(
@@ -102,33 +127,45 @@ fun CameraScreen(
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
         if (mode.isVideo) VideoSettingsRow(state, viewModel, onEnableMic)
-        key(mode) { Tools(state, hud, controls.aeAfLocked, viewModel) }
-        if (hud.showPresetsBar && mode.hasManualControls && !mode.isVideo && !state.busy) {
-            val presets by viewModel.presets.collectAsStateWithLifecycle()
-            PresetsStrip(presets, viewModel::applyPreset, viewModel::deletePreset, { savingPreset = true })
-        }
+        key(mode) { Tools(state, hud, viewModel) }
+        // Pass 7: the Pro drawer and presets strip overlay the viewfinder
+        // box — opening them never resizes or recreates the preview surface.
         Box(Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) {
-            Viewfinder(state, hud, viewModel, onOpenSettings)
-        }
-        if (mode.hasManualControls) {
-            ManualControlsPanel(
-                selectedTab = hud.selectedTab, controls = controls, capabilities = state.capabilities,
-                onSelectTab = viewModel::selectManualTab, onSetIso = viewModel::setIso,
-                onSetShutterNs = viewModel::setExposureTimeNs, onSetFocusDistance = viewModel::setFocusDistance,
-                onSetEvIndex = viewModel::setEvIndex, onSetWbMode = viewModel::setWhiteBalanceMode,
-                onSetWbKelvin = viewModel::setWhiteBalanceKelvin, onResetAll = viewModel::resetAllManual,
-                video = state.video.format?.quality?.takeIf { mode.isVideo },
-            )
-        } else if (mode == CaptureMode.PORTRAIT) {
-            ApertureSlider(state.portrait, !state.busy, viewModel)
+            Viewfinder(state, hud, viewModel, onOpenSettings, onOpenQueue = { showQueue = true }) {
+                if (hud.showPresetsBar && mode.hasManualControls && !mode.isVideo && !state.busy) {
+                    val presets by viewModel.presets.collectAsStateWithLifecycle()
+                    Box(
+                        Modifier.align(Alignment.TopCenter).padding(top = 48.dp),
+                    ) {
+                        PresetsStrip(presets, viewModel::applyPreset, viewModel::deletePreset, { savingPreset = true })
+                    }
+                }
+                if (mode.hasManualControls) {
+                    ManualControlsPanel(
+                        vm = viewModel,
+                        selectedTab = hud.selectedTab, capabilities = state.capabilities,
+                        onSelectTab = viewModel::selectManualTab,
+                        video = state.video.format?.quality?.takeIf { mode.isVideo },
+                        modifier = Modifier.align(Alignment.BottomCenter),
+                    )
+                } else if (mode == CaptureMode.PORTRAIT) {
+                    Box(Modifier.align(Alignment.BottomCenter)) {
+                        ApertureSlider(state.portrait, !state.busy, viewModel)
+                    }
+                }
+            }
         }
         ModeStrip(mode, !state.busy, viewModel::setCaptureMode)
-        ShutterRow(state, viewModel)
+        ShutterRow(state, viewModel, onOpenReview = { showReview = true })
     }
+    if (showQueue) QueueJobsDialog(viewModel) { showQueue = false }
+    if (showReview) QuickReviewSheet(viewModel) { showReview = false }
 }
 
 @Composable
-private fun Tools(state: CameraEngineState, hud: HudOverlayState, locked: Boolean, vm: CameraViewModel) {
+private fun Tools(state: CameraEngineState, hud: HudOverlayState, vm: CameraViewModel) {
+    val controls by vm.manualControls.collectAsStateWithLifecycle()
+    val locked = controls.aeAfLocked
     Row(
         Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 8.dp, vertical = 4.dp),
         horizontalArrangement = Arrangement.spacedBy(5.dp, Alignment.CenterHorizontally),
@@ -181,13 +218,33 @@ private fun Tools(state: CameraEngineState, hud: HudOverlayState, locked: Boolea
         if (mode.hasManualControls && !mode.isVideo) {
             HudToggleChip("PRESETS", hud.showPresetsBar, vm::togglePresetsBar, enabled = !state.busy)
         }
+        // Pass 7: colour look picker, shutter-sound toggle, queue status, probe.
+        LookChips(state, vm)
+        HudToggleChip(
+            "SND", state.shutterSound || vm.shutterSoundForced,
+            { vm.setShutterSound(!(state.shutterSound || vm.shutterSoundForced)) },
+            enabled = !vm.shutterSoundForced && !state.busy, activeColor = NightCyan,
+        )
+        if (state.queuePending > 0) {
+            HudToggleChip("SAVING ×${state.queuePending}", true, { vm.startQueueService() },
+                activeColor = NightCyan, enabled = !state.busy)
+        }
+        ProbeChip()
     }
 }
 
 @Composable
-private fun Viewfinder(state: CameraEngineState, hud: HudOverlayState, vm: CameraViewModel, settings: () -> Unit) {
+private fun Viewfinder(
+    state: CameraEngineState,
+    hud: HudOverlayState,
+    vm: CameraViewModel,
+    settings: () -> Unit,
+    onOpenQueue: () -> Unit,
+    overlay: @Composable BoxScope.() -> Unit = {},
+) {
     val size = state.previewSize
-    Box(
+    SideEffect { RecompositionProbe.previewHost++ }
+    BoxWithConstraints(
         Modifier.aspectRatio(size.height.toFloat() / size.width)
             .pointerInput(vm) {
                 detectTapGestures { p ->
@@ -196,6 +253,15 @@ private fun Viewfinder(state: CameraEngineState, hud: HudOverlayState, vm: Camer
             }
             .pointerInput(vm, state.canZoom) {
                 if (state.canZoom) detectTransformGestures { _, _, zoom, _ -> if (zoom != 1f) vm.zoomBy(zoom) }
+            }
+            .pointerInput(vm, state.focusLoupe.active) {
+                // Pass 7 focus loupe: drag pans the punched-in crop.
+                if (state.focusLoupe.active) detectDragGestures { change, amount ->
+                    if (this.size.width > 0 && this.size.height > 0) {
+                        vm.loupePanned(amount.x / this.size.width, amount.y / this.size.height)
+                        change.consume()
+                    }
+                }
             },
     ) {
         CameraSurface(size, vm)
@@ -203,7 +269,44 @@ private fun Viewfinder(state: CameraEngineState, hud: HudOverlayState, vm: Camer
         if (hud.showGrid) RuleOfThirdsGrid()
         if (hud.showLevel) HorizonLevelOverlay(vm)
         FocusReticleOverlay(state.focusReticle)
+        state.focusReticle?.let { reticle ->
+            // Pass 7: vertical EV slider beside the tap reticle (hidden in manual exposure).
+            Box(
+                Modifier.offset(
+                    x = (maxWidth * reticle.normX + 20.dp).coerceIn(0.dp, maxOf(0.dp, maxWidth - 48.dp)),
+                    y = (maxHeight * reticle.normY - 70.dp).coerceIn(0.dp, maxOf(0.dp, maxHeight - 140.dp)),
+                ),
+            ) {
+                EvReticleSlider(state, vm)
+            }
+        }
         LiveReadout(state.thermalState, vm, Modifier.align(Alignment.TopCenter).padding(top = 6.dp))
+        if (state.focusLoupe.active) {
+            Text(
+                "Focus zoom", color = Color.White, fontSize = 11.sp, fontFamily = FontFamily.Monospace,
+                modifier = Modifier.align(Alignment.TopCenter).padding(top = 34.dp)
+                    .background(HudPill, RoundedCornerShape(6.dp)).padding(horizontal = 8.dp, vertical = 4.dp)
+                    .semantics { contentDescription = "Focus zoom active" },
+            )
+        }
+        if (state.queuePending > 0) {
+            Text(
+                "Saving ×${state.queuePending}", color = Color.White, fontSize = 11.sp,
+                fontFamily = FontFamily.Monospace,
+                modifier = Modifier.align(Alignment.TopStart).padding(top = 40.dp, start = 6.dp)
+                    .background(HudPill, RoundedCornerShape(6.dp))
+                    .clickable { onOpenQueue() }
+                    .semantics { contentDescription = "Saving queue, ${state.queuePending} pending" }
+                    .padding(horizontal = 8.dp, vertical = 4.dp),
+            )
+        }
+        state.queuePausedReason?.let { reason ->
+            Text(
+                reason, color = ProAmber, fontSize = 11.sp, fontFamily = FontFamily.Monospace,
+                modifier = Modifier.align(Alignment.TopCenter).padding(top = 64.dp)
+                    .background(HudPill, RoundedCornerShape(6.dp)).padding(horizontal = 8.dp, vertical = 4.dp),
+            )
+        }
         if (hud.showHistogram) {
             LumaHistogramOverlay(vm, Modifier.align(Alignment.TopEnd).padding(top = 40.dp, end = 6.dp))
         }
@@ -247,6 +350,7 @@ private fun Viewfinder(state: CameraEngineState, hud: HudOverlayState, vm: Camer
                 if (state.canCancelCapture) HudToggleChip("CANCEL", false, vm::cancelCapture)
             }
         }
+        overlay()
     }
 }
 
@@ -308,7 +412,7 @@ private fun ModeStrip(mode: CaptureMode, enabled: Boolean, onMode: (CaptureMode)
 }
 
 @Composable
-private fun ShutterRow(state: CameraEngineState, vm: CameraViewModel) {
+private fun ShutterRow(state: CameraEngineState, vm: CameraViewModel, onOpenReview: () -> Unit) {
     val mode = state.captureMode
     val active = state.video.active
     val accent = accent(mode)
@@ -322,7 +426,7 @@ private fun ShutterRow(state: CameraEngineState, vm: CameraViewModel) {
     }
     Row(Modifier.fillMaxWidth().padding(horizontal = 25.dp, vertical = 6.dp),
         horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-        GalleryThumbnail(state.lastSavedMedia, !state.busy)
+        GalleryThumbnail(state.lastSavedMedia, !state.busy, onOpenReview)
         Box(
             Modifier.size(74.dp).clip(CircleShape).border(3.dp, if (enabled) Color.White else Color.DarkGray, CircleShape)
                 .semantics { contentDescription = action }.clickable(enabled = enabled, onClick = vm::shutter),
@@ -353,7 +457,7 @@ private fun ShutterRow(state: CameraEngineState, vm: CameraViewModel) {
 }
 
 @Composable
-private fun GalleryThumbnail(media: SavedMediaInfo?, enabled: Boolean) {
+private fun GalleryThumbnail(media: SavedMediaInfo?, enabled: Boolean, onOpenReview: () -> Unit) {
     val context = LocalContext.current
     var bitmap by remember(media?.uri) { mutableStateOf<Bitmap?>(null) }
     LaunchedEffect(media?.uri) {
@@ -363,11 +467,7 @@ private fun GalleryThumbnail(media: SavedMediaInfo?, enabled: Boolean) {
     }
     Box(Modifier.size(54.dp).clip(RoundedCornerShape(10.dp)).background(HudPill)
         .clickable(enabled = enabled && media != null) {
-            if (media != null) {
-                val intent = Intent(Intent.ACTION_VIEW).setDataAndType(media.uri, media.mimeType)
-                    .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                runCatching { context.startActivity(intent) }
-            }
+            if (media != null) onOpenReview()
         }, contentAlignment = Alignment.Center) {
         val thumbnail = bitmap
         if (thumbnail != null) {
@@ -375,6 +475,171 @@ private fun GalleryThumbnail(media: SavedMediaInfo?, enabled: Boolean) {
         } else Text("LAST", color = Color.LightGray, fontSize = 11.sp)
         if (media?.mimeType == "video/mp4") Text("▶", color = Color.White, fontSize = 20.sp)
     }
+}
+
+/**
+ * Pass 7: vertical EV slider beside the tap reticle. Hidden when AE is off
+ * (manual exposure). Collects manual controls locally so dragging it does
+ * not recompose the preview host; commits are throttled to 60 Hz.
+ */
+@Composable
+private fun EvReticleSlider(state: CameraEngineState, vm: CameraViewModel) {
+    val caps = state.capabilities ?: return
+    val controls by vm.manualControls.collectAsStateWithLifecycle()
+    if (controls.isManualExposure) return
+    val minEv = caps.evRange.lower
+    val maxEv = caps.evRange.upper
+    if (maxEv <= minEv) return
+    val fraction = (controls.evIndex - minEv).toFloat() / (maxEv - minEv).toFloat()
+    var localFraction by remember { mutableFloatStateOf(fraction) }
+    LaunchedEffect(fraction) { localFraction = fraction }
+    var lastSentMs by remember { mutableLongStateOf(0L) }
+    val zeroFraction = -minEv.toFloat() / (maxEv - minEv).toFloat()
+    Box(
+        Modifier.size(28.dp, 140.dp)
+            .semantics {
+                contentDescription = "Exposure compensation ${controls.evIndex * caps.evStep} EV"
+            }
+            .pointerInput(caps) {
+                detectVerticalDragGestures { change, amount ->
+                    change.consume()
+                    localFraction = (localFraction - amount / size.height).coerceIn(0f, 1f)
+                    val now = SystemClock.uptimeMillis()
+                    if (now - lastSentMs >= 16L) {
+                        lastSentMs = now
+                        vm.setEvIndex(
+                            (minEv + (localFraction * (maxEv - minEv)).roundToInt()).coerceIn(minEv, maxEv),
+                        )
+                    }
+                }
+            },
+    ) {
+        Canvas(Modifier.fillMaxSize()) {
+            val cx = size.width / 2f
+            val top = 6.dp.toPx()
+            val bottom = size.height - 6.dp.toPx()
+            drawLine(
+                Color.White.copy(alpha = 0.6f), Offset(cx, top), Offset(cx, bottom),
+                strokeWidth = 3.dp.toPx(), cap = StrokeCap.Round,
+            )
+            val zeroY = top + zeroFraction * (bottom - top)
+            drawLine(
+                ProAmber, Offset(cx - 7.dp.toPx(), zeroY), Offset(cx + 7.dp.toPx(), zeroY),
+                strokeWidth = 2.dp.toPx(), cap = StrokeCap.Round,
+            )
+            val thumbY = top + localFraction * (bottom - top)
+            drawCircle(ProAmber, radius = 6.dp.toPx(), center = Offset(cx, thumbY))
+            drawCircle(Color.White, radius = 2.5.dp.toPx(), center = Offset(cx, thumbY))
+        }
+    }
+}
+
+/** Pass 7 colour-look picker + `.cube` import (system picker, private copy). */
+@Composable
+private fun androidx.compose.foundation.layout.RowScope.LookChips(state: CameraEngineState, vm: CameraViewModel) {
+    val context = LocalContext.current
+    var customNames by remember { mutableStateOf(vm.customLooks()) }
+    var importError by remember { mutableStateOf<String?>(null) }
+    val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) {
+            val name = runCatching {
+                context.contentResolver.query(
+                    uri, arrayOf(android.provider.OpenableColumns.DISPLAY_NAME), null, null, null,
+                )?.use { c -> if (c.moveToFirst()) c.getString(0) else null }
+            }.getOrNull() ?: "custom.cube"
+            Thread {
+                val error = runCatching {
+                    context.contentResolver.openInputStream(uri)?.use { vm.importCube(name, it) }
+                        ?: "Cannot open file"
+                }.getOrElse { it.message ?: "Import failed" }
+                android.os.Handler(android.os.Looper.getMainLooper()).post {
+                    importError = error
+                    customNames = vm.customLooks()
+                }
+            }.start()
+        }
+    }
+    ColorLook.entries.forEach { look ->
+        HudToggleChip(
+            look.label.uppercase(Locale.US), state.customLookName == null && state.colorLook == look,
+            { vm.setColorLook(look) }, enabled = !state.busy, activeColor = NightCyan,
+        )
+    }
+    customNames.forEach { name ->
+        HudToggleChip(
+            name.removeSuffix(".cube").uppercase(Locale.US), state.customLookName == name,
+            { vm.setCustomLook(name) }, enabled = !state.busy, activeColor = NightCyan,
+        )
+    }
+    HudToggleChip("IMPORT .CUBE", false, { picker.launch(arrayOf("*/*")) }, enabled = !state.busy)
+    importError?.let { error ->
+        Text(
+            error, color = ProRed, fontSize = 10.sp, fontFamily = FontFamily.Monospace,
+            modifier = Modifier.padding(horizontal = 4.dp, vertical = 6.dp),
+        )
+    }
+}
+
+/** Snapshot of the plain-variant recomposition counters; tap to refresh. */
+@Composable
+private fun androidx.compose.foundation.layout.RowScope.ProbeChip() {
+    var tick by remember { mutableIntStateOf(0) }
+    val refresh = tick
+    Text(
+        "DBG R${RecompositionProbe.root} P${RecompositionProbe.previewHost} D${RecompositionProbe.dialDraws}",
+        color = Color.Gray, fontSize = 9.sp, fontFamily = FontFamily.Monospace,
+        modifier = Modifier.clickable { tick++ }
+            .semantics { contentDescription = "Recomposition counters, refresh $refresh" }
+            .padding(horizontal = 4.dp, vertical = 6.dp),
+    )
+}
+
+/** Pending/failed durable jobs with Retry/Delete (never silently deleted). */
+@Composable
+private fun QueueJobsDialog(vm: CameraViewModel, onDismiss: () -> Unit) {
+    val queue by vm.queueState.collectAsStateWithLifecycle()
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Saving queue", fontFamily = FontFamily.Monospace) },
+        text = {
+            Column(Modifier.verticalScroll(rememberScrollState())) {
+                if (queue.pending.isEmpty()) {
+                    Text("No jobs waiting.", color = Color.LightGray, fontSize = 13.sp)
+                }
+                queue.pending.forEach { job ->
+                    Row(
+                        Modifier.fillMaxWidth().padding(vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(Modifier.weight(1f)) {
+                            Text(
+                                "${job.kindLabel} · ${job.state.name} · try ${job.attempts}",
+                                color = Color.White, fontSize = 13.sp, fontFamily = FontFamily.Monospace,
+                            )
+                            Text(job.outputBase, color = Color.Gray, fontSize = 10.sp, fontFamily = FontFamily.Monospace)
+                            job.lastError?.let { error ->
+                                Text(error, color = ProRed, fontSize = 11.sp)
+                            }
+                        }
+                        if (job.state == JobState.FAILED) {
+                            TextButton(onClick = { vm.retryQueueJob(job.jobId) }) { Text("Retry") }
+                            TextButton(onClick = { vm.deleteQueueJob(job.jobId) }) { Text("Delete") }
+                        }
+                    }
+                }
+                queue.pausedReason?.let { reason ->
+                    Text(reason, color = ProAmber, fontSize = 12.sp, modifier = Modifier.padding(top = 8.dp))
+                }
+                if (queue.serviceBlocked) {
+                    Text(
+                        "Background saving paused (service timeout). Reopening the app resumes.",
+                        color = ProAmber, fontSize = 12.sp, modifier = Modifier.padding(top = 8.dp),
+                    )
+                }
+            }
+        },
+        confirmButton = { TextButton(onClick = onDismiss) { Text("Close") } },
+    )
 }
 
 @Composable

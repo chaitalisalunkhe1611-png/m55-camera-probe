@@ -103,6 +103,7 @@ int main() {
             std::printf("  d=%+2d  guided %3.0f  bilateral %3.0f\n", d, g/qh, b/qh);
         }
         assert(bleed(matte) <= bleed(out)*0.85); // measurably better than the bilateral
+        assert(bleed(matte) <= 18500.0); // pass-5 pin: shipped guided quality (17984)
         double prior = 0;
         for (int y = 0; y < qh; ++y) for (int x = qw/2; x < qw/2 + 4; ++x)
             prior += base[size_t(y)*qw + x];
@@ -144,6 +145,14 @@ int main() {
         std::printf("Hair strands: IoU %.3f, matte MAE %.2f\n", iou, mae);
         assert(iou >= 0.9);
         assert(mae <= 24.0);
+        // Pass-5 regression pins (docs/research-pass-5.md §2.3): the guided
+        // settings (r=8, eps=1e-3 quarter-res) are intentionally NOT retuned
+        // this pass — a radius/eps sweep only won on this 96x64 domain, ~10x
+        // below the production quarter-res size, so shipping it would be
+        // scale extrapolation. Pin the shipped quality so future retunes must
+        // beat these numbers explicitly (current: IoU 0.976, MAE 16.91).
+        assert(iou >= 0.97);
+        assert(mae <= 17.5);
     }
     {
         // Specular highlight retention through the full pipeline: a bright

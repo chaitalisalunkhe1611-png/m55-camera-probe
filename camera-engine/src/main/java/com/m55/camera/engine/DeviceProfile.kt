@@ -60,6 +60,12 @@ data class LensCapabilities(
     val whiteLevel: Int,
     /** STATISTICS_LENS_SHADING_MAP_MODE ON is available and can be requested. */
     val supportsLensShadingMap: Boolean = false,
+    /**
+     * Aberration mode to request on single-frame stills (CaptureMetadata
+     * constants 2=HIGH_QUALITY / 1=FAST), or null to leave the HAL default.
+     * Resolved once per lens; bursts and preview/video never set the key.
+     */
+    val stillAberrationMode: Int? = null,
 ) {
     companion object {
         fun fromCharacteristics(
@@ -155,6 +161,11 @@ data class LensCapabilities(
                 supportsLensShadingMap = CaptureMetadata.lensShadingMapSupported(
                     chars.get(CameraCharacteristics.STATISTICS_INFO_AVAILABLE_LENS_SHADING_MAP_MODES),
                     CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE in keys,
+                ),
+                stillAberrationMode = CaptureMetadata.aberrationMode(
+                    chars.get(CameraCharacteristics.COLOR_CORRECTION_AVAILABLE_ABERRATION_MODES),
+                    CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE in keys,
+                    singleFrameStill = true,
                 ),
             )
         }

@@ -940,6 +940,65 @@ bool fuseBracket(
                     }
                 }
 
+                // Pass-5 coherent-patch deghost gate (docs/research-pass-5.md
+                // S2.2): per 8x8 sub-block and alternate frame, aggregate the
+                // exposure-normalized differences from the reference. The mean
+                // difference has noise sigma sqrt(sumVar)/N, so
+                // z = sumDiff/sqrt(sumVar) exposes coherent motion far below
+                // the per-sample Tukey cutoff while static noise averages to
+                // z ~ 0. The squared Tukey gate on z is stored per sub-block
+                // and applied only where the reference sample is valid (the
+                // same condition as the per-sample gate below).
+                constexpr int kSub = 8;
+                constexpr int kSubN = (kTileSizeHalf * 2 + kSub - 1) / kSub; // <= 4 per axis
+                float blockGate[2][kSubN][kSubN];
+                for (int a = 0; a < 2; ++a) {
+                    float subDiff[kSubN][kSubN]{};
+                    float subVar[kSubN][kSubN]{};
+                    const int f = a == 0 ? 0 : 2;
+                    if (usable[f]) {
+                        for (int y = y0; y < y1; ++y) {
+                            const uint16_t* rRow = frames[kRef] + static_cast<size_t>(y) * w;
+                            for (int x = x0; x < x1; ++x) {
+                                const int channel = (y % 2) * 2 + x % 2;
+                                const float refRaw = float(rRow[x]);
+                                const float refBlackCh = blacks[kRef][channel];
+                                const float refRange = float(whiteLvl) - refBlackCh;
+                                float varFactor;
+                                const float altRaw = m55::sampleSubpixel(
+                                    frames[f], w, x, y, ox[f], oy[f], fx[f], fy[f], varFactor);
+                                const float altBlackCh = blacks[f][channel];
+                                const float altRange = float(whites[f]) - altBlackCh;
+                                float varAlt = calibrated[f]
+                                    ? m55::noiseVariance(altRaw, altBlackCh, altRange, noise[f] + channel * 2) / (scale[f] * scale[f])
+                                    : fallbackVar / (scale[f] * scale[f]);
+                                float varRef = calibrated[kRef]
+                                    ? m55::noiseVariance(refRaw, refBlackCh, refRange, noise[kRef] + channel * 2)
+                                    : fallbackVar;
+                                varAlt = std::max(varAlt * varFactor, eps);
+                                varRef = std::max(varRef, eps);
+                                const float vRef = refRaw - refBlackCh;
+                                const float vAlt = (altRaw - altBlackCh) / scale[f];
+                                const int bx = (x - x0) / kSub, by = (y - y0) / kSub;
+                                subDiff[by][bx] += vAlt - vRef;
+                                subVar[by][bx] += varRef + varAlt;
+                            }
+                        }
+                    }
+                    for (int by = 0; by < kSubN; ++by) {
+                        for (int bx = 0; bx < kSubN; ++bx) {
+                            if (!usable[f] || !(subVar[by][bx] > 0.f)) {
+                                blockGate[a][by][bx] = usable[f] ? 1.f : 0.f;
+                                continue;
+                            }
+                            const float z = subDiff[by][bx] / std::sqrt(subVar[by][bx]);
+                            const float d = z / 4.685f;
+                            const float gate = std::max(0.f, 1.f - d * d);
+                            blockGate[a][by][bx] = gate * gate;
+                        }
+                    }
+                }
+
                 for (int y = y0; y < y1; ++y) {
                     const uint16_t* rRow = frames[kRef] + static_cast<size_t>(y) * w;
                     uint16_t* oRow = fusedRaw + static_cast<size_t>(y) * w;
@@ -1001,8 +1060,14 @@ bool fuseBracket(
                             // reference sample; when the reference is clipped
                             // or invalid that comparison is meaningless (clip
                             // mismatch is not motion), so well-exposedness
-                            // alone decides.
-                            if (wRefRaw > 0.f) weight *= gate * gate;
+                            // alone decides. The pass-5 coherent-patch gate
+                            // (blockGate, computed above) multiplies the same
+                            // condition: coherent sub-Tukey motion is rejected
+                            // even when individual samples pass.
+                            if (wRefRaw > 0.f) {
+                                const int bx = (x - x0) / kSub, by = (y - y0) / kSub;
+                                weight *= gate * gate * blockGate[f == 0 ? 0 : 1][by][bx];
+                            }
                             sumW += weight;
                             sumWv += weight * vAlt;
                         }
@@ -1394,7 +1459,12 @@ Java_com_m55_camera_night_AebFusion_nativeFuseBracket(
     const bool ok = fuseBracket(frames, width, height, blacks, whites, exposureUnits,
                                 noise, calibrated, 16.f, params,
                                 useLocalToneMapping == JNI_TRUE, fused.data(), outRgba);
-    return ok ? JNI_TRUE : JNI_FALSE;
+    if (!ok) return JNI_FALSE;
+    // Pass-5 parity with the Night merge (which already calls this): the
+    // fused companion JPEG must not keep the long frame's amplified shadow
+    // chroma noise. One half-size RGBA copy (12.58 MB transient).
+    m55::chromaDenoise(outRgba, width / 2, height / 2);
+    return JNI_TRUE;
 } catch (...) {
     return JNI_FALSE;
 }

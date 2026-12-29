@@ -75,4 +75,31 @@ internal object CaptureMetadata {
      */
     fun lensShadingMapSupported(availableModes: IntArray?, requestKeyAvailable: Boolean): Boolean =
         requestKeyAvailable && availableModes?.contains(1) == true
+
+    /**
+     * Lateral-aberration correction mode for a still request, or null to leave
+     * the HAL default untouched (docs/research-pass-5.md §2.4). Values are the
+     * CameraMetadata.COLOR_CORRECTION_ABERRATION_MODE_* constants: 2 =
+     * HIGH_QUALITY (may reduce capture rate), 1 = FAST (must not slow capture).
+     * HIGH_QUALITY is therefore requested **only for single-frame stills**
+     * (PHOTO/PORTRAIT): bursts (Night/AEB) and preview/video never carry the
+     * key, so frame pacing there cannot be affected. The M55 dump advertises
+     * [0, 1, 2] on both public cameras; anything else falls back to FAST, then
+     * to leaving the key unset. Pure so the decision table is host-tested.
+     */
+    fun aberrationMode(availableModes: IntArray?, requestKeyAvailable: Boolean, singleFrameStill: Boolean): Int? {
+        if (!singleFrameStill || !requestKeyAvailable) return null
+        if (availableModes == null) return null
+        return when {
+            availableModes.contains(ABERRATION_HIGH_QUALITY) -> ABERRATION_HIGH_QUALITY
+            availableModes.contains(ABERRATION_FAST) -> ABERRATION_FAST
+            else -> null
+        }
+    }
+
+    /** CameraMetadata.COLOR_CORRECTION_ABERRATION_MODE_FAST. */
+    const val ABERRATION_FAST = 1
+
+    /** CameraMetadata.COLOR_CORRECTION_ABERRATION_MODE_HIGH_QUALITY. */
+    const val ABERRATION_HIGH_QUALITY = 2
 }

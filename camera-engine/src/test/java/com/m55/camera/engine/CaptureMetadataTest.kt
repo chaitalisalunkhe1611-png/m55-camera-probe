@@ -100,6 +100,23 @@ class CaptureMetadataTest {
         assertFalse(CaptureMetadata.lensShadingMapSupported(null, false))
     }
 
+    @Test fun aberrationModeGatesSingleFrameStillsOnly() {
+        // M55 dump advertises [OFF, FAST, HIGH_QUALITY] on both lenses (§1 of
+        // docs/research-pass-5.md): a single still gets HIGH_QUALITY...
+        assertEquals(2, CaptureMetadata.aberrationMode(intArrayOf(0, 1, 2), true, true))
+        // ...FAST when only FAST is advertised...
+        assertEquals(1, CaptureMetadata.aberrationMode(intArrayOf(0, 1), true, true))
+        // ...and nothing when neither quality nor the request key is present.
+        assertNull(CaptureMetadata.aberrationMode(intArrayOf(0), true, true))
+        assertNull(CaptureMetadata.aberrationMode(intArrayOf(0, 1, 2), false, true))
+        assertNull(CaptureMetadata.aberrationMode(null, true, true))
+        // Bursts and preview/video (singleFrameStill = false) never carry the
+        // key: HIGH_QUALITY may reduce capture rate (AOSP), so Night/AEB burst
+        // pacing and video frame pacing must stay at the HAL default.
+        assertNull(CaptureMetadata.aberrationMode(intArrayOf(0, 1, 2), true, false))
+        assertNull(CaptureMetadata.aberrationMode(intArrayOf(0, 1), true, false))
+    }
+
     @Test fun mergedCalibrationStaysInsideNativeContract() {
         // Whatever mix of dynamic/static goes in, the packed array must satisfy
         // the native parseFrameCalibration envelope (black [0,256], white [2,1023]).

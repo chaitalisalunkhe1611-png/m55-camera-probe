@@ -13,6 +13,9 @@ internal class CameraPreferences(context: Context) {
         localToneMappingEnabled = prefs.getBoolean("ltm", true),
         hotPixelCorrection = prefs.getBoolean("hot_pixels", false),
         aebFusionEnabled = prefs.getBoolean("aeb_hdr", true),
+        colorLook = read("look", ColorLook.ORIGINAL),
+        customLookName = prefs.getString("custom_look", null),
+        shutterSound = prefs.getBoolean("shutter_sound", true),
     )
 
     fun selected(video: VideoState): VideoState {

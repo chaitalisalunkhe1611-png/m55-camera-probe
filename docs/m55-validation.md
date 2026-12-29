@@ -216,3 +216,99 @@ sandbox means they execute in CI, not locally.
    no orphaned files.
 7. **Priority 4 — long-exposure and thermal**: 30 s night exposure + 4K60
    heat soak; the thermal guard should stop recording before corruption.
+
+---
+
+## Pass-7 Flagship Feel — on-host evidence + device checklist (2026-12-29)
+
+Implementation: durably queued Night/AEB (spool to disk → atomic manifest
+commit → `mediaProcessing` foreground service worker), engraved arc dials
+with detent haptics, focus loupe on the MF dial, level snap, shutter
+click/sound ladder, look LUTs everywhere on device (native path + HAL-JPEG
+path + Quick Review shader preview), before/after Quick Review, and the
+recomposition-isolated UI. Design + API evidence: `docs/research-pass-7.md`.
+Nothing below was measured on hardware; the sandbox has no JDK/Android SDK,
+so Kotlin/JVM evidence comes from CI (`.github/workflows/build-apk.yml`).
+
+### Host-verified numbers (x86-64 host, synthetic scenes — NOT device results)
+
+- **Native look gate (`tests/look_test.cpp`, `-O3` and ASan/UBSan, exit 0)**:
+  20k random inputs × 4 looks. Trilinear interpolation error vs the
+  `LookLut.formula` reference (codes, p99.9): Natural 0.378, Vivid 1.508,
+  FilmWarm 0.493, Mono 0.061 — gate budget ≤ 2.0 codes. In-place vs direct
+  max delta: 1/3/2/1 codes. Identity LUT is bit-exact when dithering is off.
+- **Portrait host gate (existing test, regression-checked)**: hair IoU 0.976,
+  matte MAE 16.91; corner falloff f/1.4 = 0.937, f/8 = 1.000; the synthetic
+  12.5 MP host kernel (206 ms) and all prior metrics are unchanged by
+  Pass 7 (the portrait pipeline itself is untouched; only the post-render
+  look application and before-frame retention changed).
+- **`tools/verify.py`**: PASS — 10 matching JNI names/argument lists/return
+  types (5 new look symbols), manifest permissions a superset of
+  `{CAMERA, RECORD_AUDIO}` (VIBRATE + foreground-service permissions
+  declared), arm64 APK ELF/PT_LOAD ≥ 0x4000 and export-parity gates run in CI.
+- **Queue logic (JVM, CI-run)**: manifest JSON round-trip (NaN noise-profile
+  slots ⇄ `null`), truncation/corruption/unknown-version rejection,
+  `MAX_PENDING = 2` + 500 MB disk-margin gate, 3-attempt retry cap,
+  recovery planner (SPOOLING/no-manifest → delete; corrupt → keep +
+  FAILED; PROCESSING → delete recorded unfinished URIs then resume;
+  AEB killed during phase 1 → DNG outputs marked results-lost, HDR resumed).
+- **Touch mapping (JVM, CI-run)**: rear 90° behaviour pinned to the shipped
+  metering math; all four sensor orientations; front-mirror axis; 16:9
+  centre-crop; zoom crops; loupe-crop mapping; delta rotation.
+- **Haptics/loupe logic (JVM, CI-run)**: detent midpoint crossings with
+  24 ms rate limit (first position only seeds), level-snap ±0.5° entry with
+  >1.5°/≥800 ms re-arm, 5-tier shutter chooser order, loupe ratio/crop
+  clamping and 800 ms restore.
+- **Spool/preview-cache (JVM, CI-run, temp dirs)**: partial-row padding and
+  pixel-stride-4 planes pack correctly; truncated frame reads fail loudly;
+  manifest commit is atomic (no `.tmp` left); before-cache eviction keeps
+  the proven newest entries under the byte cap.
+
+### Memory budget (from design §5; host-synthetic RSS ceilings, unchanged)
+
+Spoling removes the latched native hold during capture: Night ≤ 176 MB,
+AEB ≤ 189 MB, Portrait ≤ 69 MB host-synthetic ceilings now apply to the
+worker phase only, and the capture lane releases before the merge starts.
+Device RSS remains **NOT MEASURED** (checklist item 10).
+
+### SM-M556B physical checklist (Pass 7) — all UNVERIFIED until run on hardware
+
+1. **Kill mid-Night burst** (background the app / swipe away during a long
+   Night capture): relaunch — SPOOLING dir deleted, queue chip returns to
+   normal, no orphaned files in `Pictures/M55Camera`.
+2. **Kill during AEB HDR merge**: relaunch — 3 DNGs + centre JPG present;
+   HDR either completes or its output is marked results-lost in the queue
+   dialog; never a partial/corrupt HDR file.
+3. **Worker thermal pause**: heat the device (SEVERE thermal status) with a
+   job queued; "Paused: device hot" shows, job resumes after cooldown.
+4. **Foreground service**: start a Night job + drop the app to background for
+   several minutes; the `m55_saving` notification posts, completes, and the
+   service stops itself (`mediaProcessing` type on API 35+).
+5. **Queue full**: queue two jobs, start a third capture — shutter must be
+   refused with the queue-full message, no crash.
+6. **Detents**: drag ISO/shutter/focus/WB arc dials slowly; ticks at every
+   stop; fast fling still lands with inertia + snap + double-tap→Auto.
+7. **Shutter feel**: still capture fires the click via the envelope tier
+   (or composition where envelopes are unsupported); no clicks during
+   Night exposure or video recording; SND off silences sound but keeps
+   haptics; OS-enforced shutter sound cannot be silenced (SND chip hidden).
+8. **Level snap**: tilting through level gives exactly one CONFIRM tick on
+   entry; jiggling ±0.3° produces no repeated ticks.
+9. **Focus loupe**: MF dial punches in on the rear lens, drag pans, restores
+   after 800 ms idle; no loupe on the front lens; capture restores first.
+10. **Device RSS**: Night 8×12.5 MP and AEB captures under `dumpsys meminfo`
+    stay within the §5 ceilings (176/189 MB) with the worker running.
+11. **Look consistency**: same scene in Natural — PHOTO (HAL-JPEG path),
+    Night/AEB (native path), Portrait (rendered bitmap) and Quick Review
+    preview all agree within ±2 codes; Vivid p99.9 ≤ 2 codes is the worst
+    case (host-verified), confirm no visible mismatch on device.
+12. **RuntimeShader probe**: Quick Review look preview uses the shader path
+    (no "CPU preview" note); if the note appears, record whether the AGSL
+    compiled — the fallback is correct but slower.
+13. **Before/after slider**: portrait capture shows the before frame;
+    drag compares; no slider on modes without a before frame.
+14. **Recomposition probe**: DBG chip — `root` stays near-constant while
+    dragging dials (`dial` grows), `preview` grows only on resize/rotate.
+15. **.cube import**: import a 33³ sRGB `.cube` via the LOOK IMPORT chip;
+    it applies to new captures and survives relaunch; a 1D LUT or NaN row
+    is rejected with the error shown, app keeps running.

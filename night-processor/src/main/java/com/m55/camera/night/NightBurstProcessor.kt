@@ -55,6 +55,20 @@ class NightBurstProcessor : AutoCloseable {
         return count - 1
     }
 
+    /**
+     * Pass-7 durable-queue path: add a packed frame read back from the spool
+     * file (rowStride = width*2) instead of a live camera [Image]. The native
+     * side copies it into the burst session exactly like [addFrame].
+     */
+    @Synchronized
+    fun addFramePacked(packed: ByteBuffer): Int {
+        check(nativeHandle != 0L) { "Night burst not begun" }
+        require(packed.isDirect && packed.remaining() >= width * height * 2) { "Packed frame too small" }
+        val count = nativeAddFrame(nativeHandle, packed.slice(), width * 2)
+        check(count > 0) { "Invalid or incomplete Night frame" }
+        return count - 1
+    }
+
     @Synchronized
     fun mergeAndFinish(
         rGain: Float,

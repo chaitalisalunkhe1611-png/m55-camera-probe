@@ -20,8 +20,46 @@ import kotlin.math.roundToInt
 internal object PortraitCapture {
     private val processing = AtomicBoolean(false)
     val inferenceActive get() = processing.get()
-    // Called only on the save worker. ImageDecoder honours EXIF as well as physically rotated JPEGs.
+
+    // Called only on the save worker.
     fun render(jpeg: ByteBuffer, aperture: Float): Bitmap? {
+        val (rendered, before) = renderWithBefore(jpeg, aperture)
+        before?.recycle()
+        return rendered
+    }
+
+    /**
+     * Pass-7: also returns a ≤2048 px copy of the decoded original (taken
+     * before the in-place blur) for the Quick Review before/after slider.
+     * Caller owns both bitmaps.
+     */
+    fun renderWithBefore(jpeg: ByteBuffer, aperture: Float): Pair<Bitmap?, Bitmap?> {
+        var before: Bitmap? = null
+        val rendered = renderBitmap(jpeg, aperture) { decoded ->
+            runCatching {
+                val scale = 2048f / maxOf(decoded.width, decoded.height)
+                if (scale < 1f) {
+                    Bitmap.createScaledBitmap(
+                        decoded,
+                        (decoded.width * scale).roundToInt().coerceAtLeast(1),
+                        (decoded.height * scale).roundToInt().coerceAtLeast(1),
+                        true,
+                    )
+                } else {
+                    val copy = decoded.copy(Bitmap.Config.ARGB_8888, false)
+                    copy
+                }
+            }.getOrNull().also { before = it }
+        }
+        return rendered to before
+    }
+
+    // ImageDecoder honours EXIF as well as physically rotated JPEGs.
+    private fun renderBitmap(
+        jpeg: ByteBuffer,
+        aperture: Float,
+        onDecoded: (Bitmap) -> Unit = {},
+    ): Bitmap? {
         // Reserve before full-size decoding, including across Activity recreation.
         if (!processing.compareAndSet(false, true)) return null
         val bitmap = try {

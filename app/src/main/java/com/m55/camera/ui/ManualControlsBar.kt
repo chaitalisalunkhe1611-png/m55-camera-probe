@@ -5,6 +5,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -17,6 +18,7 @@ import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -24,6 +26,8 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.m55.camera.CameraViewModel
 import com.m55.camera.ManualTab
 import com.m55.camera.engine.LensCapabilities
 import com.m55.camera.engine.ManualControlsState
@@ -38,20 +42,23 @@ import kotlin.math.roundToLong
 
 @Composable
 fun ManualControlsPanel(
+    vm: CameraViewModel,
     selectedTab: ManualTab?,
-    controls: ManualControlsState,
     capabilities: LensCapabilities?,
     onSelectTab: (ManualTab) -> Unit,
-    onSetIso: (Int?) -> Unit,
-    onSetShutterNs: (Long?) -> Unit,
-    onSetFocusDistance: (Float?) -> Unit,
-    onSetEvIndex: (Int) -> Unit,
-    onSetWbMode: (WhiteBalanceMode) -> Unit,
-    onSetWbKelvin: (Int) -> Unit,
-    onResetAll: () -> Unit,
     video: VideoQuality? = null,
     modifier: Modifier = Modifier,
 ) {
+    // Pass 7 (§6): manual controls are collected here, below the screen
+    // root, so dial drags never recompose the root or the preview host.
+    val controls by vm.manualControls.collectAsStateWithLifecycle()
+    val onSetIso: (Int?) -> Unit = vm::setIso
+    val onSetShutterNs: (Long?) -> Unit = vm::setExposureTimeNs
+    val onSetFocusDistance: (Float?) -> Unit = vm::setFocusDistance
+    val onSetEvIndex: (Int) -> Unit = vm::setEvIndex
+    val onSetWbMode: (WhiteBalanceMode) -> Unit = vm::setWhiteBalanceMode
+    val onSetWbKelvin: (Int) -> Unit = vm::setWhiteBalanceKelvin
+    val onResetAll: () -> Unit = vm::resetAllManual
     Column(
         modifier = modifier
             .fillMaxWidth()
@@ -70,6 +77,8 @@ fun ManualControlsPanel(
                 onSetEvIndex = onSetEvIndex,
                 onSetWbMode = onSetWbMode,
                 onSetWbKelvin = onSetWbKelvin,
+                onDetentTick = vm::detentTick,
+                onFocusMoved = vm::loupeFocusMoved,
             )
             Spacer(modifier = Modifier.height(6.dp))
         }
@@ -189,6 +198,8 @@ private fun ManualSliderDrawer(
     onSetEvIndex: (Int) -> Unit,
     onSetWbMode: (WhiteBalanceMode) -> Unit,
     onSetWbKelvin: (Int) -> Unit,
+    onDetentTick: (Boolean) -> Unit,
+    onFocusMoved: () -> Unit,
 ) {
     Column(modifier = Modifier.fillMaxWidth()) {
         when (tab) {
@@ -209,16 +220,26 @@ private fun ManualSliderDrawer(
                     selected = controls.iso,
                     onPick = onSetIso,
                 )
-                Slider(
-                    value = sliderPos,
-                    onValueChange = { f ->
-                        val iso = fractionToLog(f, minIso.toDouble(), maxIso.toDouble())
-                            .roundToInt()
-                            .coerceIn(minIso, maxIso)
-                        onSetIso(iso)
-                    },
-                    colors = proSliderColors(),
-                )
+                Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                    ArcDial(
+                        fraction = sliderPos,
+                        detents = listOf(100, 200, 400, 800, 1600, 3200, 6400)
+                            .filter { it in minIso..maxIso }
+                            .map { logToFraction(it.toDouble(), minIso.toDouble(), maxIso.toDouble()) },
+                        centerLabel = controls.iso?.toString() ?: "AUTO",
+                        contentDescription = "ISO dial. Double tap for auto",
+                        onFractionChange = { f ->
+                            onSetIso(
+                                fractionToLog(f, minIso.toDouble(), maxIso.toDouble())
+                                    .roundToInt().coerceIn(minIso, maxIso),
+                            )
+                        },
+                        onDetent = onDetentTick,
+                        onDoubleTapAuto = { onSetIso(null) },
+                        minLabel = minIso.toString(),
+                        maxLabel = maxIso.toString(),
+                    )
+                }
             }
 
             ManualTab.SHUTTER -> {
@@ -247,16 +268,26 @@ private fun ManualSliderDrawer(
                     selected = controls.exposureTimeNs,
                     onPick = onSetShutterNs,
                 )
-                Slider(
-                    value = sliderPos,
-                    onValueChange = { f ->
-                        val expNs = fractionToLog(f, minExp.toDouble(), maxExp.toDouble())
-                            .roundToLong()
-                            .coerceIn(minExp, maxExp)
-                        onSetShutterNs(expNs)
-                    },
-                    colors = proSliderColors(),
-                )
+                Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                    ArcDial(
+                        fraction = sliderPos,
+                        detents = shutterPresets.mapNotNull { (_, ns) ->
+                            ns?.let { logToFraction(it.toDouble(), minExp.toDouble(), maxExp.toDouble()) }
+                        },
+                        centerLabel = controls.exposureTimeNs?.let(::formatShutterSpeed) ?: "AUTO",
+                        contentDescription = "Shutter dial. Double tap for auto",
+                        onFractionChange = { f ->
+                            onSetShutterNs(
+                                fractionToLog(f, minExp.toDouble(), maxExp.toDouble())
+                                    .roundToLong().coerceIn(minExp, maxExp),
+                            )
+                        },
+                        onDetent = onDetentTick,
+                        onDoubleTapAuto = { onSetShutterNs(null) },
+                        minLabel = formatShutterSpeed(minExp),
+                        maxLabel = formatShutterSpeed(maxExp),
+                    )
+                }
             }
 
             ManualTab.FOCUS -> {
@@ -283,13 +314,22 @@ private fun ManualSliderDrawer(
                         selected = controls.focusDistance,
                         onPick = onSetFocusDistance,
                     )
-                    Slider(
-                        value = (controls.focusDistance ?: 0f) / maxDiopters,
-                        onValueChange = { f ->
-                            onSetFocusDistance((f * maxDiopters).coerceIn(0f, maxDiopters))
-                        },
-                        colors = proSliderColors(),
-                    )
+                    Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                        ArcDial(
+                            fraction = (controls.focusDistance ?: 0f) / maxDiopters,
+                            detents = focusPresets.mapNotNull { (_, d) -> d?.let { it / maxDiopters } },
+                            centerLabel = formatFocusDistance(controls.focusDistance),
+                            contentDescription = "Manual focus dial. Double tap for auto focus",
+                            onFractionChange = { f ->
+                                onSetFocusDistance((f * maxDiopters).coerceIn(0f, maxDiopters))
+                                onFocusMoved()
+                            },
+                            onDetent = onDetentTick,
+                            onDoubleTapAuto = { onSetFocusDistance(null) },
+                            minLabel = "INF",
+                            maxLabel = formatFocusDistance(maxDiopters),
+                        )
+                    }
                 }
             }
 
@@ -342,12 +382,21 @@ private fun ManualSliderDrawer(
                     onPick = onSetWbMode,
                 )
                 if (controls.wbMode == WhiteBalanceMode.MANUAL) {
-                    Slider(
-                        value = controls.wbKelvin.toFloat(),
-                        valueRange = 2500f..8500f,
-                        onValueChange = { onSetWbKelvin((it / 100f).roundToInt() * 100) },
-                        colors = proSliderColors(),
-                    )
+                    Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                        ArcDial(
+                            fraction = (controls.wbKelvin - 2500) / 6000f,
+                            detents = (2500..8500 step 500).map { (it - 2500) / 6000f },
+                            centerLabel = "${controls.wbKelvin}K",
+                            contentDescription = "White balance dial. Double tap for auto white balance",
+                            onFractionChange = { f ->
+                                onSetWbKelvin(((2500 + f * 6000).roundToInt() / 100) * 100)
+                            },
+                            onDetent = onDetentTick,
+                            onDoubleTapAuto = { onSetWbMode(WhiteBalanceMode.AUTO) },
+                            minLabel = "2500K",
+                            maxLabel = "8500K",
+                        )
+                    }
                 }
             }
         }

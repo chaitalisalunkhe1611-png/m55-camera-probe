@@ -44,22 +44,18 @@ internal class CameraRequests(val caps: LensCapabilities, val chars: CameraChara
     fun clearRegion() { region = null }
     fun lockFocus(lock: Boolean) { lockedFocus = if (lock) meteredFocus else null }
 
-    fun meterAt(x: Float, y: Float, previewSize: Size) {
-        val sensor = chars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE) ?: return
-        val u = if (caps.lens == CameraLens.FRONT) 1f - x else x
-        val sx = if (caps.sensorOrientation == 90) y else 1f - y
-        val sy = if (caps.sensorOrientation == 90) 1f - u else u
-        // The M55's 16:9 video is centre-cropped from a 4:3 sensor. Camera2's
-        // CONTROL_ZOOM_RATIO coordinates already describe the post-zoom field.
-        val width = sensor.width()
-        val height = minOf(sensor.height(), width * previewSize.height / previewSize.width)
-        val top = sensor.top + (sensor.height() - height) / 2
-        val cx = sensor.left + (sx * width).roundToInt()
-        val cy = top + (sy * height).roundToInt()
-        val dx = width * 8 / 100
-        val dy = height * 8 / 100
+    /**
+     * Pass-7 generalized tap mapping: [visible] is the sensor field the preview
+     * actually shows (zoom crop or loupe crop, computed by the controller via
+     * [TouchMapping]). Reproduces the shipped rear-90° mapping exactly; region
+     * application stays gated on maxRegions in [apply] (rear AF only here).
+     */
+    fun meterAt(x: Float, y: Float, visible: IntRect) {
+        val rect = TouchMapping.mapToVisible(
+            x, y, caps.sensorOrientation, caps.lens == CameraLens.FRONT, visible,
+        )
         region = MeteringRectangle(
-            Rect(maxOf(sensor.left, cx-dx), maxOf(top, cy-dy), minOf(sensor.right, cx+dx), minOf(top+height, cy+dy)),
+            Rect(rect.left, rect.top, rect.right, rect.bottom),
             MeteringRectangle.METERING_WEIGHT_MAX - 1,
         )
     }
@@ -130,7 +126,16 @@ internal class CameraRequests(val caps: LensCapabilities, val chars: CameraChara
                 b.set(CaptureRequest.FLASH_MODE, if (state.video.torch) Meta.FLASH_MODE_TORCH else Meta.FLASH_MODE_OFF)
             }
         }
-        if (caps.zoomMax > 1f) b.set(CaptureRequest.CONTROL_ZOOM_RATIO, if (state.canZoom) state.zoom else 1f)
+        // Pass 7 focus loupe: SCALER_CROP_REGION while active, never both with
+        // CONTROL_ZOOM_RATIO (the two crop mechanisms must not combine).
+        val loupe = state.focusLoupe
+        if (loupe.active && caps.lens == CameraLens.MAIN) {
+            val ratio = FocusLoupe.targetRatio(caps.activeArray.width, state.previewSize.width, caps.zoomMax)
+            val crop = FocusLoupe.cropRect(caps.activeArray, loupe.centreX, loupe.centreY, ratio)
+            b.set(CaptureRequest.SCALER_CROP_REGION, Rect(crop.left, crop.top, crop.right, crop.bottom))
+        } else if (caps.zoomMax > 1f) {
+            b.set(CaptureRequest.CONTROL_ZOOM_RATIO, if (state.canZoom) state.zoom else 1f)
+        }
         val manual = controls.isManualExposure || burst != null
         if (manual) {
             val exposure = burst ?: base(controls)

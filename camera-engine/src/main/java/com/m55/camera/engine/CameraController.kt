@@ -75,9 +75,44 @@ class CameraController(private val appContext: Context) {
     private var videoOrientation = 0
     private var focusSequence = 0L
     private var controlsQueued = false
+
+    // Pass 7: durable Night/AEB queue + focus loupe (design doc §4/§3E).
+    private val queue = DurableJobQueue(
+        appContext,
+        { thermalGuard.refresh() },
+        onCommitted = { post { state = state.copy(statusMessage = "Captured · saving in background") } },
+        onPublished = { m -> post {
+            state = state.copy(
+                lastSavedMedia = manifestMainMedia(m) ?: state.lastSavedMedia,
+                statusMessage = if (m.kind == QueueKind.NIGHT) "Saved Night ${m.frames.size}F · DNG + JPG"
+                    else "Saved AEB · HDR ready",
+            )
+        } },
+        onUiChanged = { ui -> post {
+            state = state.copy(queuePending = ui.pendingCount, queuePausedReason = ui.pausedReason)
+        } },
+    )
+    val queueState = queue.uiState
+    var queueServiceStarter: (() -> Unit)? = null
+        set(value) {
+            field = value
+            queue.serviceStarter = value
+        }
+    private var loupeController: FocusLoupeController? = null
+    private val loupeRestoreTask = Runnable {
+        val loupe = loupeController
+        if (loupe != null && loupe.dueForRestore(SystemClock.uptimeMillis())) {
+            loupe.restore()
+            state = state.copy(focusLoupe = FocusLoupeState())
+            refreshPreview()
+        }
+    }
+
     private data class Preview(val owner: Any, val surface: Surface, val size: Size)
 
     init {
+        DurableQueues.active = queue
+        queue.recover()
         saves.execute {
             val latest = runCatching { MediaStoreSaver.latest(appContext) }.getOrNull()
             post {
@@ -98,6 +133,7 @@ class CameraController(private val appContext: Context) {
         resetRetry()
         thermalGuard.start(executor)
         thermalTick.run()
+        queue.setForeground(true)
         reconcile()
     }
 
@@ -105,6 +141,8 @@ class CameraController(private val appContext: Context) {
 
     private fun suspendCamera() {
         resumed = false
+        restoreLoupe()
+        queue.setForeground(false)
         resetRetry()
         handler.removeCallbacks(thermalTick)
         thermalGuard.stop()
@@ -117,6 +155,7 @@ class CameraController(private val appContext: Context) {
         preview = null
         released = true
         // Already paired photos are allowed to finish and publish, even after Activity destruction.
+        queue.close()
         saves.shutdown()
         thread.quitSafely()
     }
@@ -195,6 +234,8 @@ class CameraController(private val appContext: Context) {
         }
         val size = if (mode.isVideo) r.caps.videoPreviewSize ?: r.caps.previewSize else r.caps.previewSize
         state = state.copy(video = video, previewSize = size)
+        loupeController = FocusLoupeController(r.caps.activeArray.width, size.width, r.caps.zoomMax)
+        if (state.focusLoupe.active) state = state.copy(focusLoupe = FocusLoupeState())
         manual.value = manual.value.limited(r.caps, mode, video.format?.quality)
         if (mode.isVideo && video.format == null) {
             state = state.copy(errorMessage = "No verified recorder format on this lens")
@@ -462,7 +503,7 @@ class CameraController(private val appContext: Context) {
         noAnalysis = false
         manual.value = ManualControlsState()
         state = state.copy(
-            activeLens = next, capabilities = null, zoom = 1f, errorMessage = null,
+            activeLens = next, capabilities = null, zoom = 1f, focusLoupe = FocusLoupeState(), errorMessage = null,
             statusMessage = next.label, video = VideoState(microphone = state.video.microphone),
         )
         reconcile()
@@ -485,10 +526,12 @@ class CameraController(private val appContext: Context) {
             noAnalysis = false
         }
         resetRetry()
+        handler.removeCallbacks(loupeRestoreTask)
+        loupeController?.restore()
         requests?.clearRegion()
         focusSequence++
         state = state.copy(captureMode = mode, captureFormat = format, statusMessage = message,
-            errorMessage = null, focusReticle = null, zoom = 1f,
+            errorMessage = null, focusReticle = null, focusLoupe = FocusLoupeState(), zoom = 1f,
             video = state.video.copy(torch = false, bitrate = if (mode == CaptureMode.VIDEO) Bitrate.STANDARD else state.video.bitrate))
         manual.value = if (!mode.hasManualControls || (mode.isVideo != previous.isVideo)) ManualControlsState() else controls
         requests?.let {
@@ -548,7 +591,7 @@ class CameraController(private val appContext: Context) {
         if (!state.ready || state.isCapturing || !x.isFinite() || !y.isFinite()) return@post
         val u = x.coerceIn(0f, 1f)
         val v = y.coerceIn(0f, 1f)
-        r.meterAt(u, v, state.previewSize)
+        r.meterAt(u, v, visibleRectForTap(r.caps))
         manual.value = manual.value.copy(focusDistance = null, aeAfLocked = false)
         r.lockFocus(false)
         val sequence = ++focusSequence
@@ -570,6 +613,81 @@ class CameraController(private val appContext: Context) {
     private fun triggerFocus(target: SessionOutputs, trigger: Int) {
         runCatching { target.session?.capture(buildLiveRequest(target, trigger), null, handler) }
             .onFailure { Log.w(DeviceProfile.LOG_TAG, "AF trigger failed", it) }
+    }
+
+    // ------------------------------------------------------------ pass 7: loupe, looks, queue
+
+    /** Visible sensor field for tap metering: loupe crop while active, else zoom crop. */
+    private fun visibleRectForTap(caps: LensCapabilities): IntRect {
+        val loupe = state.focusLoupe
+        if (loupe.active && caps.lens == CameraLens.MAIN) {
+            val ratio = FocusLoupe.targetRatio(caps.activeArray.width, state.previewSize.width, caps.zoomMax)
+            return FocusLoupe.cropRect(caps.activeArray, loupe.centreX, loupe.centreY, ratio)
+        }
+        return TouchMapping.visibleRect(caps.activeArray, state.previewSize.width, state.previewSize.height, state.zoom)
+    }
+
+    /** MF dial moved: punch in (rear lens only) and (re)start the 800 ms restore timer. */
+    fun loupeFocusMoved() = post {
+        val loupe = loupeController ?: return@post
+        if (state.activeLens != CameraLens.MAIN || state.isCapturing) return@post
+        loupe.onFocusMoved(SystemClock.uptimeMillis())
+        state = state.copy(focusLoupe = loupe.state)
+        handler.removeCallbacks(loupeRestoreTask)
+        handler.postDelayed(loupeRestoreTask, FocusLoupe.RESTORE_DELAY_MS)
+        refreshPreview()
+    }
+
+    /** Drag pan while the loupe is punched in; deltas are view-normalized. */
+    fun loupePanned(viewDx: Float, viewDy: Float) = post {
+        val loupe = loupeController ?: return@post
+        if (!loupe.state.active || state.isCapturing) return@post
+        val caps = requests?.caps ?: return@post
+        val (dx, dy) = TouchMapping.rotateDelta(viewDx, viewDy, caps.sensorOrientation)
+        loupe.onPan(dx, dy, SystemClock.uptimeMillis())
+        state = state.copy(focusLoupe = loupe.state)
+        handler.removeCallbacks(loupeRestoreTask)
+        handler.postDelayed(loupeRestoreTask, FocusLoupe.RESTORE_DELAY_MS)
+        refreshPreview()
+    }
+
+    /** Immediate loupe restore (pause / mode or lens change / before capture). */
+    private fun restoreLoupe() {
+        handler.removeCallbacks(loupeRestoreTask)
+        val loupe = loupeController
+        if (loupe != null && loupe.state.active) {
+            loupe.restore()
+            state = state.copy(focusLoupe = FocusLoupeState())
+        } else if (state.focusLoupe.active) {
+            state = state.copy(focusLoupe = FocusLoupeState())
+        }
+    }
+
+    fun setColorLook(look: ColorLook, customName: String?) = post {
+        if (!state.busy) state = state.copy(colorLook = look, customLookName = customName)
+    }
+
+    fun setShutterSound(enabled: Boolean) = post {
+        state = state.copy(shutterSound = enabled)
+    }
+
+    fun retryQueueJob(jobId: String) = queue.retryJob(jobId)
+    fun deleteQueueJob(jobId: String) = queue.deleteJob(jobId)
+
+    private fun plannedFrameCount() = when (state.captureMode) {
+        CaptureMode.NIGHT -> minOf(state.nightFrameCount, state.thermalState.maxNightFrames)
+        CaptureMode.AEB -> 3
+        else -> 1
+    }
+
+    private fun manifestMainMedia(m: QueueManifest): SavedMediaInfo? {
+        val jpeg = m.outputs.firstOrNull { it.name == "${m.outputBase}.jpg" && it.complete }
+            ?: m.outputs.firstOrNull { it.name.endsWith("_HDR.jpg") && it.complete }
+            ?: m.outputs.firstOrNull { it.name == "${m.outputBase}_0EV.jpg" && it.complete }
+            ?: m.outputs.firstOrNull { it.complete && it.mime == "image/jpeg" }
+            ?: return null
+        val uri = jpeg.uri ?: return null
+        return SavedMediaInfo(android.net.Uri.parse(uri), jpeg.name, jpeg.mime, System.currentTimeMillis())
     }
 
     fun cycleTimer() = post {
@@ -611,9 +729,40 @@ class CameraController(private val appContext: Context) {
         val target = outputs ?: return
         val session = target.session ?: return
         if (target.video || state.busy || !state.ready) return
+        // Pass 7: the focus loupe is always restored before a still capture.
+        restoreLoupe()
+        var spoolSession: SpoolSession? = null
+        if (state.captureMode == CaptureMode.NIGHT || state.captureMode == CaptureMode.AEB) {
+            val rawSize = r.caps.rawSize
+            val verdict = if (rawSize != null) {
+                queue.acceptCheck(plannedFrameCount(), rawSize.width, rawSize.height)
+            } else {
+                QueuePolicy.Accept.QueueFull
+            }
+            when (verdict) {
+                QueuePolicy.Accept.Ok -> {
+                    spoolSession = runCatching { queue.newSpoolSession() }
+                        .onFailure { Log.e(DeviceProfile.LOG_TAG, "Cannot open durable spool", it) }
+                        .getOrNull()
+                    if (spoolSession == null) {
+                        state = state.copy(errorMessage = "Storage unavailable · ${state.captureMode.label} disabled")
+                        return
+                    }
+                }
+                QueuePolicy.Accept.QueueFull -> {
+                    state = state.copy(errorMessage = "Saving queue full · previous photo still processing")
+                    return
+                }
+                is QueuePolicy.Accept.LowDisk -> {
+                    state = state.copy(errorMessage = "Not enough free space for ${state.captureMode.label} " +
+                        "(${verdict.free / 1_000_000L} MB free, needs ${verdict.needed / 1_000_000L} MB)")
+                    return
+                }
+            }
+        }
         try {
             state = state.copy(thermalState = thermalGuard.refresh(), errorMessage = null, statusMessage = null)
-            val shot = StillCapture(state, manual.value, r, outputOrientation(r))
+            val shot = StillCapture(state, manual.value, r, outputOrientation(r), spoolSession)
             acquiring = shot
             val list = shot.build(device, r, state, checkNotNull(target.jpeg).surface, target.raw?.surface)
             state = state.copy(isCapturing = true, canCancelCapture = shot.count > 1 || shot.exposureMs >= 500L,
@@ -687,6 +836,30 @@ class CameraController(private val appContext: Context) {
         state = state.copy(canCancelCapture = false, longExposureMs = 0L,
             burstProgress = BurstProgress(shot.mode != CaptureMode.PHOTO, label, shot.count, shot.count, shot.mode == CaptureMode.AEB))
         handler.removeCallbacksAndMessages(shot)
+        if (shot.spool != null) {
+            // Pass-7 durable path: commit (incl. AEB phase-1 DNGs) on the save
+            // thread; the merge itself continues in the queue worker.
+            saves.execute {
+                val committed = runCatching { shot.use { queue.commitCapture(it, frames) } }
+                val wasCommitted = committed.isFailure && shot.spool?.committed == true
+                committed.exceptionOrNull()?.let { Log.e(DeviceProfile.LOG_TAG, "Durable commit failed", it) }
+                val manifest = committed.getOrNull()
+                post {
+                    clearCapture()
+                    state = when {
+                        manifest != null -> state.copy(
+                            statusMessage = if (manifest.kind == QueueKind.AEB)
+                                "Captured · 3 DNG + JPG saved · HDR queued"
+                            else "Captured · Night saving in background")
+                        wasCommitted -> state.copy(statusMessage = "Captured · finishing in background")
+                        else -> state.copy(errorMessage = "Save failed: ${committed.exceptionOrNull()?.message ?: "storage unavailable"}")
+                    }
+                    refreshPreview()
+                }
+            }
+            acquiring = null
+            return
+        }
         // Transfer ownership only after successful submission. A pause can cancel acquisition,
         // never free a token under a native merge or start a second large job concurrently.
         saves.execute {

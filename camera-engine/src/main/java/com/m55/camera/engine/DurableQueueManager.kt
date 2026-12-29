@@ -247,7 +247,7 @@ class DurableJobQueue(
      * throws only when the job could not be committed at all, in which case
      * the spool session abort removes the uncommitted directory.
      */
-    fun commitCapture(shot: StillCapture, frames: List<StillFrame>): QueueManifest {
+    internal fun commitCapture(shot: StillCapture, frames: List<StillFrame>): QueueManifest {
         val spool = checkNotNull(shot.spool) { "commitCapture needs a spool session" }
         val dir = spool.dir
         val size = checkNotNull(shot.caps.rawSize)

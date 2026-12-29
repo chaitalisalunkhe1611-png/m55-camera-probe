@@ -195,7 +195,7 @@ class DurableJobQueue(
         if (stacked.complete) return
         val stacker = FocusStackProcessor()
         var failure: String? = null
-        var result: FocusStackProcessor.Result? = null
+        var result: FocusStackProcessor.Output? = null
         try {
             val reference = frames.size / 2
             require(runCatching { stacker.begin(m.width, m.height, reference, frames.size) }.isSuccess) { "Focus stack begin failed" }

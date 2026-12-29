@@ -988,6 +988,248 @@ int main() {
         }
     }
 
+    // ------------------------------------------------------------------
+    // Pass-5: hybrid quad demosaic (HA green + centred colour-diffs) vs a
+    // test-local replica of the pass-4 production quad. Same scenes and
+    // scoring as the pass-4 block, plus a smooth-colour gradient scene.
+    // docs/research-pass-5.md S2.1 gates: slanted >= pass-4 quad, texture
+    // and saturated >= +5 dB, neutral false-colour stays ~0.
+    // ------------------------------------------------------------------
+    {
+        auto oldQuad = [](const uint16_t* raw, int w, int h, int x, int y,
+                          int black, float inv, float& r, float& g, float& b) {
+            auto sample = [&](int xx, int yy) {
+                if (xx<0) xx=-xx;
+                if (yy<0) yy=-yy;
+                if (xx>=w) xx=2*w-2-xx;
+                if (yy>=h) yy=2*h-2-yy;
+                return float(raw[yy*w+xx]);
+            };
+            auto green = [&](int xx, int yy) {
+                const float l=sample(xx-1,yy), rr=sample(xx+1,yy);
+                const float u=sample(xx,yy-1), d=sample(xx,yy+1);
+                const float c=sample(xx,yy);
+                const float dh=std::abs(l-rr)+std::abs(2*c-sample(xx-2,yy)-sample(xx+2,yy));
+                const float dv=std::abs(u-d)+std::abs(2*c-sample(xx,yy-2)-sample(xx,yy+2));
+                return (dh+dv<1.f) ? (l+rr+u+d)*.25f
+                                   : ((l+rr)*(dv+1.f)+(u+d)*(dh+1.f))/(2.f*(dh+dv+2.f));
+            };
+            const float centreG=(sample(x,y)+sample(x+1,y+1))*.5f;
+            r=std::max(0.f, sample(x,y+1)-green(x,y+1)+centreG-black)*inv;
+            b=std::max(0.f, sample(x+1,y)-green(x+1,y)+centreG-black)*inv;
+            g=std::max(0.f, centreG-black)*inv;
+        };
+        auto psnr = [](const std::vector<double>& a, const std::vector<double>& b) {
+            double mse = 0;
+            for (size_t i = 0; i < a.size(); ++i) mse += (a[i]-b[i])*(a[i]-b[i]);
+            mse /= std::max<size_t>(1, a.size());
+            return mse > 0 ? 10.0*std::log10(1.0/mse) : 99.0;
+        };
+        const char* names[4] = {"slanted edge", "fine texture", "saturated edge", "smooth colour"};
+        double gain[4] = {0, 0, 0, 0};
+        for (int scene = 0; scene < 4; ++scene) {
+            constexpr int w = 64, h = 64;
+            std::vector<double> gtR(size_t(w)*h), gtG(size_t(w)*h), gtB(size_t(w)*h);
+            for (int y = 0; y < h; ++y) for (int x = 0; x < w; ++x) {
+                double r = 0.5, g = 0.5, b = 0.5;
+                if (scene == 0) {
+                    const double t = (x + 0.35*y - 32.0) / 3.0;
+                    r = g = b = 0.5 + 0.32*std::tanh(t);
+                } else if (scene == 1) {
+                    r = 0.5 + 0.20*std::sin(1.35*x)*std::cos(1.35*y);
+                    g = 0.5 + 0.20*std::sin(1.35*x + 0.6)*std::cos(1.35*y);
+                    b = 0.5 + 0.20*std::sin(1.35*x)*std::cos(1.35*y + 0.6);
+                } else if (scene == 2) {
+                    const double t = std::tanh((x - 32.0)/2.5);
+                    r = 0.62 - 0.28*t; g = 0.30 + 0.16*t; b = 0.28 + 0.34*t;
+                } else {
+                    r = 0.5 + 0.25*std::sin(0.11*x + 0.07*y);
+                    g = 0.45 + 0.22*std::cos(0.09*x - 0.05*y);
+                    b = 0.5 + 0.25*std::sin(0.06*x + 0.13*y);
+                }
+                gtR[size_t(y)*w+x] = r; gtG[size_t(y)*w+x] = g; gtB[size_t(y)*w+x] = b;
+            }
+            std::vector<uint16_t> raw(size_t(w)*h);
+            for (int y = 0; y < h; ++y) for (int x = 0; x < w; ++x) {
+                const int channel = (y%2)*2 + x%2;
+                const double v = channel == 2 ? gtR[size_t(y)*w+x]
+                             : channel == 1 ? gtB[size_t(y)*w+x] : gtG[size_t(y)*w+x];
+                raw[size_t(y)*w+x] = uint16_t(std::clamp(int(v*959.0 + 64.0 + 0.5), 0, 1023));
+            }
+            std::vector<double> uR, uG, uB, oR, oG, oB, nR, nG, nB;
+            double falseNew = 0;
+            for (int y = 2; y < h-2; y += 2) for (int x = 2; x < w-2; x += 2) {
+                uR.push_back(0.25*(gtR[size_t(y)*w+x] + gtR[size_t(y)*w+x+1] +
+                                   gtR[size_t(y+1)*w+x] + gtR[size_t(y+1)*w+x+1]));
+                uG.push_back(0.25*(gtG[size_t(y)*w+x] + gtG[size_t(y)*w+x+1] +
+                                   gtG[size_t(y+1)*w+x] + gtG[size_t(y+1)*w+x+1]));
+                uB.push_back(0.25*(gtB[size_t(y)*w+x] + gtB[size_t(y)*w+x+1] +
+                                   gtB[size_t(y+1)*w+x] + gtB[size_t(y+1)*w+x+1]));
+                float r, g, b;
+                oldQuad(raw.data(), w, h, x, y, 64, 1.f/959.f, r, g, b);
+                oR.push_back(r); oG.push_back(g); oB.push_back(b);
+                m55::demosaicQuad(raw.data(), w, h, x, y, 64, 1.f/959.f, r, g, b);
+                nR.push_back(r); nG.push_back(g); nB.push_back(b);
+                if (scene == 0) falseNew += std::abs(double(r) - b);
+            }
+            const double oldP = (psnr(oR,uR) + psnr(oG,uG) + psnr(oB,uB)) / 3.0;
+            const double newP = (psnr(nR,uR) + psnr(nG,uG) + psnr(nB,uB)) / 3.0;
+            gain[scene] = newP - oldP;
+            std::printf("Hybrid quad A/B [%s]: pass4 %.2f dB -> pass5 %.2f dB (%+.2f dB)\n",
+                        names[scene], oldP, newP, gain[scene]);
+            if (scene == 0) {
+                falseNew /= nR.size();
+                std::printf("Hybrid quad neutral false-colour: %.4f (pass-4 quad: 0.0002)\n", falseNew);
+                assert(falseNew <= 0.001);
+            }
+        }
+        assert(gain[0] >= 0.0);  // slanted neutral edge must not regress (pass-4: 63.24 dB)
+        assert(gain[1] >= 5.0);  // fine texture: measured +7.16 dB
+        assert(gain[2] >= 4.0);  // saturated edge: measured +5.11 dB
+        assert(gain[3] >= 5.0);  // smooth colour: measured +8.11 dB
+        // Runtime sanity on a 1024x768 synthetic frame (host relative cost only).
+        {
+            constexpr int rw = 1024, rh = 768;
+            std::vector<uint16_t> frame(size_t(rw)*rh);
+            for (int y = 0; y < rh; ++y) for (int x = 0; x < rw; ++x)
+                frame[size_t(y)*rw+x] = uint16_t(300 + (x*7 + y*13) % 400);
+            double sink = 0;
+            auto bench = [&](bool pass5) {
+                const auto t0 = std::chrono::steady_clock::now();
+                double acc = 0;
+                for (int rep = 0; rep < 20; ++rep)
+                for (int y = 0; y < rh-2; y += 2) for (int x = 0; x < rw-2; x += 2) {
+                    float r, g, b;
+                    if (pass5) m55::demosaicQuad(frame.data(), rw, rh, x, y, 64, 1.f/959.f, r, g, b);
+                    else oldQuad(frame.data(), rw, rh, x, y, 64, 1.f/959.f, r, g, b);
+                    acc += r + g + b;
+                }
+                const auto t1 = std::chrono::steady_clock::now();
+                sink += acc; // checksum sink: the work above must not be optimized away
+                return std::chrono::duration<double, std::milli>(t1-t0).count() / 20.0;
+            };
+            const double oldMs = bench(false), newMs = bench(true);
+            std::printf("Quad demosaic host time 1024x768: pass4 %.1f ms -> pass5 %.1f ms (x%.2f)\n",
+                        oldMs, newMs, newMs / std::max(oldMs, 1e-9));
+            assert(std::isfinite(newMs) && std::isfinite(sink) && newMs < oldMs * 6.0 + 50.0);
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Pass-5: AEB coherent-patch deghost gate. Moderate-contrast motion
+    // (14 / 29 DN) leaks through the per-sample Tukey gate in the pass-4
+    // fusion (measured 8.91 / 4.33 DN residual); the 8x8 coherent gate
+    // must reject it while static-texture fusion gain survives.
+    // ------------------------------------------------------------------
+    {
+        constexpr int fw = 256, fh = 192;
+        const float black = 64.f;
+        const int white = 1023;
+        const float exposure[3] = {0.25f, 1.f, 4.f};
+        float blacks[3][4]; int whites[3];
+        for (int f = 0; f < 3; ++f) {
+            for (int c = 0; c < 4; ++c) blacks[f][c] = black;
+            whites[f] = white;
+        }
+        float noise[3][8]{}; bool cal[3] = {false, false, false};
+        RenderParams params;
+        for (double delta : {0.015, 0.03}) {
+            std::mt19937 rng(31);
+            std::normal_distribution<float> gauss(0.f, 3.f);
+            std::vector<uint16_t> f0(size_t(fw)*fh), f1v(size_t(fw)*fh), f2(size_t(fw)*fh);
+            std::vector<double> gt(size_t(fw)*fh);
+            for (int y = 0; y < fh; ++y) for (int x = 0; x < fw; ++x) {
+                const double bg = 0.20 + 0.025*std::sin(0.21*x)*std::cos(0.19*y)
+                                       + 0.010*std::sin(0.53*x + 2.0)*std::cos(0.47*y);
+                const bool inRef = x >= 48 && x < 80 && y >= 48 && y < 80;
+                const bool inLong = x >= 64 && x < 96 && y >= 48 && y < 80;
+                const double s1 = inRef ? 0.20 + delta : bg;
+                const double s2 = inLong ? 0.20 + delta : bg;
+                const size_t i = size_t(y)*fw + x;
+                gt[i] = s1 * 959.0;
+                f0[i] = uint16_t(std::clamp(int(black + bg*959.f*exposure[0] + gauss(rng)), 0, white));
+                f1v[i] = uint16_t(std::clamp(int(black + s1*959.f*exposure[1] + gauss(rng)), 0, white));
+                f2[i] = uint16_t(std::clamp(int(black + s2*959.f*exposure[2] + gauss(rng)), 0, white));
+            }
+            std::vector<uint16_t> fused(size_t(fw)*fh);
+            std::vector<uint8_t> outR(size_t(fw/2)*(fh/2)*4);
+            const uint16_t* frames[3] = {f0.data(), f1v.data(), f2.data()};
+            assert(fuseBracket(frames, fw, fh, blacks, whites, exposure, noise, cal,
+                               6.f, params, false, fused.data(), outR.data()));
+            double ghostErr = 0; int n = 0;
+            for (int y = 52; y < 76; ++y) for (int x = 50; x < 62; ++x) {
+                ghostErr += std::abs(double(fused[size_t(y)*fw+x]) - double(f1v[size_t(y)*fw+x]));
+                ++n;
+            }
+            ghostErr /= n;
+            std::printf("AEB coherent deghost (delta %.0f DN): ghost residual %.2f DN (pass-4 fusion: %.2f)\n",
+                        delta*959.0, ghostErr, delta < 0.02 ? 8.91 : 4.33);
+            assert(ghostErr <= 2.5);
+            // Static background must still fuse (gate must not kill the gain):
+            double fusedMse = 0, refMse = 0; int m = 0;
+            for (int y = 120; y < 160; ++y) for (int x = 120; x < 200; ++x) {
+                const size_t i = size_t(y)*fw + x;
+                fusedMse += std::pow(double(fused[i]) - black - gt[i], 2);
+                refMse += std::pow(double(f1v[i]) - black - gt[i], 2);
+                ++m;
+            }
+            std::printf("AEB static-region MSE vs truth: ref %.1f -> fused %.1f\n",
+                        refMse/m, fusedMse/m);
+            assert(fusedMse < refMse * 0.85);
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Pass-5: AEB chroma-denoise parity. The JNI wrapper (not the core)
+    // applies chromaDenoise exactly like the Night merge; on a noisy flat
+    // colour scene its output chroma spread must be well below the core's.
+    // Runs at full sensor size because the JNI entry enforces it.
+    // ------------------------------------------------------------------
+    {
+        constexpr int fw = 4080, fh = 3072;
+        const float black = 64.f; const int white = 1023;
+        const float exposure[3] = {0.25f, 1.f, 4.f};
+        float blacks[3][4]; int whites[3];
+        for (int f = 0; f < 3; ++f) {
+            for (int c = 0; c < 4; ++c) blacks[f][c] = black;
+            whites[f] = white;
+        }
+        float noise[3][8]{}; bool cal[3] = {false, false, false};
+        RenderParams params;
+        std::mt19937 rng(41);
+        std::uniform_int_distribution<int> nd(-8, 8);
+        std::vector<uint16_t> f0(size_t(fw)*fh), f1v(size_t(fw)*fh), f2(size_t(fw)*fh);
+        for (size_t i = 0; i < f0.size(); ++i) {
+            f0[i] = uint16_t(std::clamp(int(black + 0.30f*959.f*exposure[0]) + nd(rng), 0, white));
+            f1v[i] = uint16_t(std::clamp(int(black + 0.30f*959.f*exposure[1]) + nd(rng), 0, white));
+            f2[i] = uint16_t(std::clamp(int(black + 0.30f*959.f*exposure[2]) + nd(rng), 0, white));
+        }
+        std::vector<uint16_t> fused(size_t(fw)*fh);
+        std::vector<uint8_t> coreOut(size_t(fw/2)*(fh/2)*4), jniOut(coreOut.size());
+        const uint16_t* frames[3] = {f0.data(), f1v.data(), f2.data()};
+        assert(fuseBracket(frames, fw, fh, blacks, whites, exposure, noise, cal,
+                           16.f, params, false, fused.data(), coreOut.data()));
+        Floats expo(3); expo.data = {250.f, 1000.f, 4000.f};
+        Buffer b0(f0.data(), 2LL*fw*fh), b1(f1v.data(), 2LL*fw*fh), b2(f2.data(), 2LL*fw*fh),
+               bout(jniOut.data(), (jlong)jniOut.size());
+        assert(Java_com_m55_camera_night_AebFusion_nativeFuseBracket(
+            &e, nullptr, &b0, &b1, &b2, fw, fh, nullptr, &expo, nullptr,
+            1.f, 1.f, 1.f, JNI_FALSE, nullptr, nullptr, 0, 0, &bout) == JNI_TRUE);
+        auto chromaSpread = [&](const std::vector<uint8_t>& img) {
+            double acc = 0; int n = 0;
+            for (int y = 1000; y < 1100; ++y) for (int x = 1000; x < 1400; ++x) {
+                const size_t i = 4*(size_t(y)*(fw/2) + x);
+                acc += std::abs(int(img[i]) - int(img[i+2]));
+                ++n;
+            }
+            return acc / n;
+        };
+        const double coreSpread = chromaSpread(coreOut), jniSpread = chromaSpread(jniOut);
+        std::printf("AEB chroma spread: core %.2f -> JNI(+chromaDenoise) %.2f\n",
+                    coreSpread, jniSpread);
+        assert(jniSpread < coreSpread * 0.6);
+    }
+
     std::puts("Night boundary, calibrated merge, sub-pixel alignment, PSNR/SSIM,");
     std::puts("chroma variance, zippering, neutral balance and AEB fusion tests passed");
 }

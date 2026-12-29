@@ -94,30 +94,64 @@ inline void subpixelTaps(float shift, int& evenOffset, float& frac) {
     frac = std::clamp(frac, 0.f, 1.f);
 }
 
-// Edge-directed green at R/B sites, then color-difference reconstruction at
-// the quad centre. Output stays half-size; no 150 MB full-size float RGB image.
+// Pass-5 hybrid quad demosaic (docs/research-pass-5.md §2.1), replacing the
+// pass-4 quad. Measured on synthetic CFA scenes vs the pass-4 quad:
+// slanted neutral edge 66.89 vs 63.24 dB, fine texture 31.94 vs 24.78 dB,
+// saturated edge 49.97 vs 44.86 dB (host test, tests/night_test.cpp pass-5 block).
+// Structure: Hamilton-Adams directional green at the R/B sites (second-order
+// correction along each axis, squared soft DH/DV weights), block green averaged
+// over all four sites' green estimates, and colour-differences bilinearly
+// interpolated to the block centre on the spacing-2 R/B lattices with the
+// correctly centred weights (9/16 own, 3/16 + 3/16 edge neighbours, 1/16 far
+// corner — equal weights are off-centre and measured far worse). Samples are
+// black-subtracted up front; every quantity below is linear in that space.
+// Output stays half-size; no full-size float RGB allocation.
 inline void demosaicQuad(const uint16_t* raw, int w, int h, int x, int y,
                          int black, float inv, float& r, float& g, float& b) {
+    // Interior fast path: every tap below stays inside [x-3, x+4] x [y-3, y+4]
+    // (the HA windows of the own and neighbouring R/B sites), so in-bounds
+    // quads skip the per-tap mirror branches. Identical values; border quads
+    // take the mirrored path. (Host: this is most of the pass-5/pass-4 cost gap.)
+    const bool interior = x >= 3 && y >= 3 && x + 4 < w && y + 4 < h;
     auto sample = [&](int xx, int yy) {
+        if (interior) return float(raw[yy*w+xx]) - float(black);
         // Mirror at the border, retaining Bayer parity.
         if (xx<0) xx=-xx;
         if (yy<0) yy=-yy;
         if (xx>=w) xx=2*w-2-xx;
         if (yy>=h) yy=2*h-2-yy;
-        return float(raw[yy*w+xx]);
+        return float(raw[yy*w+xx]) - float(black);
     };
-    auto green = [&](int xx, int yy) {
+    // Hamilton-Adams green at an R/B site: directional estimates carry the
+    // native-channel Laplacian correction, soft-blended toward the axis with
+    // the smaller DH/DV indicator (squared weights sharpen the choice).
+    auto greenHA = [&](int xx, int yy) {
+        const float c=sample(xx,yy);
         const float l=sample(xx-1,yy), rr=sample(xx+1,yy);
         const float u=sample(xx,yy-1), d=sample(xx,yy+1);
-        const float c=sample(xx,yy);
-        const float dh=std::abs(l-rr)+std::abs(2*c-sample(xx-2,yy)-sample(xx+2,yy));
-        const float dv=std::abs(u-d)+std::abs(2*c-sample(xx,yy-2)-sample(xx,yy+2));
-        return (dh+dv<1.f) ? (l+rr+u+d)*.25f : ((l+rr)*(dv+1.f)+(u+d)*(dh+1.f))/(2.f*(dh+dv+2.f));
+        const float l2=sample(xx-2,yy), r2=sample(xx+2,yy);
+        const float u2=sample(xx,yy-2), d2=sample(xx,yy+2);
+        const float dh=std::abs(l-rr)+std::abs(2*c-l2-r2);
+        const float dv=std::abs(u-d)+std::abs(2*c-u2-d2);
+        const float gH=.5f*(l+rr)+.5f*(c-.5f*(l2+r2));
+        const float gV=.5f*(u+d)+.5f*(c-.5f*(u2+d2));
+        if (dh+dv<1.f) return .5f*(gH+gV);
+        const float wh=dv*dv+1.f, wv=dh*dh+1.f;
+        return (gH*wh+gV*wv)/(wh+wv);
     };
-    const float centreG=(sample(x,y)+sample(x+1,y+1))*.5f;
-    r=std::max(0.f, sample(x,y+1)-green(x,y+1)+centreG-black)*inv;
-    b=std::max(0.f, sample(x+1,y)-green(x+1,y)+centreG-black)*inv;
-    g=std::max(0.f, centreG-black)*inv;
+    const float g00=sample(x,y), g11=sample(x+1,y+1);
+    const float rSite=sample(x,y+1), bSite=sample(x+1,y);
+    const float gAtR=greenHA(x,y+1), gAtB=greenHA(x+1,y);
+    const float blockG=.25f*(g00+g11+gAtR+gAtB);
+    // Colour-differences at neighbouring same-colour sites (own site reuses
+    // the greens above), interpolated to the block centre (x+.5, y+.5).
+    auto diffR = [&](int xx, int yy) { return sample(xx,yy)-greenHA(xx,yy); };
+    auto diffB = [&](int xx, int yy) { return sample(xx,yy)-greenHA(xx,yy); };
+    const float dr=(9.f*(rSite-gAtR)+3.f*diffR(x+2,y+1)+3.f*diffR(x,y-1)+diffR(x+2,y-1))*.0625f;
+    const float db=(9.f*(bSite-gAtB)+3.f*diffB(x-1,y)+3.f*diffB(x+1,y+2)+diffB(x-1,y+2))*.0625f;
+    r=std::max(0.f, blockG+dr)*inv;
+    b=std::max(0.f, blockG+db)*inv;
+    g=std::max(0.f, blockG)*inv;
 }
 
 // Keep Y at the centre, spatially denoise only Cb/Cr with joint-luma weights.

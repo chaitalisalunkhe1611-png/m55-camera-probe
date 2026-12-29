@@ -187,5 +187,12 @@ internal class CameraRequests(val caps: LensCapabilities, val chars: CameraChara
         ) {
             b.set(CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE, Meta.STATISTICS_LENS_SHADING_MAP_MODE_ON)
         }
+        // Pass 5: lateral-aberration correction on single-frame ISP-JPEG
+        // stills only (docs/research-pass-5.md §2.4). Bursts (burst != null:
+        // Night/AEB frame pacing) and preview/video requests never carry the
+        // key; RAW_SENSOR output is unaffected by the ISP aberration stage.
+        if (still && burst == null) {
+            caps.stillAberrationMode?.let { b.set(CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE, it) }
+        }
     }
 }

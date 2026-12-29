@@ -5,6 +5,19 @@
 #include <cstdint>
 #include <vector>
 
+#if defined(__ARM_NEON) || defined(__aarch64__)
+#include <arm_neon.h>
+#define M55_RAW_NEON 1
+#else
+#define M55_RAW_NEON 0
+#endif
+#if !M55_RAW_NEON && defined(__SSE2__)
+#include <immintrin.h>
+#define M55_RAW_SSE2 1
+#else
+#define M55_RAW_SSE2 0
+#endif
+
 namespace m55 {
 inline float noiseVariance(float dn, float black, float range, const float* pair) {
     const float x = std::clamp((dn-black)/range, 0.f, 1.f);
@@ -152,6 +165,315 @@ inline void demosaicQuad(const uint16_t* raw, int w, int h, int x, int y,
     r=std::max(0.f, blockG+dr)*inv;
     b=std::max(0.f, blockG+db)*inv;
     g=std::max(0.f, blockG)*inv;
+}
+
+// ---------------------------------------------------------------------
+// Pass-6 plane row demosaic (docs/research-pass-6.md §2.1): 8 consecutive
+// quads at once on parity planes. The 8 rows y-3..y+4 are loaded once into
+// even-column (E) and odd-column (O) planes, so every tap of every
+// Hamilton-Adams site for quad i is a unit-stride E/O[i+c] access — the
+// per-quad stride-2 gather becomes contiguous 128-bit loads. Lane
+// arithmetic is the pass-5 formula verbatim (same operand order), so
+// interior output is bit-identical to demosaicQuad above; the shipped
+// per-quad function remains the border/tail fallback, unchanged.
+//
+// Planes (11 entries each for 8 quads): E[r][ei] is dx=2*ei-2, O[r][oi] is
+// dx=2*oi-3, r indexes dy=r-3. Precondition (check quadRow8InBounds):
+// all loads stay inside raw: x>=3, x+18<w, y-3>=0, y+4<h, x,y even.
+// No full-res or heap allocation: planes are 704 B of stack per call.
+// ---------------------------------------------------------------------
+inline bool quadRow8InBounds(int w, int h, int x, int y) {
+    return x >= 3 && x + 18 < w && y >= 3 && y + 4 < h;
+}
+
+inline void demosaicQuadRow8Scalar(const uint16_t* raw, int w, int x, int y,
+                                   int black, float inv,
+                                   float* outR, float* outG, float* outB) {
+    constexpr int kQuads = 8;
+    constexpr int kPlaneW = kQuads + 3;
+    float E[8][kPlaneW];
+    float O[8][kPlaneW];
+    const float blk = float(black);
+    for (int r = 0; r < 8; ++r) {
+        const uint16_t* row = raw + (y - 3 + r) * w;
+        for (int ei = 0; ei < kPlaneW; ++ei)
+            E[r][ei] = float(row[x + 2 * ei - 2]) - blk;
+        for (int oi = 0; oi < kPlaneW; ++oi)
+            O[r][oi] = float(row[x + 2 * oi - 3]) - blk;
+    }
+    // Hamilton-Adams green over a whole row. Even site sx: centre/l2/r2/u/d
+    // taps live in E at i+ce (ce=sx/2+1), horizontal taps in O at i+ce and
+    // i+ce+1. Odd site sx: centre in O at i+co (co=(sx+3)/2), horizontal
+    // taps in E at i+co-1 and i+co.
+    auto greenEven = [&](int sx, int sy, float* dst) {
+        const int ce = sx / 2 + 1;
+        for (int i = 0; i < kQuads; ++i) {
+            const float c = E[sy + 3][i + ce];
+            const float l = O[sy + 3][i + ce], rr = O[sy + 3][i + ce + 1];
+            const float u = E[sy + 2][i + ce], d = E[sy + 4][i + ce];
+            const float l2 = E[sy + 3][i + ce - 1], r2 = E[sy + 3][i + ce + 1];
+            const float u2 = E[sy + 1][i + ce], d2 = E[sy + 5][i + ce];
+            const float dh = std::abs(l - rr) + std::abs(2 * c - l2 - r2);
+            const float dv = std::abs(u - d) + std::abs(2 * c - u2 - d2);
+            const float gH = .5f * (l + rr) + .5f * (c - .5f * (l2 + r2));
+            const float gV = .5f * (u + d) + .5f * (c - .5f * (u2 + d2));
+            if (dh + dv < 1.f) {
+                dst[i] = .5f * (gH + gV);
+            } else {
+                const float wh = dv * dv + 1.f, wv = dh * dh + 1.f;
+                dst[i] = (gH * wh + gV * wv) / (wh + wv);
+            }
+        }
+    };
+    auto greenOdd = [&](int sx, int sy, float* dst) {
+        const int co = (sx + 3) / 2;
+        for (int i = 0; i < kQuads; ++i) {
+            const float c = O[sy + 3][i + co];
+            const float l = E[sy + 3][i + co - 1], rr = E[sy + 3][i + co];
+            const float u = O[sy + 2][i + co], d = O[sy + 4][i + co];
+            const float l2 = O[sy + 3][i + co - 1], r2 = O[sy + 3][i + co + 1];
+            const float u2 = O[sy + 1][i + co], d2 = O[sy + 5][i + co];
+            const float dh = std::abs(l - rr) + std::abs(2 * c - l2 - r2);
+            const float dv = std::abs(u - d) + std::abs(2 * c - u2 - d2);
+            const float gH = .5f * (l + rr) + .5f * (c - .5f * (l2 + r2));
+            const float gV = .5f * (u + d) + .5f * (c - .5f * (u2 + d2));
+            if (dh + dv < 1.f) {
+                dst[i] = .5f * (gH + gV);
+            } else {
+                const float wh = dv * dv + 1.f, wv = dh * dh + 1.f;
+                dst[i] = (gH * wh + gV * wv) / (wh + wv);
+            }
+        }
+    };
+    float gAtR[kQuads], gAtB[kQuads];
+    float gR2[kQuads], gRm[kQuads], gR2m[kQuads];
+    float gBm[kQuads], gB2[kQuads], gBm2[kQuads];
+    greenEven(0, 1, gAtR);
+    greenOdd(1, 0, gAtB);
+    greenEven(2, 1, gR2);
+    greenEven(0, -1, gRm);
+    greenEven(2, -1, gR2m);
+    greenOdd(-1, 0, gBm);
+    greenOdd(1, 2, gB2);
+    greenOdd(-1, 2, gBm2);
+    for (int i = 0; i < kQuads; ++i) {
+        const float g00 = E[3][i + 1], g11 = O[4][i + 2];
+        const float rSite = E[4][i + 1], bSite = O[3][i + 2];
+        const float blockG = .25f * (g00 + g11 + gAtR[i] + gAtB[i]);
+        const float dr = (9.f * (rSite - gAtR[i]) + 3.f * (E[4][i + 2] - gR2[i]) +
+                          3.f * (E[2][i + 1] - gRm[i]) + (E[2][i + 2] - gR2m[i])) * .0625f;
+        const float db = (9.f * (bSite - gAtB[i]) + 3.f * (O[3][i + 1] - gBm[i]) +
+                          3.f * (O[5][i + 2] - gB2[i]) + (O[5][i + 1] - gBm2[i])) * .0625f;
+        outR[i] = std::max(0.f, blockG + dr) * inv;
+        outG[i] = std::max(0.f, blockG) * inv;
+        outB[i] = std::max(0.f, blockG + db) * inv;
+    }
+}
+
+#if M55_RAW_NEON
+// One Hamilton-Adams site for 4 quads, NEON lanes = quads i..i+3 (the
+// caller passes plane pointers already offset to the chunk start).
+// Operation tree mirrors the scalar formula exactly; no FMA contraction
+// is possible through intrinsics.
+inline float32x4_t greenHaRow4Neon(const float* cRow, int co,
+                                   const float* lRow, int lo,
+                                   const float* uRow, const float* u2Row,
+                                   const float* dRow, const float* d2Row) {
+    const float32x4_t c = vld1q_f32(cRow + co);
+    const float32x4_t l = vld1q_f32(lRow + lo);
+    const float32x4_t rr = vld1q_f32(lRow + lo + 1);
+    const float32x4_t u = vld1q_f32(uRow + co);
+    const float32x4_t d = vld1q_f32(dRow + co);
+    const float32x4_t l2 = vld1q_f32(cRow + co - 1);
+    const float32x4_t r2 = vld1q_f32(cRow + co + 1);
+    const float32x4_t u2 = vld1q_f32(u2Row + co);
+    const float32x4_t d2 = vld1q_f32(d2Row + co);
+    const float32x4_t dh = vaddq_f32(vabsq_f32(vsubq_f32(l, rr)),
+        vabsq_f32(vsubq_f32(vaddq_f32(c, c), vaddq_f32(l2, r2))));
+    const float32x4_t dv = vaddq_f32(vabsq_f32(vsubq_f32(u, d)),
+        vabsq_f32(vsubq_f32(vaddq_f32(c, c), vaddq_f32(u2, d2))));
+    const float32x4_t half = vdupq_n_f32(.5f);
+    const float32x4_t one = vdupq_n_f32(1.f);
+    const float32x4_t gH = vaddq_f32(vmulq_f32(half, vaddq_f32(l, rr)),
+        vmulq_f32(half, vsubq_f32(c, vmulq_f32(half, vaddq_f32(l2, r2)))));
+    const float32x4_t gV = vaddq_f32(vmulq_f32(half, vaddq_f32(u, d)),
+        vmulq_f32(half, vsubq_f32(c, vmulq_f32(half, vaddq_f32(u2, d2)))));
+    const float32x4_t wh = vaddq_f32(vmulq_f32(dv, dv), one);
+    const float32x4_t wv = vaddq_f32(vmulq_f32(dh, dh), one);
+    const float32x4_t weighted = vdivq_f32(
+        vaddq_f32(vmulq_f32(gH, wh), vmulq_f32(gV, wv)), vaddq_f32(wh, wv));
+    const float32x4_t avg = vmulq_f32(half, vaddq_f32(gH, gV));
+    const uint32x4_t pickAvg = vcltq_f32(vaddq_f32(dh, dv), one);
+    return vbslq_f32(pickAvg, avg, weighted);
+}
+
+inline void demosaicQuadRow8Neon(const uint16_t* raw, int w, int x, int y,
+                                 int black, float inv,
+                                 float* outR, float* outG, float* outB) {
+    constexpr int kQuads = 8;
+    constexpr int kPlaneW = kQuads + 3;
+    float E[8][kPlaneW];
+    float O[8][kPlaneW];
+    const float blk = float(black);
+    for (int r = 0; r < 8; ++r) {
+        const uint16_t* row = raw + (y - 3 + r) * w;
+        for (int ei = 0; ei < kPlaneW; ++ei)
+            E[r][ei] = float(row[x + 2 * ei - 2]) - blk;
+        for (int oi = 0; oi < kPlaneW; ++oi)
+            O[r][oi] = float(row[x + 2 * oi - 3]) - blk;
+    }
+    float gAtR[kQuads], gAtB[kQuads];
+    float gR2[kQuads], gRm[kQuads], gR2m[kQuads];
+    float gBm[kQuads], gB2[kQuads], gBm2[kQuads];
+    auto greenEven = [&](int sx, int sy, float* dst) {
+        const int ce = sx / 2 + 1;
+        for (int i = 0; i < kQuads; i += 4) {
+            const float32x4_t v = greenHaRow4Neon(
+                E[sy + 3], i + ce, O[sy + 3], i + ce,
+                E[sy + 2], E[sy + 1], E[sy + 4], E[sy + 5]);
+            vst1q_f32(dst + i, v);
+        }
+    };
+    auto greenOdd = [&](int sx, int sy, float* dst) {
+        const int co = (sx + 3) / 2;
+        for (int i = 0; i < kQuads; i += 4) {
+            const float32x4_t v = greenHaRow4Neon(
+                O[sy + 3], i + co, E[sy + 3], i + co - 1,
+                O[sy + 2], O[sy + 1], O[sy + 4], O[sy + 5]);
+            vst1q_f32(dst + i, v);
+        }
+    };
+    greenEven(0, 1, gAtR);
+    greenOdd(1, 0, gAtB);
+    greenEven(2, 1, gR2);
+    greenEven(0, -1, gRm);
+    greenEven(2, -1, gR2m);
+    greenOdd(-1, 0, gBm);
+    greenOdd(1, 2, gB2);
+    greenOdd(-1, 2, gBm2);
+    for (int i = 0; i < kQuads; ++i) {
+        const float g00 = E[3][i + 1], g11 = O[4][i + 2];
+        const float rSite = E[4][i + 1], bSite = O[3][i + 2];
+        const float blockG = .25f * (g00 + g11 + gAtR[i] + gAtB[i]);
+        const float dr = (9.f * (rSite - gAtR[i]) + 3.f * (E[4][i + 2] - gR2[i]) +
+                          3.f * (E[2][i + 1] - gRm[i]) + (E[2][i + 2] - gR2m[i])) * .0625f;
+        const float db = (9.f * (bSite - gAtB[i]) + 3.f * (O[3][i + 1] - gBm[i]) +
+                          3.f * (O[5][i + 2] - gB2[i]) + (O[5][i + 1] - gBm2[i])) * .0625f;
+        outR[i] = std::max(0.f, blockG + dr) * inv;
+        outG[i] = std::max(0.f, blockG) * inv;
+        outB[i] = std::max(0.f, blockG + db) * inv;
+    }
+}
+#elif M55_RAW_SSE2
+// Host-test twin of the NEON path: identical lane arithmetic on __m128, so
+// the x86 CI host test exercises the same 128-bit math the phone runs.
+// Compiled out on arm64-v8a (M55_RAW_NEON takes priority there).
+inline __m128 greenHaRow4Sse(const float* cRow, int co,
+                             const float* lRow, int lo,
+                             const float* uRow, const float* u2Row,
+                             const float* dRow, const float* d2Row) {
+    const __m128 c = _mm_loadu_ps(cRow + co);
+    const __m128 l = _mm_loadu_ps(lRow + lo);
+    const __m128 rr = _mm_loadu_ps(lRow + lo + 1);
+    const __m128 u = _mm_loadu_ps(uRow + co);
+    const __m128 d = _mm_loadu_ps(dRow + co);
+    const __m128 l2 = _mm_loadu_ps(cRow + co - 1);
+    const __m128 r2 = _mm_loadu_ps(cRow + co + 1);
+    const __m128 u2 = _mm_loadu_ps(u2Row + co);
+    const __m128 d2 = _mm_loadu_ps(d2Row + co);
+    const __m128 absMask = _mm_set1_ps(-0.0f);
+    auto abs128 = [&](__m128 v) { return _mm_andnot_ps(absMask, v); };
+    const __m128 dh = _mm_add_ps(abs128(_mm_sub_ps(l, rr)),
+        abs128(_mm_sub_ps(_mm_add_ps(c, c), _mm_add_ps(l2, r2))));
+    const __m128 dv = _mm_add_ps(abs128(_mm_sub_ps(u, d)),
+        abs128(_mm_sub_ps(_mm_add_ps(c, c), _mm_add_ps(u2, d2))));
+    const __m128 half = _mm_set1_ps(.5f);
+    const __m128 one = _mm_set1_ps(1.f);
+    const __m128 gH = _mm_add_ps(_mm_mul_ps(half, _mm_add_ps(l, rr)),
+        _mm_mul_ps(half, _mm_sub_ps(c, _mm_mul_ps(half, _mm_add_ps(l2, r2)))));
+    const __m128 gV = _mm_add_ps(_mm_mul_ps(half, _mm_add_ps(u, d)),
+        _mm_mul_ps(half, _mm_sub_ps(c, _mm_mul_ps(half, _mm_add_ps(u2, d2)))));
+    const __m128 wh = _mm_add_ps(_mm_mul_ps(dv, dv), one);
+    const __m128 wv = _mm_add_ps(_mm_mul_ps(dh, dh), one);
+    const __m128 weighted = _mm_div_ps(
+        _mm_add_ps(_mm_mul_ps(gH, wh), _mm_mul_ps(gV, wv)), _mm_add_ps(wh, wv));
+    const __m128 avg = _mm_mul_ps(half, _mm_add_ps(gH, gV));
+    const __m128 pickAvg = _mm_cmplt_ps(_mm_add_ps(dh, dv), one);
+    return _mm_or_ps(_mm_and_ps(pickAvg, avg), _mm_andnot_ps(pickAvg, weighted));
+}
+
+inline void demosaicQuadRow8Sse(const uint16_t* raw, int w, int x, int y,
+                                int black, float inv,
+                                float* outR, float* outG, float* outB) {
+    constexpr int kQuads = 8;
+    constexpr int kPlaneW = kQuads + 3;
+    float E[8][kPlaneW];
+    float O[8][kPlaneW];
+    const float blk = float(black);
+    for (int r = 0; r < 8; ++r) {
+        const uint16_t* row = raw + (y - 3 + r) * w;
+        for (int ei = 0; ei < kPlaneW; ++ei)
+            E[r][ei] = float(row[x + 2 * ei - 2]) - blk;
+        for (int oi = 0; oi < kPlaneW; ++oi)
+            O[r][oi] = float(row[x + 2 * oi - 3]) - blk;
+    }
+    float gAtR[kQuads], gAtB[kQuads];
+    float gR2[kQuads], gRm[kQuads], gR2m[kQuads];
+    float gBm[kQuads], gB2[kQuads], gBm2[kQuads];
+    auto greenEven = [&](int sx, int sy, float* dst) {
+        const int ce = sx / 2 + 1;
+        for (int i = 0; i < kQuads; i += 4) {
+            const __m128 v = greenHaRow4Sse(
+                E[sy + 3], i + ce, O[sy + 3], i + ce,
+                E[sy + 2], E[sy + 1], E[sy + 4], E[sy + 5]);
+            _mm_storeu_ps(dst + i, v);
+        }
+    };
+    auto greenOdd = [&](int sx, int sy, float* dst) {
+        const int co = (sx + 3) / 2;
+        for (int i = 0; i < kQuads; i += 4) {
+            const __m128 v = greenHaRow4Sse(
+                O[sy + 3], i + co, E[sy + 3], i + co - 1,
+                O[sy + 2], O[sy + 1], O[sy + 4], O[sy + 5]);
+            _mm_storeu_ps(dst + i, v);
+        }
+    };
+    greenEven(0, 1, gAtR);
+    greenOdd(1, 0, gAtB);
+    greenEven(2, 1, gR2);
+    greenEven(0, -1, gRm);
+    greenEven(2, -1, gR2m);
+    greenOdd(-1, 0, gBm);
+    greenOdd(1, 2, gB2);
+    greenOdd(-1, 2, gBm2);
+    for (int i = 0; i < kQuads; ++i) {
+        const float g00 = E[3][i + 1], g11 = O[4][i + 2];
+        const float rSite = E[4][i + 1], bSite = O[3][i + 2];
+        const float blockG = .25f * (g00 + g11 + gAtR[i] + gAtB[i]);
+        const float dr = (9.f * (rSite - gAtR[i]) + 3.f * (E[4][i + 2] - gR2[i]) +
+                          3.f * (E[2][i + 1] - gRm[i]) + (E[2][i + 2] - gR2m[i])) * .0625f;
+        const float db = (9.f * (bSite - gAtB[i]) + 3.f * (O[3][i + 1] - gBm[i]) +
+                          3.f * (O[5][i + 2] - gB2[i]) + (O[5][i + 1] - gBm2[i])) * .0625f;
+        outR[i] = std::max(0.f, blockG + dr) * inv;
+        outG[i] = std::max(0.f, blockG) * inv;
+        outB[i] = std::max(0.f, blockG + db) * inv;
+    }
+}
+#endif
+
+// Interior 8-quad chunk dispatcher used by the render loops. Callers must
+// have checked quadRow8InBounds(w, h, x, y) and that 8 quads remain in
+// the row; everything else stays on demosaicQuad above.
+inline void demosaicQuadRow8(const uint16_t* raw, int w, int x, int y,
+                             int black, float inv,
+                             float* outR, float* outG, float* outB) {
+#if M55_RAW_NEON
+    demosaicQuadRow8Neon(raw, w, x, y, black, inv, outR, outG, outB);
+#elif M55_RAW_SSE2
+    demosaicQuadRow8Sse(raw, w, x, y, black, inv, outR, outG, outB);
+#else
+    demosaicQuadRow8Scalar(raw, w, x, y, black, inv, outR, outG, outB);
+#endif
 }
 
 // Keep Y at the centre, spatially denoise only Cb/Cr with joint-luma weights.

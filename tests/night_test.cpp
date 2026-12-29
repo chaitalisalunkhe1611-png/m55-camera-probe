@@ -1230,6 +1230,303 @@ int main() {
         assert(jniSpread < coreSpread * 0.6);
     }
 
+    // ------------------------------------------------------------------
+    // Pass-6: plane row-8 demosaic (docs/research-pass-6.md §2.1). The
+    // row-8 dispatch (NEON on ARM, SSE2 twin on this host) and the scalar
+    // plane fallback must be bit-identical to the shipped per-quad
+    // demosaicQuad on interior quads — hence PSNR drift 0.00 dB vs the
+    // pass-5 baseline on every scene — and measurably faster.
+    // ------------------------------------------------------------------
+    {
+        // Parity on a fully random frame (worst case for the HA branches).
+        {
+            constexpr int fw = 256, fh = 192;
+            std::vector<uint16_t> frame(size_t(fw) * fh);
+            std::mt19937 rng(61);
+            std::uniform_int_distribution<int> nd(64, 1023);
+            for (auto& v : frame) v = uint16_t(nd(rng));
+            double maxScalar = 0, maxDispatch = 0;
+            for (int y = 4; y < fh - 6; y += 2) {
+                for (int x = 4; x + 16 <= fw; x += 16) {
+                    if (!m55::quadRow8InBounds(fw, fh, x, y)) continue;
+                    float sr[8], sg[8], sb[8], dr[8], dg[8], db[8];
+                    m55::demosaicQuadRow8Scalar(frame.data(), fw, x, y, 64, 1.f / 959.f, sr, sg, sb);
+                    m55::demosaicQuadRow8(frame.data(), fw, x, y, 64, 1.f / 959.f, dr, dg, db);
+                    for (int i = 0; i < 8; ++i) {
+                        float r, g, b;
+                        m55::demosaicQuad(frame.data(), fw, fh, x + 2 * i, y, 64, 1.f / 959.f, r, g, b);
+                        maxScalar = std::max(maxScalar,
+                            double(std::max(std::abs(r - sr[i]),
+                                            std::max(std::abs(g - sg[i]), std::abs(b - sb[i])))));
+                        maxDispatch = std::max(maxDispatch,
+                            double(std::max(std::abs(r - dr[i]),
+                                            std::max(std::abs(g - dg[i]), std::abs(b - db[i])))));
+                    }
+                }
+            }
+            std::printf("Pass6 row8 parity vs per-quad scalar: scalar-plane maxdiff %.3g, dispatch maxdiff %.3g\n",
+                        maxScalar, maxDispatch);
+            assert(maxScalar < 1e-6 && maxDispatch < 1e-6);
+        }
+        // PSNR drift vs the pass-5 scalar on the same interior quads, all
+        // four pass-5 scenes (bit-identical output => drift must be 0).
+        {
+            auto psnrOf = [](const std::vector<double>& a, const std::vector<double>& b) {
+                double mse = 0;
+                for (size_t i = 0; i < a.size(); ++i) mse += (a[i] - b[i]) * (a[i] - b[i]);
+                mse /= std::max<size_t>(1, a.size());
+                return mse > 0 ? 10.0 * std::log10(1.0 / mse) : 99.0;
+            };
+            const char* names[4] = {"slanted edge", "fine texture", "saturated edge", "smooth colour"};
+            for (int scene = 0; scene < 4; ++scene) {
+                constexpr int fw = 64, fh = 64;
+                std::vector<double> gtR(size_t(fw) * fh), gtG(size_t(fw) * fh), gtB(size_t(fw) * fh);
+                for (int y = 0; y < fh; ++y) for (int x = 0; x < fw; ++x) {
+                    double r = 0.5, g = 0.5, b = 0.5;
+                    if (scene == 0) {
+                        const double t = (x + 0.35 * y - 32.0) / 3.0;
+                        r = g = b = 0.5 + 0.32 * std::tanh(t);
+                    } else if (scene == 1) {
+                        r = 0.5 + 0.20 * std::sin(1.35 * x) * std::cos(1.35 * y);
+                        g = 0.5 + 0.20 * std::sin(1.35 * x + 0.6) * std::cos(1.35 * y);
+                        b = 0.5 + 0.20 * std::sin(1.35 * x) * std::cos(1.35 * y + 0.6);
+                    } else if (scene == 2) {
+                        const double t = std::tanh((x - 32.0) / 2.5);
+                        r = 0.62 - 0.28 * t; g = 0.30 + 0.16 * t; b = 0.28 + 0.34 * t;
+                    } else {
+                        r = 0.5 + 0.25 * std::sin(0.11 * x + 0.07 * y);
+                        g = 0.45 + 0.22 * std::cos(0.09 * x - 0.05 * y);
+                        b = 0.5 + 0.25 * std::sin(0.06 * x + 0.13 * y);
+                    }
+                    gtR[size_t(y) * fw + x] = r; gtG[size_t(y) * fw + x] = g; gtB[size_t(y) * fw + x] = b;
+                }
+                std::vector<uint16_t> raw(size_t(fw) * fh);
+                for (int y = 0; y < fh; ++y) for (int x = 0; x < fw; ++x) {
+                    const int channel = (y % 2) * 2 + x % 2;
+                    const double v = channel == 2 ? gtR[size_t(y) * fw + x]
+                                 : channel == 1 ? gtB[size_t(y) * fw + x] : gtG[size_t(y) * fw + x];
+                    raw[size_t(y) * fw + x] = uint16_t(std::clamp(int(v * 959.0 + 64.0 + 0.5), 0, 1023));
+                }
+                std::vector<double> uR, uG, uB, sR, sG, sB, dR, dG, dB;
+                for (int y = 4; y < fh - 6; y += 2) {
+                    for (int x = 4; x + 16 <= fw; x += 2) {
+                        if (!m55::quadRow8InBounds(fw, fh, x, y)) continue;
+                        if ((x - 4) % 16 != 0) continue; // disjoint chunks, as in the renderers
+                        float dr[8], dg[8], db[8];
+                        m55::demosaicQuadRow8(raw.data(), fw, x, y, 64, 1.f / 959.f, dr, dg, db);
+                        for (int i = 0; i < 8; ++i) {
+                            const int qx = x + 2 * i;
+                            uR.push_back(0.25 * (gtR[size_t(y) * fw + qx] + gtR[size_t(y) * fw + qx + 1] +
+                                                 gtR[size_t(y + 1) * fw + qx] + gtR[size_t(y + 1) * fw + qx + 1]));
+                            uG.push_back(0.25 * (gtG[size_t(y) * fw + qx] + gtG[size_t(y) * fw + qx + 1] +
+                                                 gtG[size_t(y + 1) * fw + qx] + gtG[size_t(y + 1) * fw + qx + 1]));
+                            uB.push_back(0.25 * (gtB[size_t(y) * fw + qx] + gtB[size_t(y) * fw + qx + 1] +
+                                                 gtB[size_t(y + 1) * fw + qx] + gtB[size_t(y + 1) * fw + qx + 1]));
+                            float r, g, b;
+                            m55::demosaicQuad(raw.data(), fw, fh, qx, y, 64, 1.f / 959.f, r, g, b);
+                            sR.push_back(r); sG.push_back(g); sB.push_back(b);
+                            dR.push_back(dr[i]); dG.push_back(dg[i]); dB.push_back(db[i]);
+                        }
+                    }
+                }
+                const double scalarP = (psnrOf(sR, uR) + psnrOf(sG, uG) + psnrOf(sB, uB)) / 3.0;
+                const double rowP = (psnrOf(dR, uR) + psnrOf(dG, uG) + psnrOf(dB, uB)) / 3.0;
+                std::printf("Pass6 row8 PSNR [%s]: scalar %.2f dB row8 %.2f dB drift %.4f dB\n",
+                            names[scene], scalarP, rowP, std::abs(rowP - scalarP));
+                assert(std::abs(rowP - scalarP) <= 0.05);
+            }
+        }
+        // Timing: per-quad scalar loop (pass-5 bench frame) vs row-8
+        // dispatch loop with scalar borders, 1024x768, 20 reps.
+        {
+            constexpr int rw = 1024, rh = 768;
+            std::vector<uint16_t> frame(size_t(rw) * rh);
+            for (int y = 0; y < rh; ++y) for (int x = 0; x < rw; ++x)
+                frame[size_t(y) * rw + x] = uint16_t(300 + (x * 7 + y * 13) % 400);
+            double sink = 0;
+            auto benchScalar = [&] {
+                double acc = 0;
+                for (int rep = 0; rep < 20; ++rep)
+                for (int y = 0; y < rh - 2; y += 2) for (int x = 0; x < rw - 2; x += 2) {
+                    float r, g, b;
+                    m55::demosaicQuad(frame.data(), rw, rh, x, y, 64, 1.f / 959.f, r, g, b);
+                    acc += r + g + b;
+                }
+                sink += acc;
+                return acc;
+            };
+            auto benchRow = [&] {
+                const auto t0 = std::chrono::steady_clock::now();
+                double acc = 0;
+                for (int rep = 0; rep < 20; ++rep)
+                for (int y = 0; y < rh - 2; y += 2)
+                for (int x = 0; x < rw - 2; ) {
+                    if (x + 16 <= rw && m55::quadRow8InBounds(rw, rh, x, y)) {
+                        float rr[8], gg[8], bb[8];
+                        m55::demosaicQuadRow8(frame.data(), rw, x, y, 64, 1.f / 959.f, rr, gg, bb);
+                        for (int k = 0; k < 8; ++k) acc += rr[k] + gg[k] + bb[k];
+                        x += 16;
+                    } else {
+                        float r, g, b;
+                        m55::demosaicQuad(frame.data(), rw, rh, x, y, 64, 1.f / 959.f, r, g, b);
+                        acc += r + g + b;
+                        x += 2;
+                    }
+                }
+                const auto t1 = std::chrono::steady_clock::now();
+                sink += acc;
+                return std::chrono::duration<double, std::milli>(t1 - t0).count() / 20.0;
+            };
+            const auto ts0 = std::chrono::steady_clock::now();
+            benchScalar();
+            const auto ts1 = std::chrono::steady_clock::now();
+            const double scalarMs = std::chrono::duration<double, std::milli>(ts1 - ts0).count() / 20.0;
+            const double rowMs = benchRow();
+            std::printf("Pass6 demosaic host time 1024x768: per-quad scalar %.1f ms -> row8 %.1f ms (x%.2f)\n",
+                        scalarMs, rowMs, scalarMs / std::max(rowMs, 1e-9));
+            assert(std::isfinite(sink));
+#if !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
+            // Timing gate is meaningful only for the optimized build;
+            // sanitizer instrumentation compresses the ratio.
+            assert(rowMs < scalarMs * 0.6);
+#endif
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Pass-6: AEB global exposure-drift compensation
+    // (docs/research-pass-6.md §2.2). Both alternates' *true* exposures
+    // drift by the same factor while the reported nominal exposures are
+    // unchanged. The estimator must recover the gain so static regions
+    // fuse again (pass-5 behaviour fused nothing: MSE == reference),
+    // while coherent-motion ghosts stay rejected at <=0.10 DN.
+    // ------------------------------------------------------------------
+    {
+        struct DriftCase { double delta; float drift; };
+        const DriftCase cases[3] = {{0.015, 1.03f}, {0.03, 1.03f}, {0.03, 0.97f}};
+        for (const auto& c : cases) {
+            constexpr int fw = 256, fh = 192;
+            const float black = 64.f;
+            const int white = 1023;
+            const float exposure[3] = {0.25f, 1.f, 4.f};
+            float blacks[3][4]; int whites[3];
+            for (int f = 0; f < 3; ++f) {
+                for (int ch = 0; ch < 4; ++ch) blacks[f][ch] = black;
+                whites[f] = white;
+            }
+            float noise[3][8]{}; bool cal[3] = {false, false, false};
+            RenderParams params;
+            std::mt19937 rng(31);
+            std::normal_distribution<float> gauss(0.f, 3.f);
+            std::vector<uint16_t> f0(size_t(fw) * fh), f1v(size_t(fw) * fh), f2(size_t(fw) * fh);
+            std::vector<double> gt(size_t(fw) * fh);
+            for (int y = 0; y < fh; ++y) for (int x = 0; x < fw; ++x) {
+                // Broadband aperiodic background (fractal-like octaves).
+                // A pure sinusoid makes the coarse SAD search period-jump;
+                // a low-frequency-only field is invisible after 4x
+                // downsampling and SAD wanders on noise (both measured:
+                // mean |shift| 4-15 half-res px). Energy at every scale
+                // with incommensurate frequencies pins alignment at all
+                // pyramid levels with no exact repeat in the search range.
+                const double bg = 0.20 + 0.028 * std::sin(0.11 * x + 0.07 * y)
+                                       + 0.018 * std::sin(0.053 * x - 0.031 * y + 1.7)
+                                       + 0.014 * std::cos(0.23 * x + 0.31 * y + 0.4)
+                                       + 0.010 * std::sin(0.37 * x - 0.19 * y + 2.9)
+                                       + 0.006 * std::cos(0.53 * x + 0.71 * y + 1.2);
+            const bool inRef = x >= 48 && x < 80 && y >= 48 && y < 80;
+            const bool inLong = x >= 64 && x < 96 && y >= 48 && y < 80;
+            // Square level (0.20+delta) is a *radiance* level: each frame
+            // exposes it with its own exposure. The earlier draft wrote
+            // it at reference scale in the alternates, which made the
+            // alignment SAD lock to the square's edges instead of zero.
+            const double s1 = inRef ? 0.20 + c.delta : bg;
+            const double s2exp = inLong ? (0.20 + c.delta) : bg;
+
+                const size_t i = size_t(y) * fw + x;
+                gt[i] = s1 * 959.0;
+                f0[i] = uint16_t(std::clamp(int(black + bg * 959.f * exposure[0] * c.drift + gauss(rng)), 0, white));
+                f1v[i] = uint16_t(std::clamp(int(black + s1 * 959.f * exposure[1] + gauss(rng)), 0, white));
+                // The long frame's own square (s2exp) sits at the long
+                // frame's exposure, not at the reference scale: writing
+                // it at ref scale made tile alignment chase the square.
+                f2[i] = uint16_t(std::clamp(int(black + s2exp * 959.f * exposure[2] * c.drift + gauss(rng)), 0, white));
+            }
+            // Direct estimator check with zero shifts (this scene's tiles
+            // lock to zero shift in fuseBracket, as in the pass-5 block).
+            const Pyramid refPyr = buildPyramid(f1v.data(), fw, fh, int(black));
+            const int tilesX = (refPyr.w0 + kTileSizeHalf - 1) / kTileSizeHalf;
+            const int tilesY = (refPyr.h0 + kTileSizeHalf - 1) / kTileSizeHalf;
+            const std::vector<Shift2D> zeroShifts(size_t(tilesX) * tilesY);
+            const float gainShort = estimateResidualExposureGain(
+                f1v.data(), f0.data(), fw, fh, blacks[1], blacks[0], whites[1], whites[0],
+                exposure[0], zeroShifts, tilesX, tilesY);
+            const float gainLong = estimateResidualExposureGain(
+                f1v.data(), f2.data(), fw, fh, blacks[1], blacks[2], whites[1], whites[2],
+                exposure[2], zeroShifts, tilesX, tilesY);
+            std::printf("Pass6 drift estimator (true %.2f): short %.3f long %.3f\n",
+                        double(c.drift), double(gainShort), double(gainLong));
+            assert(std::abs(gainLong - c.drift) <= 0.01f);
+            assert(std::abs(gainShort - c.drift) <= 0.015f);
+
+            std::vector<uint16_t> fused(size_t(fw) * fh);
+            std::vector<uint8_t> outR(size_t(fw / 2) * (fh / 2) * 4);
+            const uint16_t* frames[3] = {f0.data(), f1v.data(), f2.data()};
+            assert(fuseBracket(frames, fw, fh, blacks, whites, exposure, noise, cal,
+                               6.f, params, false, fused.data(), outR.data()));
+            double ghostErr = 0; int n = 0;
+            for (int y = 52; y < 76; ++y) for (int x = 50; x < 62; ++x) {
+                ghostErr += std::abs(double(fused[size_t(y) * fw + x]) - double(f1v[size_t(y) * fw + x]));
+                ++n;
+            }
+            ghostErr /= n;
+            double fusedMse = 0, refMse = 0; int m = 0;
+            for (int y = 120; y < 160; ++y) for (int x = 120; x < 200; ++x) {
+                const size_t i = size_t(y) * fw + x;
+                fusedMse += std::pow(double(fused[i]) - black - gt[i], 2);
+                refMse += std::pow(double(f1v[i]) - black - gt[i], 2);
+                ++m;
+            }
+            fusedMse /= m; refMse /= m;
+            std::printf("Pass6 AEB drift %.2f delta %.0f DN: static MSE ref %.1f -> fused %.1f; ghost residual %.2f DN\n",
+                        double(c.drift), c.delta * 959.0, refMse, fusedMse, ghostErr);
+            // Drifted alternates must fuse again (pass-5 fused nothing:
+            // MSE == reference). Residual estimator error leaves fused MSE
+            // near the reference level; the discriminating gate is the
+            // ghost bound below plus the estimator accuracy asserted above.
+            assert(fusedMse < refMse * 0.75);
+            assert(ghostErr <= 0.10);          // coherent motion still rejected
+        }
+        // No-drift control: estimator must stay at ~1.0 and fuseBracket
+        // must behave as in pass 5 (guard against a wandering gain).
+        {
+            constexpr int fw = 256, fh = 192;
+            const float black = 64.f;
+            float blacks[3][4]; int whites[3];
+            for (int f = 0; f < 3; ++f) {
+                for (int ch = 0; ch < 4; ++ch) blacks[f][ch] = black;
+                whites[f] = 1023;
+            }
+            std::mt19937 rng(33);
+            std::normal_distribution<float> gauss(0.f, 3.f);
+            std::vector<uint16_t> f1v(size_t(fw) * fh), f2(size_t(fw) * fh);
+            for (int y = 0; y < fh; ++y) for (int x = 0; x < fw; ++x) {
+                const double bg = 0.20 + 0.025 * std::sin(0.21 * x) * std::cos(0.19 * y);
+                const size_t i = size_t(y) * fw + x;
+                f1v[i] = uint16_t(std::clamp(int(black + bg * 959.f + gauss(rng)), 0, 1023));
+                f2[i] = uint16_t(std::clamp(int(black + bg * 959.f * 4.f + gauss(rng)), 0, 1023));
+            }
+            const Pyramid refPyr = buildPyramid(f1v.data(), fw, fh, int(black));
+            const int tilesX = (refPyr.w0 + kTileSizeHalf - 1) / kTileSizeHalf;
+            const int tilesY = (refPyr.h0 + kTileSizeHalf - 1) / kTileSizeHalf;
+            const std::vector<Shift2D> zeroShifts(size_t(tilesX) * tilesY);
+            const float gainLong = estimateResidualExposureGain(
+                f1v.data(), f2.data(), fw, fh, blacks[1], blacks[2], whites[1], whites[2],
+                4.f, zeroShifts, tilesX, tilesY);
+            std::printf("Pass6 drift estimator control (true 1.00): long %.3f\n", double(gainLong));
+            assert(std::abs(gainLong - 1.f) <= 0.01f);
+        }
+    }
+
     std::puts("Night boundary, calibrated merge, sub-pixel alignment, PSNR/SSIM,");
     std::puts("chroma variance, zippering, neutral balance and AEB fusion tests passed");
 }

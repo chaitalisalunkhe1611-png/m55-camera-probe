@@ -17,6 +17,7 @@ import android.hardware.camera2.CameraDevice
 import android.hardware.camera2.CameraMetadata
 import android.hardware.camera2.CaptureFailure
 import android.hardware.camera2.CaptureRequest
+import android.hardware.camera2.CaptureResult
 import android.hardware.camera2.TotalCaptureResult
 import android.hardware.camera2.params.SessionConfiguration
 import android.media.Image
@@ -1405,8 +1406,9 @@ class CameraController(private val appContext: Context) {
             b.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_OFF)
             b.set(CaptureRequest.LENS_FOCUS_DISTANCE, distance)
             bracketSeq = seq
-            bracketRequest = b.build()
-            sess.setRepeatingRequest(bracketRequest, previewCallback, handler)
+            val built = b.build()
+            bracketRequest = built
+            sess.setRepeatingRequest(built, previewCallback, handler)
         } catch (failure: Throwable) {
             Log.e(DeviceProfile.LOG_TAG, "Bracket preview request failed", failure)
             bracketMachine?.onCameraLost()?.let { handleBracketAction(it) }
@@ -1430,7 +1432,8 @@ class CameraController(private val appContext: Context) {
             req.apply(b, state, saved, still = true, burst = req.base(saved))
             b.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_OFF)
             b.set(CaptureRequest.LENS_FOCUS_DISTANCE, session.steps[step])
-            bracketStillRequest = b.build()
+            val builtStill = b.build()
+            bracketStillRequest = builtStill
             val callback = object : CameraCaptureSession.CaptureCallback() {
                 override fun onCaptureCompleted(
                     session: CameraCaptureSession, request: CaptureRequest, result: TotalCaptureResult,
@@ -1455,7 +1458,7 @@ class CameraController(private val appContext: Context) {
                     checkBracketStillComplete()
                 }
             }
-            sess.capture(bracketStillRequest, callback, handler)
+            sess.capture(builtStill, callback, handler)
         } catch (failure: Throwable) {
             Log.e(DeviceProfile.LOG_TAG, "Bracket still failed to submit", failure)
             pend.failed = true

@@ -549,16 +549,14 @@ void renderPreviewLocalToneMap(
             for (int py = yStart; py < yEnd; ++py) {
 
                 const size_t rowOff = static_cast<size_t>(py) * pw;
-                for (int px = 0; px < pw; ++px) {
+                auto emitQuad = [&](int px, float r, float g, float b) {
                     const int x = px * 2;
-                    float r, g, b;
-                    m55::demosaicQuad(mergedRaw, width, height, x, py*2, blackLevel, invRange, r, g, b);
                     m55::applyQuadShading(shading, x, py*2, r, g, b);
                     r*=rGain; g*=gGain; b*=bGain;
                     m55::highlightChromaRollOff(r, g, b,
                                  clipStrengthsAt(mergedRaw, clipPlane, width, height, x, py * 2,
                                                  blackLevel, whiteLevel));
-                m55::applyColor(ccm, r, g, b);
+                    m55::applyColor(ccm, r, g, b);
 
                     float lum = 0.2126f * r + 0.7152f * g + 0.0722f * b;
 
@@ -577,6 +575,24 @@ void renderPreviewLocalToneMap(
                     eShort0[rowOff + px] = sVal;
                     eLong0[rowOff + px] = lVal;
                     wShort0[rowOff + px] = ws / (ws + wl);
+                };
+                // Pass-6 plane row demosaic for interior 8-quad chunks
+                // (docs/research-pass-6.md §2.1); borders/tails keep the
+                // shipped per-quad scalar path.
+                for (int px = 0; px < pw; ) {
+                    const int x = px * 2;
+                    if (px + 8 <= pw && m55::quadRow8InBounds(width, height, x, py * 2)) {
+                        float rr[8], gg[8], bb[8];
+                        m55::demosaicQuadRow8(mergedRaw, width, x, py * 2,
+                                              blackLevel, invRange, rr, gg, bb);
+                        for (int k = 0; k < 8; ++k) emitQuad(px + k, rr[k], gg[k], bb[k]);
+                        px += 8;
+                    } else {
+                        float r, g, b;
+                        m55::demosaicQuad(mergedRaw, width, height, x, py*2, blackLevel, invRange, r, g, b);
+                        emitQuad(px, r, g, b);
+                        ++px;
+                    }
                 }
             }
         };
@@ -664,10 +680,8 @@ void renderPreviewLocalToneMap(
 
             const float* fRow = fused.data() + static_cast<size_t>(py) * pw;
             uint8_t* dst = outRgba + static_cast<size_t>(py) * pw * 4;
-            for (int px = 0; px < pw; ++px) {
+            auto emitQuad = [&](int px, float r, float g, float b) {
                 const int x = px * 2;
-                float r, g, b;
-                m55::demosaicQuad(mergedRaw, width, height, x, py*2, blackLevel, invRange, r, g, b);
                 m55::applyQuadShading(shading, x, py*2, r, g, b);
                 r*=rGain; g*=gGain; b*=bGain;
                 m55::highlightChromaRollOff(r, g, b,
@@ -691,6 +705,21 @@ void renderPreviewLocalToneMap(
                 dst[px * 4 + 1] = static_cast<uint8_t>(std::clamp(gOut * 255.0f + 0.5f, 0.0f, 255.0f));
                 dst[px * 4 + 2] = static_cast<uint8_t>(std::clamp(bOut * 255.0f + 0.5f, 0.0f, 255.0f));
                 dst[px * 4 + 3] = 255;
+            };
+            for (int px = 0; px < pw; ) {
+                const int x = px * 2;
+                if (px + 8 <= pw && m55::quadRow8InBounds(width, height, x, py * 2)) {
+                    float rr[8], gg[8], bb[8];
+                    m55::demosaicQuadRow8(mergedRaw, width, x, py * 2,
+                                          blackLevel, invRange, rr, gg, bb);
+                    for (int k = 0; k < 8; ++k) emitQuad(px + k, rr[k], gg[k], bb[k]);
+                    px += 8;
+                } else {
+                    float r, g, b;
+                    m55::demosaicQuad(mergedRaw, width, height, x, py*2, blackLevel, invRange, r, g, b);
+                    emitQuad(px, r, g, b);
+                    ++px;
+                }
             }
         }
     };
@@ -730,10 +759,8 @@ void renderPreviewGlobalFilmic(
         for (int py = yStart; py < yEnd; ++py) {
 
             uint8_t* dst = outRgba + static_cast<size_t>(py) * pw * 4;
-            for (int px = 0; px < pw; ++px) {
+            auto emitQuad = [&](int px, float r, float g, float b) {
                 int x = px * 2;
-                float r, g, b;
-                m55::demosaicQuad(mergedRaw, width, height, x, py*2, blackLevel, invRange, r, g, b);
                 m55::applyQuadShading(shading, x, py*2, r, g, b);
                 r*=rGain; g*=gGain; b*=bGain;
                 m55::highlightChromaRollOff(r, g, b,
@@ -749,6 +776,21 @@ void renderPreviewGlobalFilmic(
                 dst[px * 4 + 1] = gammaLut[gi];
                 dst[px * 4 + 2] = gammaLut[bi];
                 dst[px * 4 + 3] = 255;
+            };
+            for (int px = 0; px < pw; ) {
+                const int x = px * 2;
+                if (px + 8 <= pw && m55::quadRow8InBounds(width, height, x, py * 2)) {
+                    float rr[8], gg[8], bb[8];
+                    m55::demosaicQuadRow8(mergedRaw, width, x, py * 2,
+                                          blackLevel, invRange, rr, gg, bb);
+                    for (int k = 0; k < 8; ++k) emitQuad(px + k, rr[k], gg[k], bb[k]);
+                    px += 8;
+                } else {
+                    float r, g, b;
+                    m55::demosaicQuad(mergedRaw, width, height, x, py*2, blackLevel, invRange, r, g, b);
+                    emitQuad(px, r, g, b);
+                    ++px;
+                }
             }
         }
     };
@@ -849,6 +891,118 @@ void parseNoiseProfiles(JNIEnv* env, jfloatArray noiseProfiles, int numFrames,
     }
 }
 
+// ---------------------------------------------------------------------------
+// Pass-6 global exposure-drift compensation (docs/research-pass-6.md §2.2).
+// Handheld brackets routinely carry 1-3% AE/shutter jitter between the
+// reported ns*ISO exposure unit and the exposure the HAL applied. The
+// pass-5 coherent gate cannot tell that from coherent motion: a +3%
+// residual gain is a same-sign difference in every 8x8 sub-block, so z
+// saturates and the alternate is rejected everywhere (pass 5 measured the
+// 3%-drift scene fused-vs-ref 4.7 -> 0.0 DN — i.e. no fusion at all).
+//
+// Estimate the residual gain g with vAltNominal ~= g * vRef on aligned,
+// clean-midtone samples only (own-frame fractions uRef in [0.08, 0.70],
+// uAlt in [0.02, 0.88], so clipped samples never enter in either frame):
+// stage 1 is the median ratio (motion-proof while moving content covers
+// <50% of valid samples), stage 2 is the inlier ratio-of-sums
+// sum(vAlt)/sum(vRef) over |r-median| <= clamp(4*MAD, 0.03, 0.15), whose
+// sums cancel zero-mean noise in both frames. Returns 1.0 (no
+// correction, pass-5 behaviour) when there are <1000 valid samples, the
+// inlier fraction is <25%, or the estimate is not finite; accepted gains
+// are clamped to [0.85, 1.15] vs the nominal EV step. The caller applies
+// g only inside fuseBracket (deghost gates + fusion sum); input frames
+// and saved DNGs are never modified.
+// ---------------------------------------------------------------------------
+float estimateResidualExposureGain(
+    const uint16_t* refFrame,
+    const uint16_t* altFrame,
+    int w,
+    int h,
+    const float refBlack[4],
+    const float altBlack[4],
+    int refWhite,
+    int altWhite,
+    float nominalScale,
+    const std::vector<Shift2D>& shifts,
+    int tilesX,
+    int tilesY
+) {
+    if (!refFrame || !altFrame || w <= 0 || h <= 0 ||
+        !(nominalScale > 0.f) || tilesX <= 0 || tilesY <= 0 ||
+        shifts.size() != static_cast<size_t>(tilesX) * tilesY) {
+        return 1.f;
+    }
+    struct Taps { int ox = 0, oy = 0; float fx = 0.f, fy = 0.f; };
+    std::vector<Taps> taps(shifts.size());
+    for (size_t i = 0; i < shifts.size(); ++i) {
+        m55::subpixelTaps(shifts[i].dx * 2.f, taps[i].ox, taps[i].fx);
+        m55::subpixelTaps(shifts[i].dy * 2.f, taps[i].oy, taps[i].fy);
+    }
+    constexpr int kStride = 4;
+    constexpr int kFullTile = kTileSizeHalf * 2;
+    auto sampleValid = [&](int x, int y, float& vRef, float& vAltNom) {
+        const int tx = std::min(x / kFullTile, tilesX - 1);
+        const int ty = std::min(y / kFullTile, tilesY - 1);
+        const Taps& t = taps[static_cast<size_t>(ty) * tilesX + tx];
+        if (x + t.ox < 0 || y + t.oy < 0 || x + t.ox + 2 >= w || y + t.oy + 2 >= h)
+            return false;
+        const int channel = (y % 2) * 2 + x % 2;
+        const float refRange = float(refWhite) - refBlack[channel];
+        const float altRange = float(altWhite) - altBlack[channel];
+        if (!(refRange > 0.f) || !(altRange > 0.f)) return false;
+        float varFactor;
+        const float altRaw = m55::sampleSubpixel(
+            altFrame, w, x, y, t.ox, t.oy, t.fx, t.fy, varFactor);
+        vRef = float(refFrame[static_cast<size_t>(y) * w + x]) - refBlack[channel];
+        const float altSignal = altRaw - altBlack[channel];
+        vAltNom = altSignal / nominalScale;
+        const float uRef = vRef / refRange;
+        const float uAlt = altSignal / altRange;
+        return std::isfinite(vRef) && std::isfinite(vAltNom) &&
+               uRef >= 0.08f && uRef <= 0.70f && uAlt >= 0.02f && uAlt <= 0.88f &&
+               vRef > 0.f && vAltNom > 0.f;
+    };
+
+    std::vector<float> ratios;
+    ratios.reserve(static_cast<size_t>((w + kStride - 1) / kStride) *
+                   ((h + kStride - 1) / kStride));
+    for (int y = 0; y < h; y += kStride) {
+        for (int x = 0; x < w; x += kStride) {
+            float vRef, vAltNom;
+            if (sampleValid(x, y, vRef, vAltNom)) ratios.push_back(vAltNom / vRef);
+        }
+    }
+    if (ratios.size() < 1000) return 1.f;
+    const size_t mid = ratios.size() / 2;
+    std::nth_element(ratios.begin(), ratios.begin() + mid, ratios.end());
+    const float median = ratios[mid];
+    if (!std::isfinite(median) || !(median > 0.f)) return 1.f;
+    for (float& r : ratios) r = std::abs(r - median);
+    std::nth_element(ratios.begin(), ratios.begin() + mid, ratios.end());
+    const float mad = ratios[mid];
+    if (!std::isfinite(mad)) return 1.f;
+    const float band = std::clamp(4.f * mad, 0.03f, 0.15f);
+
+    double sumRef = 0.0, sumAlt = 0.0;
+    long valid = 0, inliers = 0;
+    for (int y = 0; y < h; y += kStride) {
+        for (int x = 0; x < w; x += kStride) {
+            float vRef, vAltNom;
+            if (!sampleValid(x, y, vRef, vAltNom)) continue;
+            ++valid;
+            if (std::abs(vAltNom / vRef - median) <= band) {
+                ++inliers;
+                sumRef += vRef;
+                sumAlt += vAltNom;
+            }
+        }
+    }
+    if (valid < 1000 || inliers * 4 < valid || !(sumRef > 0.0)) return 1.f;
+    const float gain = float(sumAlt / sumRef);
+    if (!std::isfinite(gain)) return 1.f;
+    return std::clamp(gain, 0.85f, 1.15f);
+}
+
 // Real AEB bracket fusion: three RAW brackets (index 1 = reference) with known
 // exposure units. Exposure-normalize into the reference's black/white space,
 // align alternates to the reference with the sub-pixel tile aligner, deghost
@@ -908,6 +1062,21 @@ bool fuseBracket(
         }
         Pyramid altPyr = buildPyramid(norm.data(), w, h, refBlack);
         alignFrameTiles(refPyr, altPyr, tilesX, tilesY, shifts[f == 0 ? 0 : 1]);
+    }
+
+    // Pass-6 drift compensation: estimate each alternate's residual gain
+    // vs its nominal exposure scale on the aligned frames, before any
+    // deghost comparison runs (docs/research-pass-6.md §2.2). Alignment
+    // above intentionally keeps the nominal scale. correctedScale is
+    // used only inside the fusion worker below (block gate, per-sample
+    // gate, weights and fused value); frames and DNGs are untouched.
+    float correctedScale[3]{scale[0], scale[1], scale[2]};
+    for (int f : {0, 2}) {
+        const float gain = estimateResidualExposureGain(
+            frames[kRef], frames[f], w, h, blacks[kRef], blacks[f],
+            whites[kRef], whites[f], scale[f], shifts[f == 0 ? 0 : 1],
+            tilesX, tilesY);
+        correctedScale[f] = scale[f] * gain;
     }
 
     const float fallbackVar = std::max(25.f, noiseSigma * noiseSigma);
@@ -970,15 +1139,15 @@ bool fuseBracket(
                                 const float altBlackCh = blacks[f][channel];
                                 const float altRange = float(whites[f]) - altBlackCh;
                                 float varAlt = calibrated[f]
-                                    ? m55::noiseVariance(altRaw, altBlackCh, altRange, noise[f] + channel * 2) / (scale[f] * scale[f])
-                                    : fallbackVar / (scale[f] * scale[f]);
+                                    ? m55::noiseVariance(altRaw, altBlackCh, altRange, noise[f] + channel * 2) / (correctedScale[f] * correctedScale[f])
+                                    : fallbackVar / (correctedScale[f] * correctedScale[f]);
                                 float varRef = calibrated[kRef]
                                     ? m55::noiseVariance(refRaw, refBlackCh, refRange, noise[kRef] + channel * 2)
                                     : fallbackVar;
                                 varAlt = std::max(varAlt * varFactor, eps);
                                 varRef = std::max(varRef, eps);
                                 const float vRef = refRaw - refBlackCh;
-                                const float vAlt = (altRaw - altBlackCh) / scale[f];
+                                const float vAlt = (altRaw - altBlackCh) / correctedScale[f];
                                 const int bx = (x - x0) / kSub, by = (y - y0) / kSub;
                                 subDiff[by][bx] += vAlt - vRef;
                                 subVar[by][bx] += varRef + varAlt;
@@ -1037,7 +1206,7 @@ bool fuseBracket(
                                 frames[f], w, x, y, ox[f], oy[f], fx[f], fy[f], varFactor);
                             const float altBlackCh = blacks[f][channel];
                             const float altRange = float(whites[f]) - altBlackCh;
-                            const float vAlt = (altRaw - altBlackCh) / scale[f];
+                            const float vAlt = (altRaw - altBlackCh) / correctedScale[f];
                             {
                                 const uint16_t* base = frames[f] + static_cast<size_t>(y + oy[f]) * w + (x + ox[f]);
                                 float sAlt = 0.f;
@@ -1048,8 +1217,8 @@ bool fuseBracket(
                                 sMin = std::min(sMin, sAlt);
                             }
                             float varAlt = calibrated[f]
-                                ? m55::noiseVariance(altRaw, altBlackCh, altRange, noise[f] + channel * 2) / (scale[f] * scale[f])
-                                : fallbackVar / (scale[f] * scale[f]);
+                                ? m55::noiseVariance(altRaw, altBlackCh, altRange, noise[f] + channel * 2) / (correctedScale[f] * correctedScale[f])
+                                : fallbackVar / (correctedScale[f] * correctedScale[f]);
                             varAlt = std::max(varAlt * varFactor, eps);
                             // Noise-aware Tukey deghost gate against the reference.
                             const float d = (vAlt - vRef) / (4.685f * std::sqrt(varAlt + varRef));

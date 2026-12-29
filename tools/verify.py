@@ -40,7 +40,7 @@ def check_jni():
     root = Path('night-processor/src/main')
     expected, actual = {}, {}
     jni_type = {'Int': 'jint', 'Long': 'jlong', 'Float': 'jfloat', 'Boolean': 'jboolean', 'Unit': 'void',
-                'ByteBuffer': 'jobject', 'Bitmap': 'jobject', 'FloatArray': 'jfloatArray'}
+                'ByteBuffer': 'jobject', 'Bitmap': 'jobject', 'FloatArray': 'jfloatArray', 'IntArray': 'jintArray'}
     for path in root.rglob('*.kt'):
         source = path.read_text()
         if 'external fun' not in source:

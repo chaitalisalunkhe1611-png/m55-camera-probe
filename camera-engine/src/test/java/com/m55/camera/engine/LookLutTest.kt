@@ -185,10 +185,14 @@ class CubeLutParserTest {
             validCube(identityRows, extra = "DOMAIN_MIN 0.2 0.2 0.2\nDOMAIN_MAX 0.8 0.8 0.8\n"),
         )
         assertTrue(lut.isUnitDomain)
-        // Unit input 0.2 maps to source-normalized (0.2-0.2)/0.6 = 0 -> identity 0.
-        val low = lut.sample(0.2f, 0.2f, 0.2f)
+        // Resampled onto the unit grid: node 0 samples the source at its
+        // DOMAIN_MIN corner (identity 0), node 1 at DOMAIN_MAX (identity 1),
+        // and the centre node lands at source-normalized 0.5 (identity 0.5).
+        val low = lut.sample(0f, 0f, 0f)
         assertEquals(0.0, low[0].toDouble(), 1e-5)
-        val high = lut.sample(0.8f, 0.8f, 0.8f)
+        val mid = lut.sample(0.5f, 0.5f, 0.5f)
+        assertEquals(0.5, mid[0].toDouble(), 1e-5)
+        val high = lut.sample(1f, 1f, 1f)
         assertEquals(1.0, high[0].toDouble(), 1e-5)
     }
 }

@@ -56,27 +56,28 @@ class SpoolStore(private val root: File) {
                 while (src.hasRemaining()) channel.write(src)
             } else if (pixelStride == 2) {
                 for (row in 0 until height) {
-                    src.position(row * rowStride)
+                    // Limit first: position must never exceed the current limit.
                     src.limit(row * rowStride + width * 2)
+                    src.position(row * rowStride)
                     while (src.hasRemaining()) channel.write(src)
                 }
             } else {
                 val chunk = ByteBuffer.allocate(8192).order(ByteOrder.nativeOrder())
                 val shorts = chunk.asShortBuffer()
+                shorts.clear()
                 for (row in 0 until height) {
-                    shorts.clear()
                     for (x in 0 until width) {
                         shorts.put(src.getShort(row * rowStride + x * pixelStride))
                         if (!shorts.hasRemaining()) {
-                            chunk.flip()
+                            chunk.position(0)
+                            chunk.limit(shorts.capacity() * 2)
                             while (chunk.hasRemaining()) channel.write(chunk)
                             shorts.clear()
                         }
                     }
-                    chunk.limit(shorts.position() * 2)
-                    chunk.position(0)
                 }
-                chunk.flip()
+                chunk.position(0)
+                chunk.limit(shorts.position() * 2)
                 while (chunk.hasRemaining()) channel.write(chunk)
             }
             channel.force(true)

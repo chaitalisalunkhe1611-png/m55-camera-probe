@@ -88,7 +88,7 @@ class AndroidHapticEngine(
         if (supported.isEmpty() || !supported[0]) return@runCatching null
         val durations = v.getPrimitiveDurations(VibrationEffect.Composition.PRIMITIVE_CLICK)
         val duration = durations.firstOrNull()?.coerceIn(1, 500) ?: 30
-        val effect = VibrationEffect.Composition()
+        val effect = VibrationEffect.startComposition()
             .addPrimitive(VibrationEffect.Composition.PRIMITIVE_CLICK, 1f, duration)
             .compose()
         lastTier = ShutterTier.COMPOSITION

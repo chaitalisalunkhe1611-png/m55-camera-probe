@@ -27,14 +27,15 @@ class TouchMappingTest {
     }
 
     @Test fun rear90Corners() {
+        // Visible field is (0, 6, 4080, 3066) after the 4:3 centre crop.
         // Top-left of the view (0,0) -> sensor point (0, 1): box clamps to left/bottom edges.
         val tl = TouchMapping.mapViewToSensor(0f, 0f, 90, false, rearActive, 1440, 1080, 1f)
         assertEquals(0, tl.left)
-        assertEquals(3072, tl.bottom)
+        assertEquals(3066, tl.bottom)
         // Bottom-right view (1,1) -> sensor point (1, 0): right/top edges.
         val br = TouchMapping.mapViewToSensor(1f, 1f, 90, false, rearActive, 1440, 1080, 1f)
         assertEquals(4080, br.right)
-        assertEquals(0, br.top)
+        assertEquals(6, br.top)
     }
 
     @Test fun allOrientationsRotateConsistently() {
@@ -59,11 +60,13 @@ class TouchMappingTest {
     }
 
     @Test fun zoomCropsVisibleFieldToCentre() {
+        // 4080x3072 (1.328) centre-cropped to 1440x1080 (1.333): height 3060, top 6.
+        // Zoom 2: 2040x1530 centred in that field.
         val visible = TouchMapping.visibleRect(rearActive, 1440, 1080, 2f)
-        assertEquals(IntRect(1020, 768, 3060, 2304), visible)
+        assertEquals(IntRect(1020, 771, 3060, 2301), visible)
         val visible4 = TouchMapping.visibleRect(rearActive, 1440, 1080, 4f)
         assertEquals(1020, visible4.width)
-        assertEquals(768, visible4.height)
+        assertEquals(765, visible4.height)
     }
 
     @Test fun sixteenNinePreviewCentreCropsHeight() {

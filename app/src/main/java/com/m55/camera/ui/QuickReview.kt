@@ -8,7 +8,7 @@ import android.graphics.BitmapShader
 import android.graphics.ImageDecoder
 import android.graphics.Paint
 import android.graphics.RuntimeShader
-import android.graphics.TileMode
+import android.graphics.Shader.TileMode
 import android.net.Uri
 import android.provider.MediaStore
 import android.provider.MediaStore.MediaColumns
@@ -63,7 +63,7 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.exifinterface.media.ExifInterface
+import android.media.ExifInterface
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.m55.camera.CameraViewModel
 import com.m55.camera.engine.BeforeCache

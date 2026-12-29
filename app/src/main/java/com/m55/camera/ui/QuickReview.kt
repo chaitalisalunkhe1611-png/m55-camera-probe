@@ -200,10 +200,8 @@ private fun decodeDownscaled(source: ImageDecoder.Source, maxPx: Int): Bitmap? =
         val scale = maxPx.toFloat() / maxOf(s.width, s.height)
         if (scale < 1f) {
             decoder.setTargetSize(
-                android.util.Size(
-                    (s.width * scale).roundToInt().coerceAtLeast(1),
-                    (s.height * scale).roundToInt().coerceAtLeast(1),
-                ),
+                (s.width * scale).roundToInt().coerceAtLeast(1),
+                (s.height * scale).roundToInt().coerceAtLeast(1),
             )
         }
     }

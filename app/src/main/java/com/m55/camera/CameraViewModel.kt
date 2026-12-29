@@ -167,6 +167,20 @@ class CameraViewModel(private val appContext: Context, private val haptics: Hapt
     fun loupeFocusMoved() = controller.loupeFocusMoved()
     fun loupePanned(viewDx: Float, viewDy: Float) = controller.loupePanned(viewDx, viewDy)
 
+    val sharpestJobs = controller.sharpestJobs
+
+    // Pass 8 passthroughs.
+    fun setLongExposurePreset(seconds: Int) = controller.setLongExposurePreset(seconds)
+    fun setLongExposureTrails(trails: Boolean) = controller.setLongExposureTrails(trails)
+    fun setLongExposureDng(save: Boolean) = controller.setLongExposureDng(save)
+    fun stopLongExposure() = controller.stopLongExposure()
+    fun cycleBracketFrameCount() {
+        val cur = engineState.value.focusBracket.frameCount
+        controller.setBracketFrameCount(if (cur >= 10) 3 else cur + 1)
+    }
+    fun enqueueFocusStack() = controller.enqueueFocusStack()
+    fun confirmSharpest(jobId: String) = controller.confirmSharpest(jobId)
+
     fun retryQueueJob(jobId: String) = controller.retryQueueJob(jobId)
     fun deleteQueueJob(jobId: String) = controller.deleteQueueJob(jobId)
 

@@ -14,10 +14,13 @@ enum class CaptureMode(val label: String) {
     AEB("AEB"),
     PORTRAIT("PORTRAIT"),
     VIDEO("VIDEO"),
-    PRO_VIDEO("PRO VIDEO");
+    PRO_VIDEO("PRO VIDEO"),
+    LONG_EXPOSURE("LONG EXP"),
+    FOCUS_BRACKET("FOCUS BRK"),
+    SHARPEST("SHARPEST");
 
     val isVideo get() = this == VIDEO || this == PRO_VIDEO
-    val hasManualControls get() = this != VIDEO && this != PORTRAIT
+    val hasManualControls get() = this != VIDEO && this != PORTRAIT && this != SHARPEST
 }
 
 enum class CaptureFormat(val label: String) {
@@ -93,6 +96,30 @@ data class AnalysisFlags(
 
 data class PortraitSettings(val aperture: Float = 2.8f, val saveOriginal: Boolean = false)
 
+/** Pass 8A settings: preset is the total run duration in seconds. */
+data class LongExposureSettings(
+    val presetSeconds: Int = 8,
+    val trails: Boolean = false,
+    val saveDng: Boolean = true,
+)
+
+/** Pass 8B settings; null near/far mean "use the lens limits". */
+data class FocusBracketSettings(
+    val frameCount: Int = 5,
+    val nearDioptres: Float? = null,
+    val farDioptres: Float? = null,
+)
+
+/** Live pass-8A run readout shown while accumulating. */
+data class LongExposureRunUi(
+    val frames: Int = 0,
+    val elapsedMs: Long = 0L,
+    val presetSeconds: Int = 8,
+    val trails: Boolean = false,
+    val largestGapMs: Float = 0f,
+    val moved: Boolean = false,
+)
+
 data class CameraEngineState(
     val activeLens: CameraLens = CameraLens.MAIN,
     val captureMode: CaptureMode = CaptureMode.PHOTO,
@@ -115,6 +142,12 @@ data class CameraEngineState(
     val thermalState: ThermalGuardState = ThermalGuardState(),
     val previewSize: Size = DeviceProfile.PREFERRED_PREVIEW_SIZE,
     val capabilities: LensCapabilities? = null,
+    val longExposure: LongExposureSettings = LongExposureSettings(),
+    val focusBracket: FocusBracketSettings = FocusBracketSettings(),
+    val longExposureRun: LongExposureRunUi? = null,
+    val bracketJobId: String? = null,
+    val bracketStatus: String? = null,
+    val sharpestBestName: String? = null,
     val colorLook: ColorLook = ColorLook.ORIGINAL,
     val customLookName: String? = null,
     val shutterSound: Boolean = true,

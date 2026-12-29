@@ -155,7 +155,7 @@ fun CameraScreen(
                 }
             }
         }
-        ModeStrip(mode, !state.busy, viewModel::setCaptureMode)
+        ModeStrip(mode, !state.busy, viewModel::setCaptureMode, state.capabilities)
         ShutterRow(state, viewModel, onOpenReview = { showReview = true })
     }
     if (showQueue) QueueJobsDialog(viewModel) { showQueue = false }
@@ -194,6 +194,27 @@ private fun Tools(state: CameraEngineState, hud: HudOverlayState, vm: CameraView
                 HudToggleChip(if (state.capabilities?.supportsFlat != true) "FLAT N/A" else if (state.video.flat) "FLAT SDR" else "STANDARD", state.video.flat,
                     vm::toggleFlat, enabled = !state.busy && state.capabilities?.supportsFlat == true)
             }
+            CaptureMode.LONG_EXPOSURE -> {
+                listOf(4, 8, 15, 30).forEach { preset ->
+                    HudToggleChip("${preset}S", state.longExposure.presetSeconds == preset,
+                        { vm.setLongExposurePreset(preset) }, activeColor = NightCyan, enabled = !state.busy)
+                }
+                HudToggleChip("SILK", !state.longExposure.trails, { vm.setLongExposureTrails(false) },
+                    activeColor = NightCyan, enabled = !state.busy)
+                HudToggleChip("TRAILS", state.longExposure.trails, { vm.setLongExposureTrails(true) },
+                    activeColor = NightCyan, enabled = !state.busy)
+                HudToggleChip(if (state.longExposure.saveDng) "DNG ON" else "DNG OFF", state.longExposure.saveDng,
+                    { vm.setLongExposureDng(!state.longExposure.saveDng) }, enabled = !state.busy)
+                Text("TRIPOD", color = ProAmber, fontSize = 12.sp, fontFamily = FontFamily.Monospace)
+            }
+            CaptureMode.FOCUS_BRACKET -> {
+                Text("TRIPOD · STILL SUBJECT", color = ProAmber, fontSize = 12.sp, fontFamily = FontFamily.Monospace)
+                HudToggleChip("${state.focusBracket.frameCount}F STEP", true, vm::cycleBracketFrameCount,
+                    enabled = !state.busy, activeColor = NightCyan)
+                HudToggleChip("STACK", state.bracketJobId != null, vm::enqueueFocusStack,
+                    enabled = state.bracketJobId != null && !state.busy, activeColor = NightCyan)
+            }
+            CaptureMode.SHARPEST -> Text("8F · TAP SETS ROI", color = NightCyan, fontSize = 12.sp, fontFamily = FontFamily.Monospace)
             CaptureMode.VIDEO -> Unit
         }
         if (state.canZoom) {
@@ -347,6 +368,17 @@ private fun Viewfinder(
                 .padding(12.dp), horizontalAlignment = Alignment.CenterHorizontally) {
                 Text(progress, color = accent(state.captureMode),
                     fontSize = if (state.countdown > 0) 32.sp else 13.sp, fontWeight = FontWeight.Bold)
+                state.longExposureRun?.let { run ->
+                    Text(
+                        "frames ${run.frames} · %.1fs/${run.presetSeconds}s · gap %.0fms%s".format(
+                            Locale.US, run.elapsedMs / 1000f, run.largestGapMs,
+                            if (run.moved) " · MOVED" else "",
+                        ),
+                        color = if (run.moved) ProRed else Color.LightGray,
+                        fontSize = 11.sp, fontFamily = FontFamily.Monospace,
+                    )
+                    HudToggleChip("STOP · SAVE", false, vm::stopLongExposure, activeColor = NightCyan)
+                }
                 if (state.canCancelCapture) HudToggleChip("CANCEL", false, vm::cancelCapture)
             }
         }
@@ -388,15 +420,23 @@ private fun CameraSurface(preview: Size, vm: CameraViewModel) {
 private fun accent(mode: CaptureMode) = when (mode) {
     CaptureMode.NIGHT -> NightCyan
     CaptureMode.AEB -> ProGreen
+    CaptureMode.LONG_EXPOSURE -> NightCyan
+    CaptureMode.FOCUS_BRACKET, CaptureMode.SHARPEST -> ProAmber
     CaptureMode.VIDEO, CaptureMode.PRO_VIDEO -> ProRed
     else -> ProAmber
 }
 
 @Composable
-private fun ModeStrip(mode: CaptureMode, enabled: Boolean, onMode: (CaptureMode) -> Unit) {
+private fun ModeStrip(
+    mode: CaptureMode, enabled: Boolean, onMode: (CaptureMode) -> Unit,
+    caps: com.m55.camera.engine.LensCapabilities?,
+) {
     Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 6.dp),
         horizontalArrangement = Arrangement.spacedBy(2.dp, Alignment.CenterHorizontally)) {
         CaptureMode.entries.forEach { option ->
+            // Pass 8: modes a lens cannot run are hidden, never stubbed on.
+            if (option == CaptureMode.LONG_EXPOSURE && caps?.longExposureSupported != true) return@forEach
+            if (option == CaptureMode.FOCUS_BRACKET && caps?.focusBracketSupported != true) return@forEach
             val active = mode == option
             val color = if (active) accent(option) else if (enabled) Color.LightGray else Color.Gray
             Column(

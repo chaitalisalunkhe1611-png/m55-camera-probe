@@ -8,6 +8,7 @@ add_library(
     portrait_filter.cpp
     portrait_jni.cpp
     look_jni.cpp
+    flagship_jni.cpp
 )
 
 target_compile_features(m55_night PRIVATE cxx_std_20)

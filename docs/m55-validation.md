@@ -312,3 +312,77 @@ Device RSS remains **NOT MEASURED** (checklist item 10).
 15. **.cube import**: import a 33³ sRGB `.cube` via the LOOK IMPORT chip;
     it applies to new captures and survives relaunch; a 1D LUT or NaN row
     is rejected with the error shown, app keeps running.
+
+## Pass 8 — Flagship modes (Long Exposure / Focus Bracketing + Stacking / Sharpest)
+
+Design: `docs/research-pass-8.md`. Device behaviour is **NOT MEASURED** until
+run on the SM-M556B; everything below marked host-verified ran in the sandbox
+host harness (synthetic fixtures, NOT device results).
+
+### Host-verified (sandbox, this pass)
+
+- **Long Exposure accumulator**: Silk mean exact incl. padded strides;
+  uint32 sum overflow-exact at 64×65535 (= 4,194,240 ≤ 2³²); cancel at every
+  frame count 0..64; trails blend preserves moving-dot hue and suppresses a
+  hot sensel; static-scene trails bias 0.000 DN (limit 4.325).
+- **Focus stacking**: 6-level int16 Laplacian pyramid reconstructs exactly;
+  stacked RMSE 4.454 DN vs best single 14.140 DN; registration recovers
+  k=1.0200, tx=0.00990, ty=−0.00792 at 0.06 px corner error; an unrelated
+  frame is rejected (residual 47.90 > 24 DN cap) → bracket-only fallback.
+- **Sharpest picker**: sharp frame outranks blurred at gains 0.35/0.7/1.4
+  (brightness-normalised variance-of-Laplacian).
+- **Full-size RSS gate** (`FLAGSHIP_FULL_RSS=1`, 4080×3072): LE accumulator
+  held 71.7 MiB, RSS delta frame-count-independent (72.2 MiB @8f, 0.0 @64f);
+  stacking 10 frames peak-RSS delta 153.2 MiB ≤ 180 MB. ASAN/UBSAN clean.
+- **Pre-existing gates re-run**: portrait host test, `tools/verify.py`
+  (19 JNI names/arg lists/return types) — pass.
+- **Pure policy tests (JUnit, CI-run)**: `FlagshipModesTest` — LE frame
+  exposure/duration/gap/caps, gyro sustain gate, dioptre steps + tolerance
+  (max of 2% range / 25% step), DoF suggestion `2·N·c/f²` ≈ 0.225 dioptres
+  (45 frames for 10 dioptres), settle machine (2× STATIONARY in tolerance,
+  stale-seq rejection, 1500 ms timeout → one retry → abort keeping frames,
+  wrong-distance recapture-once-then-drop, 3-stable fallback without
+  `LENS_STATE`), Sharpest 7-day/500 MB eviction, FlagshipStores round-trip
+  + uncommitted sweep.
+
+### CI-only gates (no JDK/Android SDK/Gradle in the sandbox)
+
+- `javap` + `api-versions.xml` evidence for every new Android symbol
+  (CI job must confirm `SENSOR_FRAME_DURATION`, `LENS_FOCUS_DISTANCE`,
+  `LENS_STATE`, `SENSOR_NOISE_PROFILE`, `getOutputMinFrameDuration`).
+- Gradle build (JDK 17 / Gradle 8.13 installed directly), lint, unit tests,
+  APK zipalign + 16 KB page-size check. **NOT MEASURED locally.**
+
+### Memory ceilings (unchanged)
+
+Night ≤176 MB, AEB ≤189 MB, Portrait ≤69 MB; LE accumulation ≈71.7 MiB
+(Silk) / ≈95.6 MiB (Trails peak planes), stacking host peak 153.2 MiB —
+all ≤180 MB per new mode. Device RSS: **NOT MEASURED**.
+
+### SM-M556B physical checklist (Pass 8) — all UNVERIFIED until run on hardware
+
+1. **Long Exposure Silk**: tripod, night street; 8 s preset. Confirm: 2 s
+   timer default, ~8 frames accumulated, gap readout small, output JPG+DNG
+   sharp; killing the app mid-run loses the accumulation (documented —
+   in-memory only, no recovery claimed).
+2. **Long Exposure Trails**: car lights at night, trails preset; staged
+   stepping visible if frame duration < raw min (≈33.3 ms) — readout gap
+   reflects it; a deliberate nudge lights the MOVED warning; STOP·SAVE at
+   ≥4 frames saves, CANCEL discards.
+3. **Thermal**: heat device to SEVERE (or battery ≥43 °C) — LE refuses to
+   start; reaching the threshold mid-run stop-saves.
+4. **Focus Bracket**: macro subject on tripod; 5 steps. Confirm per-step
+   settle logs, stills at q100 spooled privately, prior focus+zoom restored
+   on exit; block the lens mid-run → abort keeps captured frames.
+5. **Focus Stack**: tap STACK in review/tools; status shows tripod-only
+   warning; stacked JPG appears via the saving queue; rotate the camera
+   between frames → registration failure saves bracket frames only.
+6. **Sharpest**: burst a slightly moving subject ×8; best preselected in
+   Quick Review; Keep best publishes one JPG and deletes the rest; leaving
+   it unconfirmed shows it for 7 days then prunes.
+7. **Mode hiding**: front lens (camera 1) must not offer Focus Bracketing
+   (fixed focus, min distance 0) and must offer Long Exposure only because
+   it advertises RAW + manual sensor; verify the runtime gates, never
+   hard-coded IDs beyond 0/1.
+8. **Device RSS**: `dumpsys meminfo` during LE trails and a 10-frame stack
+   worker run stay ≤180 MB with no other heavy job concurrent.

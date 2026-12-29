@@ -284,6 +284,36 @@ fun QuickReviewSheet(vm: CameraViewModel, onDismiss: () -> Unit) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     ModalBottomSheet(onDismissRequest = onDismiss, sheetState = sheetState) {
         Column(Modifier.fillMaxWidth().height(600.dp).padding(bottom = 10.dp)) {
+            // Pass 8: unconfirmed Sharpest bursts (best preselected) and a
+            // completed focus bracket awaiting the stacking decision.
+            val sharpestJobs by vm.sharpestJobs.collectAsStateWithLifecycle()
+            val engine by vm.engineState.collectAsStateWithLifecycle()
+            if (engine.bracketJobId != null) {
+                Row(
+                    Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 2.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        "FOCUS BRACKET · tripod + still subjects only",
+                        color = ProAmber, fontSize = 12.sp, fontFamily = FontFamily.Monospace,
+                    )
+                    TextButton(onClick = { vm.enqueueFocusStack() }) { Text("Stack", color = NightCyan) }
+                }
+            }
+            sharpestJobs.forEach { job ->
+                Row(
+                    Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 2.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        "SHARPEST · ${job.frames.size} frames · best ${job.bestName ?: "—"}",
+                        color = NightCyan, fontSize = 12.sp, fontFamily = FontFamily.Monospace,
+                    )
+                    TextButton(onClick = { vm.confirmSharpest(job.jobId) }) { Text("Keep best", color = NightCyan) }
+                }
+            }
             when {
                 !loaded -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                     CircularProgressIndicator()

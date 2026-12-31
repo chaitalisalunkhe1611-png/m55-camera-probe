@@ -16,6 +16,7 @@ internal class CameraPreferences(context: Context) {
         colorLook = read("look", ColorLook.ORIGINAL),
         customLookName = prefs.getString("custom_look", null),
         shutterSound = prefs.getBoolean("shutter_sound", true),
+        mirrorFrontPhotos = prefs.getBoolean("mirror_front", true),
     )
 
     fun selected(video: VideoState): VideoState {
@@ -27,10 +28,11 @@ internal class CameraPreferences(context: Context) {
     fun changed(old: CameraEngineState, next: CameraEngineState) {
         if (old.captureFormat == next.captureFormat && old.localToneMappingEnabled == next.localToneMappingEnabled &&
             old.hotPixelCorrection == next.hotPixelCorrection && old.aebFusionEnabled == next.aebFusionEnabled &&
+            old.mirrorFrontPhotos == next.mirrorFrontPhotos &&
             old.video.format == next.video.format) return
         val edit = prefs.edit().putString("format", next.captureFormat.name)
             .putBoolean("ltm", next.localToneMappingEnabled).putBoolean("hot_pixels", next.hotPixelCorrection)
-            .putBoolean("aeb_hdr", next.aebFusionEnabled)
+            .putBoolean("aeb_hdr", next.aebFusionEnabled).putBoolean("mirror_front", next.mirrorFrontPhotos)
         next.video.format?.let { edit.putString("quality", it.quality.name).putString("codec", it.codec.name) }
         edit.apply()
     }

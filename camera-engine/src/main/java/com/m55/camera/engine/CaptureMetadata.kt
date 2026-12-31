@@ -97,6 +97,19 @@ internal object CaptureMetadata {
         }
     }
 
+    /**
+     * HIGH_QUALITY (2) resolution for EDGE_MODE / NOISE_REDUCTION_MODE on
+     * single JPEG-output stills (docs/research-pass-9.md §4D): the value
+     * 2 when the request key is exposed and 2 is advertised, else null
+     * (leave the HAL default). Values mirror the CameraMetadata constants
+     * EDGE_MODE_HIGH_QUALITY / NOISE_REDUCTION_MODE_HIGH_QUALITY.
+     */
+    fun highQualityMode(availableModes: IntArray?, requestKeyAvailable: Boolean): Int? =
+        if (requestKeyAvailable && availableModes?.contains(MODE_HIGH_QUALITY) == true) MODE_HIGH_QUALITY else null
+
+    /** CameraMetadata EDGE_MODE_HIGH_QUALITY / NOISE_REDUCTION_MODE_HIGH_QUALITY. */
+    const val MODE_HIGH_QUALITY = 2
+
     /** CameraMetadata.COLOR_CORRECTION_ABERRATION_MODE_FAST. */
     const val ABERRATION_FAST = 1
 

@@ -155,6 +155,15 @@ data class CameraEngineState(
     val queuePending: Int = 0,
     val queuePausedReason: String? = null,
     val focusReticle: FocusReticleState? = null,
+    // Pass 9 (docs §4B/§4C): session-only flash + screen-flash picks,
+    // persisted selfie-mirror preference, live face overlay rect, and the
+    // snapped device orientation for HUD rotation.
+    val flashMode: FlashMode = FlashMode.OFF,
+    val screenFlashMode: ScreenFlashMode = ScreenFlashMode.AUTO,
+    val mirrorFrontPhotos: Boolean = true,
+    val screenFlashActive: Boolean = false,
+    val faceRect: NormalizedRect? = null,
+    val deviceOrientationDegrees: Int = 0,
     val lastSavedMedia: SavedMediaInfo? = null,
     val statusMessage: String? = null,
     val errorMessage: String? = null,

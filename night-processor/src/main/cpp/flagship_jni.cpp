@@ -88,6 +88,11 @@ Java_com_m55_camera_night_LongExposureProcessor_nativeFinishLe(
     uint8_t* rgba = static_cast<uint8_t*>(env->GetDirectBufferAddress(outRgba));
     if (!raw || !rgba) return -1;
     if (reinterpret_cast<uintptr_t>(raw) % alignof(uint16_t) != 0) return -1;
+    // Pass-9: validate capacities against the session geometry (full-res
+    // RGBA) before finish() writes into caller buffers.
+    const jlong pixels = static_cast<jlong>(session->width()) * session->height();
+    if (env->GetDirectBufferCapacity(outRaw) < pixels * 2 ||
+        env->GetDirectBufferCapacity(outRgba) < pixels * 4) return -1;
     const int frames = session->finish(raw, rgba, rGain, gGain, bGain);
     __android_log_print(ANDROID_LOG_INFO, kLogTag, "LongExposure finished %d frames", frames);
     return frames;

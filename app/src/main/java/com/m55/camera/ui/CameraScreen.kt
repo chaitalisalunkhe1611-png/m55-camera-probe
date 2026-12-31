@@ -40,9 +40,14 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.activity.compose.LocalActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
@@ -56,6 +61,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.scale
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
@@ -80,6 +86,8 @@ import com.m55.camera.engine.ColorLook
 import com.m55.camera.engine.JobState
 import com.m55.camera.engine.CaptureFormat
 import com.m55.camera.engine.CaptureMode
+import com.m55.camera.engine.FlashMode
+import com.m55.camera.engine.ScreenFlashMode
 import com.m55.camera.engine.RecordingStage
 import com.m55.camera.engine.SavedMediaInfo
 import com.m55.camera.engine.ThermalGuardState
@@ -89,6 +97,7 @@ import com.m55.camera.ui.theme.ProAmber
 import com.m55.camera.ui.theme.ProGreen
 import com.m55.camera.ui.theme.ProRed
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import java.util.Locale
 import kotlin.math.roundToInt
@@ -106,6 +115,8 @@ fun CameraScreen(
         return
     }
     val state by viewModel.engineState.collectAsStateWithLifecycle()
+    // Pass-9 screen flash (docs §4B): window brightness follows the engine flag.
+    ScreenFlashBrightness(state.screenFlashActive)
     // Pass 7 (§6): manualControls is collected inside ManualControlsPanel /
     // Tools / EvReticleSlider only — never at the root — so dial drags do
     // not recompose the root or the preview host (see RecompositionProbe).
@@ -230,6 +241,38 @@ private fun Tools(state: CameraEngineState, hud: HudOverlayState, vm: CameraView
             val timer = state.timerSeconds
             HudToggleChip(if (timer == 0) "TIMER" else "${timer}s", timer != 0, vm::cycleTimer, enabled = !state.busy)
         }
+        // Pass-9 flash pills (docs §4E): rear AE flash / front screen flash.
+        if (mode == CaptureMode.PHOTO || mode == CaptureMode.PORTRAIT) {
+            if (state.activeLens == CameraLens.MAIN) {
+                val next = when (state.flashMode) {
+                    FlashMode.OFF -> FlashMode.AUTO
+                    FlashMode.AUTO -> FlashMode.ON
+                    FlashMode.ON -> FlashMode.OFF
+                }
+                HudToggleChip(
+                    "FLASH ${state.flashMode.name}", state.flashMode != FlashMode.OFF,
+                    { vm.setFlashMode(next) }, enabled = !state.busy &&
+                        state.capabilities?.hasFlashHardware == true,
+                )
+            } else {
+                val next = when (state.screenFlashMode) {
+                    ScreenFlashMode.OFF -> ScreenFlashMode.AUTO
+                    ScreenFlashMode.AUTO -> ScreenFlashMode.ON
+                    ScreenFlashMode.ON -> ScreenFlashMode.OFF
+                }
+                HudToggleChip(
+                    "SCRN ${state.screenFlashMode.name}", state.screenFlashMode != ScreenFlashMode.OFF,
+                    { vm.setScreenFlashMode(next) }, activeColor = NightCyan, enabled = !state.busy,
+                )
+            }
+        }
+        if (state.activeLens == CameraLens.FRONT) {
+            HudToggleChip(
+                if (state.mirrorFrontPhotos) "MIRROR ON" else "MIRROR OFF", state.mirrorFrontPhotos,
+                { vm.setMirrorFrontPhotos(!state.mirrorFrontPhotos) },
+                activeColor = NightCyan, enabled = !state.busy,
+            )
+        }
         if (mode.hasManualControls) HudToggleChip(if (locked) "AE/AF L" else "LOCK", locked, vm::toggleAeAfLock)
         HudToggleChip("HIST", hud.showHistogram, vm::toggleHistogram, activeColor = NightCyan, enabled = state.analysisAvailable)
         HudToggleChip("PEAK", hud.showFocusPeaking, vm::toggleFocusPeaking, activeColor = ProGreen, enabled = state.analysisAvailable)
@@ -290,6 +333,12 @@ private fun Viewfinder(
         if (hud.showGrid) RuleOfThirdsGrid()
         if (hud.showLevel) HorizonLevelOverlay(vm)
         FocusReticleOverlay(state.focusReticle)
+        state.faceRect?.let { FaceRectOverlay(it) }
+        ShutterBlackout(state.isCapturing)
+        if (state.screenFlashActive) {
+            // Pass-9 front screen flash (docs §4B): warm emissive fill.
+            Box(Modifier.fillMaxSize().background(Color(0xFFFFF4E6)))
+        }
         state.focusReticle?.let { reticle ->
             // Pass 7: vertical EV slider beside the tap reticle (hidden in manual exposure).
             Box(
@@ -301,7 +350,7 @@ private fun Viewfinder(
                 EvReticleSlider(state, vm)
             }
         }
-        LiveReadout(state.thermalState, vm, Modifier.align(Alignment.TopCenter).padding(top = 6.dp))
+        LiveReadout(state.thermalState, vm, state.deviceOrientationDegrees, Modifier.align(Alignment.TopCenter).padding(top = 6.dp))
         if (state.focusLoupe.active) {
             Text(
                 "Focus zoom", color = Color.White, fontSize = 11.sp, fontFamily = FontFamily.Monospace,
@@ -388,9 +437,56 @@ private fun Viewfinder(
 }
 
 @Composable
-private fun LiveReadout(thermal: ThermalGuardState, vm: CameraViewModel, modifier: Modifier) {
+private fun LiveReadout(thermal: ThermalGuardState, vm: CameraViewModel, orientationDegrees: Int, modifier: Modifier) {
     val telemetry by vm.telemetry.collectAsStateWithLifecycle()
-    TelemetryStrip(telemetry, thermal, modifier)
+    TelemetryStrip(telemetry, thermal, modifier, orientationDegrees)
+}
+
+/** Pass-9 blackout pulse (~90 ms) on the capture rising edge (docs §4E). */
+@Composable
+private fun ShutterBlackout(capturing: Boolean) {
+    var visible by remember { mutableStateOf(false) }
+    LaunchedEffect(capturing) {
+        if (capturing) {
+            visible = true
+            delay(90L)
+            visible = false
+        }
+    }
+    if (visible) Box(Modifier.fillMaxSize().background(Color.Black))
+}
+
+/**
+ * Pass-9 screen-flash brightness (docs §4B): while the engine flag is set,
+ * pin the window to full brightness; restore the captured prior value when
+ * it clears or this composition leaves. The engine flag is single-owner;
+ * process death ends the window with the system default (no stuck state).
+ */
+@Composable
+private fun ScreenFlashBrightness(active: Boolean) {
+    val activity = LocalActivity.current ?: return
+    var prior by remember { mutableStateOf<Float?>(null) }
+    SideEffect {
+        val window = activity.window
+        if (active) {
+            if (prior == null) prior = window.attributes.screenBrightness
+            if (window.attributes.screenBrightness != 1.0f) {
+                window.attributes = window.attributes.apply { screenBrightness = 1.0f }
+            }
+        } else if (prior != null) {
+            val restore = prior ?: -1f
+            window.attributes = window.attributes.apply { screenBrightness = restore }
+            prior = null
+        }
+    }
+    DisposableEffect(Unit) {
+        onDispose {
+            val restore = prior
+            if (restore != null) {
+                activity.window.attributes = activity.window.attributes.apply { screenBrightness = restore }
+            }
+        }
+    }
 }
 
 @Composable
@@ -468,8 +564,13 @@ private fun ShutterRow(state: CameraEngineState, vm: CameraViewModel, onOpenRevi
     Row(Modifier.fillMaxWidth().padding(horizontal = 25.dp, vertical = 6.dp),
         horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
         GalleryThumbnail(state.lastSavedMedia, !state.busy, onOpenReview)
+        val shutterScale by animateFloatAsState(
+            targetValue = if (state.isCapturing) 0.92f else 1f,
+            animationSpec = spring(dampingRatio = Spring.DampingRatioMediumBouncy, stiffness = Spring.StiffnessMedium),
+            label = "shutterSpring",
+        )
         Box(
-            Modifier.size(74.dp).clip(CircleShape).border(3.dp, if (enabled) Color.White else Color.DarkGray, CircleShape)
+            Modifier.size(74.dp).scale(shutterScale).clip(CircleShape).border(3.dp, if (enabled) Color.White else Color.DarkGray, CircleShape)
                 .semantics { contentDescription = action }.clickable(enabled = enabled, onClick = vm::shutter),
             contentAlignment = Alignment.Center,
         ) {

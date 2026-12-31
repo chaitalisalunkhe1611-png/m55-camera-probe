@@ -92,7 +92,7 @@ internal object MediaStoreSaver {
                         RawCorrections.hotPixels(checkNotNull(raw).bytes, size.width, size.height)
                     }
                     if (raw != null) batch.dng(if (corrected) "${base}_HOTPIX" else base, shot, frame.result, raw.bytes)
-                    val jpeg = batch.original(base, lookJpegBytes(context, shot, checkNotNull(frame.jpeg)))
+                    val jpeg = batch.original(base, mirrorJpegBytes(context, shot.mirrorFront, lookJpegBytes(context, shot, checkNotNull(frame.jpeg))))
                     SavedShot(jpeg, if (corrected) "Saved corrected DNG + original JPG" else if (raw == null) "Saved JPG" else "Saved RAW + JPG")
                 }
                 CaptureMode.AEB -> {
@@ -100,7 +100,7 @@ internal object MediaStoreSaver {
                     frames.forEachIndexed { i, frame ->
                         batch.dng("${base}_${tags[i]}", shot, frame.result, (frame.raw as RawFrame.Packed).bytes)
                     }
-                    val jpeg = batch.original("${base}_0EV", lookJpegBytes(context, shot, checkNotNull(frames[1].jpeg)))
+                    val jpeg = batch.original("${base}_0EV", mirrorJpegBytes(context, shot.mirrorFront, lookJpegBytes(context, shot, checkNotNull(frames[1].jpeg))))
                     val fused = if (shot.aebFusion) batch.aebFusion(base, shot, frames) else null
                     SavedShot(jpeg, when {
                         fused != null -> "Saved AEB · 3 DNG + JPG + HDR"
@@ -109,7 +109,7 @@ internal object MediaStoreSaver {
                     })
                 }
                 CaptureMode.NIGHT -> batch.night(base, shot, frames)
-                CaptureMode.PORTRAIT -> batch.portrait(base, shot, checkNotNull(frames.single().jpeg), context.filesDir)
+                CaptureMode.PORTRAIT -> batch.portrait(base, shot, checkNotNull(frames.single().jpeg), context)
                 else -> error("Unexpected still mode")
             }
             batch.publish()
@@ -146,6 +146,8 @@ internal object MediaStoreSaver {
         // Native slots are in acquisition order, which need not equal request order.
         val ordered = frames.sortedBy { (it.raw as RawFrame.Night).slot }
         val results = ordered.map { it.result }
+        // Pass-9: compute the shading gains once (was three map reads).
+        val shading = shadingGains(results.first()[CaptureResult.STATISTICS_LENS_SHADING_CORRECTION_MAP])
         val merge = checkNotNull(shot.night?.mergeAndFinish(
             rGain = renderWb(results.first())[0],
             gGain = renderWb(results.first())[1],
@@ -158,12 +160,19 @@ internal object MediaStoreSaver {
                 IntArray(4) { shot.caps.blackLevel },
                 shot.caps.whiteLevel,
             ),
-            colorMatrix = renderColorMatrix(results.first()),
-            shadingGains = shadingGains(results.first()[CaptureResult.STATISTICS_LENS_SHADING_CORRECTION_MAP]).first,
-            shadingWidth = shadingGains(results.first()[CaptureResult.STATISTICS_LENS_SHADING_CORRECTION_MAP]).second.first,
-            shadingHeight = shadingGains(results.first()[CaptureResult.STATISTICS_LENS_SHADING_CORRECTION_MAP]).second.second,
+            colorMatrix = renderColorMatrix(results.first(), shot.caps),
+            shadingGains = shading.first,
+            shadingWidth = shading.second.first,
+            shadingHeight = shading.second.second,
         )) { "Night merge failed" }
         dng(base, shot, ordered[merge.referenceFrameIndex].result, merge.mergedRawBuffer)
+        // Pass-9 selfie mirror in stored space (DNG above is untouched).
+        if (shot.mirrorFront) {
+            SelfieMirror.flipBuffer(
+                merge.previewRgbaBuffer, merge.previewSize.width, merge.previewSize.height,
+                SelfieMirror.storedFlipIsVertical(shot.orientation),
+            )
+        }
         val bitmap = Bitmap.createBitmap(merge.previewSize.width, merge.previewSize.height, Bitmap.Config.ARGB_8888)
         try {
             bitmap.copyPixelsFromBuffer(merge.previewRgbaBuffer)
@@ -181,8 +190,9 @@ internal object MediaStoreSaver {
     }
 
     private fun PendingMedia.portrait(
-        base: String, shot: StillCapture, source: ByteBuffer, filesDir: java.io.File,
+        base: String, shot: StillCapture, source: ByteBuffer, context: Context,
     ): SavedShot {
+        val filesDir = context.filesDir
         val settings = shot.portrait
         val result = runCatching { PortraitCapture.renderWithBefore(source, settings.aperture) }
             .onFailure { Log.w(DeviceProfile.LOG_TAG, "Portrait processing failed", it) }
@@ -192,9 +202,14 @@ internal object MediaStoreSaver {
         if (bitmap == null) {
             before?.recycle()
             val reason = if (result.isSuccess) "No clear person" else "Portrait unavailable"
-            return SavedShot(original("${base}_CLEAN", source), "$reason · saved original")
+            return SavedShot(original("${base}_CLEAN", mirrorJpegBytes(context, shot.mirrorFront, source)), "$reason · saved original")
         }
         try {
+            // Pass-9 selfie mirror: the render bitmap is display-upright, flip by rows.
+            if (shot.mirrorFront && bitmap.isMutable) {
+                SelfieMirror.flipBitmapHorizontal(bitmap)
+                before?.takeIf { it.isMutable }?.let { SelfieMirror.flipBitmapHorizontal(it) }
+            }
             if (before != null) {
                 runCatching {
                     BeforeCache.write(BeforeCache.dir(filesDir), base) { out ->
@@ -207,7 +222,7 @@ internal object MediaStoreSaver {
                 runCatching { HeavyWorkGate.withGate { HalJpegLooker.applyLookToBitmap(bitmap, lut) } }
                     .onFailure { Log.w(DeviceProfile.LOG_TAG, "Portrait look failed; saving unlooked render", it) }
             }
-            if (settings.saveOriginal) original("${base}_CLEAN", source)
+            if (settings.saveOriginal) original("${base}_CLEAN", mirrorJpegBytes(context, shot.mirrorFront, source))
             return SavedShot(jpeg(base, bitmap), if (settings.saveOriginal) "Saved portrait + original" else "Saved portrait")
         } finally {
             bitmap.recycle()
@@ -221,6 +236,21 @@ internal object MediaStoreSaver {
      * the original HAL bytes. Caller must NOT hold [HeavyWorkGate] (the
      * semaphore is not reentrant) — this helper takes it itself.
      */
+    /**
+     * Pass-9 selfie mirror for HAL JPEG-final bytes (docs §4B): decode ->
+     * flip -> encode q97 -> EXIF orientation NORMAL. Identity when
+     * [mirror] is false or on any failure (keeps the original bytes).
+     * Takes HeavyWorkGate itself; callers must not hold it.
+     */
+    internal fun mirrorJpegBytes(context: Context, mirror: Boolean, jpeg: ByteBuffer): ByteBuffer {
+        if (!mirror) return jpeg
+        val bytes = ByteArray(jpeg.remaining()).also { jpeg.duplicate().get(it) }
+        val mirrored = runCatching { HeavyWorkGate.withGate { HalJpegLooker.mirrorJpeg(context, bytes) } }
+            .onFailure { Log.w(DeviceProfile.LOG_TAG, "Selfie mirror failed; keeping original bytes", it) }
+            .getOrDefault(bytes)
+        return if (mirrored === bytes) jpeg else ByteBuffer.wrap(mirrored)
+    }
+
     internal fun lookJpegBytes(context: Context, shot: StillCapture, jpeg: ByteBuffer): ByteBuffer {
         val lut = LookResolver.resolve(context.filesDir, shot.colorLook, shot.customLookName) ?: return jpeg
         val bytes = ByteArray(jpeg.remaining()).also { jpeg.duplicate().get(it) }
@@ -248,15 +278,28 @@ internal object MediaStoreSaver {
         )
     }
 
-    /** Per-shot transform when usable, else the D50 forward matrix composed to linear sRGB; empty = no colour. */
-    internal fun renderColorMatrix(result: TotalCaptureResult): FloatArray {
+    /**
+     * Per-shot transform when usable, else the D50 forward matrix composed
+     * to linear sRGB; empty = no colour. Pass 9: the static matrices come
+     * from the capturing lens ([caps]) — front captures previously rendered
+     * through the rear matrices (docs §4B); a missing characteristic now
+     * yields no matrix instead of the wrong lens's matrix.
+     */
+    internal fun renderColorMatrix(result: TotalCaptureResult, caps: LensCapabilities? = null): FloatArray {
         val transform = result[CaptureResult.COLOR_CORRECTION_TRANSFORM]?.let { cst ->
             // ColorSpaceTransform.getElement is (column, row) returning Rational;
             // store the 3x3 row-major floats the native expects.
             FloatArray(9) { i -> cst.getElement(i % 3, i / 3).toFloat() }
         }
         val wb = renderWb(result)
-        return ColorPipeline.matrix(transform, redGain = wb[0], greenGain = wb[1], blueGain = wb[3]) ?: FloatArray(0)
+        val forwardD65 = caps?.forwardMatrixD65?.toFloatArray()
+        val forwardStdA = caps?.forwardMatrixStdA?.toFloatArray()
+        return ColorPipeline.matrix(
+            transform,
+            forwardD65 = forwardD65,
+            forwardStdA = forwardStdA,
+            redGain = wb[0], greenGain = wb[1], blueGain = wb[3],
+        ) ?: FloatArray(0)
     }
 
     /** Remaining-correction shading gains + (cols, rows); empty pair when the map is absent or out of contract. */
@@ -300,7 +343,7 @@ internal object MediaStoreSaver {
                     gGain = renderWb(results[1])[1],
                     bGain = renderWb(results[1])[3],
                     useLocalToneMapping = shot.ltm,
-                    colorMatrix = renderColorMatrix(results[1]),
+                    colorMatrix = renderColorMatrix(results[1], shot.caps),
                     shadingGains = shading.first,
                     shadingWidth = shading.second.first,
                     shadingHeight = shading.second.second,
@@ -309,7 +352,13 @@ internal object MediaStoreSaver {
         }.onFailure {
             Log.w(DeviceProfile.LOG_TAG, "AEB fusion failed", it)
         }.getOrNull() ?: return null
-        val bitmap = Bitmap.createBitmap(size.width / 2, size.height / 2, Bitmap.Config.ARGB_8888)
+        if (shot.mirrorFront) {
+            SelfieMirror.flipBuffer(
+                rgba, size.width, size.height,
+                SelfieMirror.storedFlipIsVertical(shot.orientation),
+            )
+        }
+        val bitmap = Bitmap.createBitmap(size.width, size.height, Bitmap.Config.ARGB_8888)
         try {
             bitmap.copyPixelsFromBuffer(rgba)
             val upright = if (shot.orientation == 0) bitmap else Bitmap.createBitmap(

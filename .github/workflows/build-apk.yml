@@ -36,6 +36,12 @@ jobs:
           "$RUNNER_TEMP/portrait-test"
           g++ -std=c++20 -pthread -O3 -Wall -Wextra -Werror -I"$cpp" -Itests/include -I"$JAVA_HOME/include" -I"$JAVA_HOME/include/linux" tests/night_test.cpp -o "$RUNNER_TEMP/night-test"
           "$RUNNER_TEMP/night-test"
+          g++ -std=c++20 -pthread -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -Wall -Wextra -Werror -I"$cpp" -Itests/include -I"$JAVA_HOME/include" -I"$JAVA_HOME/include/linux" tests/flagship_test.cpp -o "$RUNNER_TEMP/flagship-test"
+          g++ -std=c++20 -pthread -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -Wall -Wextra -Werror -I"$cpp" -Itests/include -I"$JAVA_HOME/include" -I"$JAVA_HOME/include/linux" tests/look_test.cpp -o "$RUNNER_TEMP/look-test"
+          g++ -std=c++20 -pthread -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -Wall -Wextra -Werror -I"$cpp" -Itests/include -I"$JAVA_HOME/include" -I"$JAVA_HOME/include/linux" tests/night_test.cpp -o "$RUNNER_TEMP/night-test-asan"
+          "$RUNNER_TEMP/flagship-test"
+          "$RUNNER_TEMP/look-test"
+          "$RUNNER_TEMP/night-test-asan"
 
       - name: Install SDK 36, NDK r27 and CMake
         shell: bash
@@ -61,6 +67,20 @@ jobs:
           apk=app/build/outputs/apk/debug/app-debug.apk
           python3 tools/verify.py "$apk"
           "$ANDROID_HOME/build-tools/36.0.0/zipalign" -c -P 16 4 "$apk"
+
+      - name: Build release (R8) and verify JNI/alignment
+        run: |
+          gradle :app:assembleRelease --stacktrace --console=plain
+          apk=app/build/outputs/apk/release/app-release-unsigned.apk
+          python3 tools/verify.py "$apk"
+          "$ANDROID_HOME/build-tools/36.0.0/zipalign" -c -P 16 4 "$apk"
+
+      - uses: actions/upload-artifact@v6
+        with:
+          name: app-release-apk
+          path: app/build/outputs/apk/release/*.apk
+          retention-days: 14
+          if-no-files-found: error
 
       - uses: actions/upload-artifact@v6
         with:

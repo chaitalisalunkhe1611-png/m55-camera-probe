@@ -5,7 +5,8 @@ import java.nio.ByteBuffer
 /**
  * JNI bridge to the C++20/ARM64 NEON bracket-fusion core (:night-processor).
  * Three packed RAW brackets (0.25x / 1.0x / 4.0x relative exposure) are fused
- * into one linear 16-bit frame and rendered to a half-resolution RGBA preview.
+ * into one linear 16-bit frame and rendered to a full-resolution RGBA image
+ * (pass 9; was a half-resolution preview).
  * The caller always keeps the three DNG originals plus the centre JPEG; this
  * output is an exposure-fusion companion image ("HDR FUSE"), not a
  * sensor-stack HDR10 or Log capture.
@@ -38,12 +39,12 @@ object AebFusion {
         System.loadLibrary("m55_night")
     }
 
-    /** Returns the half-resolution RGBA preview, or null when the fusion is rejected. */
+    /** Returns the full-resolution RGBA render, or null when the fusion is rejected. */
     fun fuse(request: Request): ByteBuffer? {
         require(request.raw.size == 3) { "AEB fusion needs exactly 3 RAW frames" }
         require(request.width == 4080 || request.width == 4096) { "Unsupported RAW width" }
         require(request.height == 3072) { "Unsupported RAW height" }
-        val out = ByteBuffer.allocateDirect(request.width / 2 * (request.height / 2) * 4)
+        val out = ByteBuffer.allocateDirect(request.width * request.height * 4)
         val ok = nativeFuseBracket(
             raw0 = request.raw[0],
             raw1 = request.raw[1],

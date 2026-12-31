@@ -476,7 +476,7 @@ class DurableJobQueue(
             forwardStdA = forwardMatrix(shot.characteristics, CameraCharacteristics.SENSOR_FORWARD_MATRIX2),
             renderFrameAcquisition = frameMetas.firstOrNull { it.requestIndex == frames.indexOfFirst { f -> f.result === renderResult } }?.acquisitionIndex ?: 0,
             renderWb = floatArrayOf(wb[0], wb[1], wb[3]),
-            colorMatrix = MediaStoreSaver.renderColorMatrix(renderResult),
+            colorMatrix = MediaStoreSaver.renderColorMatrix(renderResult, shot.caps),
             shadingGains = shading.first,
             shadingWidth = shading.second.first,
             shadingHeight = shading.second.second,
@@ -484,6 +484,7 @@ class DurableJobQueue(
             exposuresUnit = exposures,
             localToneMapping = shot.ltm,
             outputs = outputs,
+            mirrorFront = shot.mirrorFront,
         )
         store.writeManifest(dir, manifest)
         spool.committed = true // the job now exists; spool.abort() must not delete it
@@ -592,6 +593,12 @@ class DurableJobQueue(
             }
             if (!jpgOut.complete) {
                 val uri = ensurePendingUri(dir, m, jpgOut)
+                if (m.mirrorFront) {
+                    SelfieMirror.flipBuffer(
+                        merge.previewRgbaBuffer, merge.previewSize.width, merge.previewSize.height,
+                        SelfieMirror.storedFlipIsVertical(m.orientationDeg),
+                    )
+                }
                 val bitmap = Bitmap.createBitmap(
                     merge.previewSize.width, merge.previewSize.height, Bitmap.Config.ARGB_8888,
                 )
@@ -641,6 +648,12 @@ class DurableJobQueue(
                 shadingWidth = m.shadingWidth,
                 shadingHeight = m.shadingHeight,
             ) ?: return
+            if (m.mirrorFront) {
+                SelfieMirror.flipBuffer(
+                    merge.previewRgbaBuffer, merge.previewSize.width, merge.previewSize.height,
+                    SelfieMirror.storedFlipIsVertical(m.orientationDeg),
+                )
+            }
             val bitmap = Bitmap.createBitmap(
                 merge.previewSize.width, merge.previewSize.height, Bitmap.Config.ARGB_8888,
             )
@@ -705,7 +718,13 @@ class DurableJobQueue(
             return
         }
         val uri = ensurePendingUri(dir, m, hdr)
-        val bitmap = Bitmap.createBitmap(m.width / 2, m.height / 2, Bitmap.Config.ARGB_8888)
+        if (m.mirrorFront) {
+            SelfieMirror.flipBuffer(
+                rgba, m.width, m.height,
+                SelfieMirror.storedFlipIsVertical(m.orientationDeg),
+            )
+        }
+        val bitmap = Bitmap.createBitmap(m.width, m.height, Bitmap.Config.ARGB_8888)
         try {
             bitmap.copyPixelsFromBuffer(rgba)
             val upright = rotateIfNeeded(bitmap, m.orientationDeg)

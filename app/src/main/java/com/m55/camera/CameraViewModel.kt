@@ -17,6 +17,8 @@ import com.m55.camera.engine.VideoQuality
 import com.m55.camera.engine.CameraController
 import com.m55.camera.engine.CameraEngineState
 import com.m55.camera.engine.CaptureMode
+import com.m55.camera.engine.FlashMode
+import com.m55.camera.engine.ScreenFlashMode
 import com.m55.camera.engine.ManualControlsState
 import com.m55.camera.engine.PreviewAnalysisState
 import com.m55.camera.engine.WhiteBalanceMode
@@ -231,6 +233,11 @@ class CameraViewModel(private val appContext: Context, private val haptics: Hapt
     fun toggleCodec() = controller.toggleCodec()
     fun toggleEis() = controller.toggleEis()
     fun toggleTorch() = controller.toggleTorch()
+
+    // Pass-9 passthroughs (docs §4B/§4C).
+    fun setFlashMode(mode: FlashMode) = controller.setFlashMode(mode)
+    fun setScreenFlashMode(mode: ScreenFlashMode) = controller.setScreenFlashMode(mode)
+    fun setMirrorFrontPhotos(enabled: Boolean) = controller.setMirrorFrontPhotos(enabled)
     fun cycleBitrate() = controller.cycleBitrate()
     fun microphone(enabled: Boolean, denied: Boolean = false) = controller.microphone(enabled, denied)
     fun toggleUnprocessedAudio() = controller.toggleUnprocessedAudio()

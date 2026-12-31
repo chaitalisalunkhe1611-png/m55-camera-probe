@@ -22,6 +22,8 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -37,6 +39,7 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Fill
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.rotate
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.IntSize
@@ -48,6 +51,7 @@ import com.m55.camera.engine.CameraController
 import com.m55.camera.ProPreset
 import com.m55.camera.engine.FocusReticleState
 import com.m55.camera.engine.LiveTelemetry
+import com.m55.camera.engine.NormalizedRect
 import com.m55.camera.engine.ThermalGuardState
 import com.m55.camera.ui.theme.HudPill
 import com.m55.camera.ui.theme.HudSurface
@@ -122,6 +126,7 @@ fun TelemetryStrip(
     telemetry: LiveTelemetry,
     thermal: ThermalGuardState,
     modifier: Modifier = Modifier,
+    orientationDegrees: Int = 0,
 ) {
     Row(
         modifier = modifier
@@ -131,6 +136,19 @@ fun TelemetryStrip(
         horizontalArrangement = Arrangement.spacedBy(7.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
+        // Pass-9 HUD polish (docs §4E): device-orientation glyph, animated
+        // rotationZ only (a 10sp glyph; layout bounds never change).
+        val glyphRotation by animateFloatAsState(
+            targetValue = -orientationDegrees.toFloat(),
+            animationSpec = tween(220),
+            label = "hudOrientation",
+        )
+        Text(
+            text = "▲",
+            color = NightCyan,
+            fontSize = 10.sp,
+            modifier = Modifier.graphicsLayer { rotationZ = glyphRotation },
+        )
         Text(
             text = "ISO ${if (telemetry.iso > 0) telemetry.iso else "--"}",
             color = Color.White,
@@ -326,8 +344,14 @@ fun HorizonLevelOverlay(
     modifier: Modifier = Modifier,
 ) {
     val roll = viewModel.rollDegrees.collectAsStateWithLifecycle()
+    // Pass-9 HUD polish (docs §4E): smooth the tick with a short tween.
+    val animatedRoll by animateFloatAsState(
+        targetValue = roll.value,
+        animationSpec = tween(120),
+        label = "levelRoll",
+    )
     Canvas(modifier = modifier.fillMaxSize()) {
-        val rollDegrees = roll.value
+        val rollDegrees = animatedRoll
         val isLevel = abs(rollDegrees) <= 1.2f
         val color = if (isLevel) ProGreen else Color.White.copy(alpha = 0.72f)
         val center = Offset(size.width / 2f, size.height / 2f)
@@ -367,6 +391,29 @@ fun HorizonLevelOverlay(
                 center = center,
             )
         }
+    }
+}
+
+/** Pass-9 face-track corner frame (docs §4C): bracket corners, never a filled box. */
+@Composable
+fun FaceRectOverlay(rect: NormalizedRect, modifier: Modifier = Modifier) {
+    Canvas(modifier = modifier.fillMaxSize()) {
+        val x0 = rect.left.coerceIn(0f, 1f) * size.width
+        val y0 = rect.top.coerceIn(0f, 1f) * size.height
+        val x1 = rect.right.coerceIn(0f, 1f) * size.width
+        val y1 = rect.bottom.coerceIn(0f, 1f) * size.height
+        val arm = 10.dp.toPx()
+        val stroke = 2.dp.toPx()
+        val color = ProGreen
+        // Four corners, two arms each.
+        drawLine(color, Offset(x0, y0), Offset(x0 + arm, y0), stroke)
+        drawLine(color, Offset(x0, y0), Offset(x0, y0 + arm), stroke)
+        drawLine(color, Offset(x1, y0), Offset(x1 - arm, y0), stroke)
+        drawLine(color, Offset(x1, y0), Offset(x1, y0 + arm), stroke)
+        drawLine(color, Offset(x0, y1), Offset(x0 + arm, y1), stroke)
+        drawLine(color, Offset(x0, y1), Offset(x0, y1 - arm), stroke)
+        drawLine(color, Offset(x1, y1), Offset(x1 - arm, y1), stroke)
+        drawLine(color, Offset(x1, y1), Offset(x1, y1 - arm), stroke)
     }
 }
 

@@ -56,8 +56,9 @@ class LongExposureProcessor {
         val handle = nativeHandle
         if (handle == 0L || width <= 0 || height <= 0) return null
         val rawBytes = width * height * 2
-        val previewW = width / 2
-        val previewH = height / 2
+        // Pass-9: full-resolution render (was half-res).
+        val previewW = width
+        val previewH = height
         val mosaic = ByteBuffer.allocateDirect(rawBytes)
         val rgba = ByteBuffer.allocateDirect(previewW * previewH * 4)
         val frames = nativeFinishLe(handle, mosaic, rgba, rGain, gGain, bGain)

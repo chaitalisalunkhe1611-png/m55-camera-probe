@@ -44,6 +44,24 @@ internal object ColorPipeline {
         -4f / 128f, -103f / 128f, 207f / 128f,
     )
 
+    /**
+     * SM-M556B front-camera (id 1) SENSOR_FORWARD_MATRIX1 (D65), dump lines
+     * 3355-3360. Pass 9: front captures were previously rendered through the
+     * rear matrices above; the front values are distinct (docs §1).
+     */
+    val M55_FRONT_FORWARD_D65 = floatArrayOf(
+        76f / 128f, 32f / 128f, 16f / 128f,
+        27f / 128f, 109f / 128f, -8f / 128f,
+        -4f / 128f, -75f / 128f, 185f / 128f,
+    )
+
+    /** SM-M556B front-camera (id 1) SENSOR_FORWARD_MATRIX2 (Std-A), dump lines 3361-3366. */
+    val M55_FRONT_FORWARD_STD_A = floatArrayOf(
+        73f / 128f, -6f / 128f, 56f / 128f,
+        13f / 128f, 85f / 128f, 30f / 128f,
+        -54f / 128f, -111f / 128f, 270f / 128f,
+    )
+
     /** Safe numeric envelope for matrix entries; outside it the matrix is rejected. */
     private const val MIN_ENTRY = -4f
     private const val MAX_ENTRY = 8f
@@ -84,7 +102,10 @@ internal object ColorPipeline {
         blueGain: Float,
     ): FloatArray? {
         if (usable(perShotTransform)) return perShotTransform!!.copyOf()
-        val forward = blendForward(forwardD65, forwardStdA, illuminantT(redGain, greenGain, blueGain))
+        val forward = blendForward(
+            forwardD65, forwardStdA,
+            illuminantT(redGain, greenGain, blueGain, forwardD65 ?: M55_FORWARD_D65),
+        )
             ?: return null
         return multiply(XYZ_D50_TO_LINEAR_SRGB, forward)
     }
@@ -115,22 +136,22 @@ internal object ColorPipeline {
      * d50WhiteReachesNeutralSrgbThroughTheStaticChain). The final clamp keeps
      * off-locus estimates from extrapolating past the calibrated illuminants.
      */
-    fun illuminantT(redGain: Float, greenGain: Float, blueGain: Float): Float {
-        val mired = estimateMired(redGain, greenGain, blueGain)
-        val anchor = estimateMired(1.6f, 1f, 1.6f)
+    fun illuminantT(redGain: Float, greenGain: Float, blueGain: Float, forwardD65: FloatArray = M55_FORWARD_D65): Float {
+        val mired = estimateMired(redGain, greenGain, blueGain, forwardD65)
+        val anchor = estimateMired(1.6f, 1f, 1.6f, forwardD65)
         val span = MIRED_STD_A - anchor
         return ((mired - anchor) / span).coerceIn(0f, 1f)
     }
 
     /** McCamy (1992) CCT through the gain-implied illuminant chromaticity; mired = 1e6/K. */
-    fun estimateMired(redGain: Float, greenGain: Float, blueGain: Float): Float {
+    fun estimateMired(redGain: Float, greenGain: Float, blueGain: Float, forwardD65: FloatArray = M55_FORWARD_D65): Float {
         val r = if (redGain.isFinite() && redGain > 0.01f) redGain else 1f
         val g = if (greenGain.isFinite() && greenGain > 0.01f) greenGain else 1f
         val b = if (blueGain.isFinite() && blueGain > 0.01f) blueGain else 1f
         val ir = 1f / r
         val ig = 1f / g
         val ib = 1f / b
-        val f = M55_FORWARD_D65
+        val f = if (usable(forwardD65)) forwardD65 else M55_FORWARD_D65
         val x = f[0] * ir + f[1] * ig + f[2] * ib
         val y = f[3] * ir + f[4] * ig + f[5] * ib
         val z = f[6] * ir + f[7] * ig + f[8] * ib

@@ -1,6 +1,7 @@
 package com.m55.camera.engine
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -22,7 +23,7 @@ class QueueManifestTest {
         wbGains = floatArrayOf(1.8f, 1.0f, 1.05f, 1.6f),
     )
 
-    private fun manifest(kind: QueueKind = QueueKind.NIGHT) = QueueManifest(
+    private fun manifest(kind: QueueKind = QueueKind.NIGHT, mirror: Boolean = false) = QueueManifest(
         jobId = "job_1-test",
         kind = kind,
         state = JobState.COMMITTED,
@@ -56,7 +57,17 @@ class QueueManifestTest {
         ),
         lastError = "boom",
         dngPhaseDone = true,
+        mirrorFront = mirror,
     )
+
+    @Test fun mirrorFrontRoundTripsAndLegacyDefaultsFalse() {
+        val original = manifest(mirror = true)
+        val decoded = QueueManifestCodec.decode(QueueManifestCodec.encode(original))
+        assertTrue(decoded.mirrorFront)
+        // Pre-pass-9 manifests have no mirrorFront key and must decode false.
+        val legacy = QueueManifestCodec.encode(manifest()).replace("\"mirrorFront\":false,", "")
+        assertFalse(QueueManifestCodec.decode(legacy).mirrorFront)
+    }
 
     @Test fun roundTripPreservesEverything() {
         val original = manifest()

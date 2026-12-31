@@ -13,14 +13,17 @@ android {
         applicationId = "com.m55.camera"
         minSdk = 34
         targetSdk = 36
-        versionCode = 5
-        versionName = "4.1.0"
+        versionCode = 6
+        versionName = "4.2.0"
         ndk { abiFilters += "arm64-v8a" }
     }
 
     buildTypes {
         release {
-            isMinifyEnabled = false
+            // Pass-9 release hardening (docs §4F): R8 + resource shrinking on,
+            // gated by the CI release build + verify.py JNI parity check.
+            isMinifyEnabled = true
+            isShrinkResources = true
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro",

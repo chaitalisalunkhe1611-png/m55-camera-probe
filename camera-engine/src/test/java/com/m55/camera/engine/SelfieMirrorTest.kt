@@ -65,7 +65,8 @@ class SelfieMirrorTest {
 
     private fun readInts(buffer: ByteBuffer, count: Int): IntArray {
         val out = IntArray(count)
-        buffer.duplicate().asIntBuffer().get(out)
+        // duplicate() on Android resets byte order to BIG_ENDIAN; restore it.
+        buffer.duplicate().order(buffer.order()).asIntBuffer().get(out)
         return out
     }
 

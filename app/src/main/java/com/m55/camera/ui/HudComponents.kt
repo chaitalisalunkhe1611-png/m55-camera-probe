@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -102,6 +103,7 @@ fun HudToggleChip(
             .background(bg, RoundedCornerShape(6.dp))
             .border(1.dp, borderColor, RoundedCornerShape(6.dp))
             .heightIn(min = 36.dp)
+            .minimumInteractiveComponentSize()
             .clickable(enabled = enabled, onClick = onClick)
             .padding(horizontal = 8.dp, vertical = 4.dp),
         contentAlignment = Alignment.Center,
@@ -238,6 +240,7 @@ fun PresetsStrip(
                     modifier = Modifier
                         .background(HudPill, RoundedCornerShape(6.dp))
                         .border(1.dp, ProAmber.copy(alpha = 0.45f), RoundedCornerShape(6.dp))
+                        .minimumInteractiveComponentSize()
                         .clickable { onApply(preset) }
                         .padding(horizontal = 8.dp, vertical = 4.dp),
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -257,7 +260,7 @@ fun PresetsStrip(
                             fontSize = 11.sp,
                             fontFamily = FontFamily.Monospace,
                             fontWeight = FontWeight.Bold,
-                            modifier = Modifier.clickable { onDelete(preset.id) },
+                            modifier = Modifier.minimumInteractiveComponentSize().clickable { onDelete(preset.id) },
                         )
                     }
                 }

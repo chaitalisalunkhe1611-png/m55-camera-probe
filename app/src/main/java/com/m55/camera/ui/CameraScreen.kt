@@ -36,6 +36,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Text
@@ -316,7 +317,7 @@ private fun Viewfinder(
                 fontFamily = FontFamily.Monospace,
                 modifier = Modifier.align(Alignment.TopStart).padding(top = 40.dp, start = 6.dp)
                     .background(HudPill, RoundedCornerShape(6.dp))
-                    .clickable { onOpenQueue() }
+                    .minimumInteractiveComponentSize().clickable { onOpenQueue() }
                     .semantics { contentDescription = "Saving queue, ${state.queuePending} pending" }
                     .padding(horizontal = 8.dp, vertical = 4.dp),
             )
@@ -341,7 +342,8 @@ private fun Viewfinder(
         ) {
             if (state.zoom > 1f) {
                 Text(String.format(Locale.US, "%.1f×", state.zoom), color = ProAmber, fontSize = 13.sp,
-                    modifier = Modifier.background(HudPill, CircleShape).clickable { vm.zoomBy(1f / state.zoom) }.padding(8.dp))
+                    modifier = Modifier.background(HudPill, CircleShape).padding(8.dp).minimumInteractiveComponentSize()
+                        .clickable { vm.zoomBy(1f / state.zoom) })
             }
             if (state.captureMode.isVideo && state.thermalState.isThrottled) {
                 Text("Thermal guard · ${state.thermalState.statusLabel}", color = ProAmber, fontSize = 12.sp,
@@ -353,7 +355,7 @@ private fun Viewfinder(
                     color = if (state.errorMessage != null) ProRed else Color.White,
                     fontSize = 11.sp, textAlign = TextAlign.Center, fontFamily = FontFamily.Monospace,
                     modifier = Modifier.background(HudPill, RoundedCornerShape(6.dp))
-                        .clickable(enabled = denied || !state.ready) { if (denied) settings() else vm.retry() }
+                        .minimumInteractiveComponentSize().clickable(enabled = denied || !state.ready) { if (denied) settings() else vm.retry() }
                         .padding(horizontal = 8.dp, vertical = 5.dp))
             }
         }
@@ -441,7 +443,7 @@ private fun ModeStrip(
             val active = mode == option
             val color = if (active) accent(option) else if (enabled) Color.LightGray else Color.Gray
             Column(
-                Modifier.clickable(enabled = enabled) { onMode(option) }.padding(horizontal = 7.dp, vertical = 8.dp),
+                Modifier.minimumInteractiveComponentSize().clickable(enabled = enabled) { onMode(option) }.padding(horizontal = 7.dp, vertical = 8.dp),
                 horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(4.dp),
             ) {
                 Text(option.label, color = color, fontSize = 11.sp, fontWeight = FontWeight.Bold,
@@ -507,7 +509,8 @@ private fun GalleryThumbnail(media: SavedMediaInfo?, enabled: Boolean, onOpenRev
         }
     }
     Box(Modifier.size(54.dp).clip(RoundedCornerShape(10.dp)).background(HudPill)
-        .clickable(enabled = enabled && media != null) {
+        .semantics { contentDescription = "Open last capture" }
+        .minimumInteractiveComponentSize().clickable(enabled = enabled && media != null) {
             if (media != null) onOpenReview()
         }, contentAlignment = Alignment.Center) {
         val thumbnail = bitmap

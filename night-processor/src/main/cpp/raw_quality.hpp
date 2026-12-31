@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <vector>
 
 #if defined(__ARM_NEON) || defined(__aarch64__)
@@ -504,6 +505,132 @@ inline void chromaDenoise(uint8_t* rgba, int w, int h) {
     });
 }
 
+// Pass-9 (docs/research-pass-9.md §4A): per-pixel lens-shading for the
+// full-resolution demosaic. Shading channel order is Camera2 LensShadingMap
+// (0=R, 1=G-even, 2=G-odd, 3=B — see struct above). The quad helper samples
+// each plane at its own site; a per-pixel site averages the two green
+// planes, which matches the quad semantics at block centres and is far
+// below shading-field smoothness. No-op when the field is empty.
+inline void applySiteShading(const ShadingField& s, int x, int y, float& r, float& g, float& b) {
+    if (s.gains.empty()) return;
+    r *= s.gain(float(x), float(y), 0);
+    g *= .5f * (s.gain(float(x), float(y), 1) + s.gain(float(x), float(y), 2));
+    b *= s.gain(float(x), float(y), 3);
+}
+
+// Pass-9 strip-tiled twin of chromaDenoise for full-res output: identical
+// joint-luma bilateral chroma math, but the source copy is one 32-row strip
+// plus a 2-row halo (<= ~0.6 MiB per worker thread at 4096 wide) instead of
+// a whole-frame copy. Y and alpha are preserved exactly as above.
+inline void chromaDenoiseStriped(uint8_t* rgba, int w, int h) {
+    if (w < 3 || h < 3) return;
+    constexpr int kStrip = 32;
+    constexpr int kHalo = 2;
+    parallel([&](int t) {
+        const int ys = h * t / kNumThreads;
+        const int ye = h * (t + 1) / kNumThreads;
+        std::vector<uint8_t> strip;
+        for (int y0 = ys; y0 < ye; y0 += kStrip) {
+            const int y1 = std::min(ye, y0 + kStrip);
+            const int copy0 = y0 - kHalo;
+            const int copyCount = (y1 + kHalo) - copy0;
+            strip.assign(static_cast<size_t>(copyCount) * w * 4, 0);
+            for (int r = 0; r < copyCount; ++r) {
+                const int sy = std::clamp(copy0 + r, 0, h - 1);
+                std::memcpy(strip.data() + static_cast<size_t>(r) * w * 4,
+                            rgba + static_cast<size_t>(sy) * w * 4,
+                            static_cast<size_t>(w) * 4);
+            }
+            auto srcPx = [&](int sx, int sy) -> const uint8_t* {
+                return strip.data() + (static_cast<size_t>(sy - copy0) * w + sx) * 4;
+            };
+            for (int y = y0; y < y1; ++y) {
+                for (int x = 0; x < w; ++x) {
+                    const uint8_t* p = srcPx(x, y);
+                    const float Y = .299f * p[0] + .587f * p[1] + .114f * p[2];
+                    float cb = 0, cr = 0, weights = 0;
+                    for (int j = y - 2; j <= y + 2; ++j) {
+                        for (int i = std::max(0, x - 2); i <= std::min(w - 1, x + 2); ++i) {
+                            const uint8_t* q = srcPx(i, j);
+                            const float l = .299f * q[0] + .587f * q[1] + .114f * q[2];
+                            const float k = std::max(0.f, 24.f - std::abs(l - Y)) *
+                                            (3 - std::abs(i - x)) * (3 - std::abs(j - y));
+                            cb += k * (q[2] - l);
+                            cr += k * (q[0] - l);
+                            weights += k;
+                        }
+                    }
+                    cb /= weights;
+                    cr /= weights;
+                    uint8_t* dst = rgba + (static_cast<size_t>(y) * w + x) * 4;
+                    dst[0] = uint8_t(std::clamp(Y + cr, 0.f, 255.f) + .5f);
+                    dst[1] = uint8_t(std::clamp(Y - (.299f * cr + .114f * cb) / .587f, 0.f, 255.f) + .5f);
+                    dst[2] = uint8_t(std::clamp(Y + cb, 0.f, 255.f) + .5f);
+                }
+            }
+        }
+    });
+}
+
+// Pass-9 edge-aware unsharp mask on finished sRGB RGBA (docs §4A.4).
+// Strip-tiled (32 rows + 1 halo row copied per worker). Per pixel:
+// detail = c - avg(cross neighbours); the gain is reduced near strong
+// luma gradients (edge-aware, suppresses haloing) and the per-channel
+// delta is clamped to +-10 DN (bounds shadow-noise amplification).
+// Flat fields are bit-exact: detail is 0 there.
+inline void applyUnsharpMask(uint8_t* rgba, int w, int h) {
+    if (w < 3 || h < 3) return;
+    constexpr int kStrip = 32;
+    constexpr float kAmount = 0.35f;
+    constexpr float kMaxDelta = 10.f;
+    parallel([&](int t) {
+        const int ys = h * t / kNumThreads;
+        const int ye = h * (t + 1) / kNumThreads;
+        std::vector<uint8_t> strip;
+        for (int y0 = ys; y0 < ye; y0 += kStrip) {
+            const int y1 = std::min(ye, y0 + kStrip);
+            const int copy0 = y0 - 1;
+            const int copyCount = (y1 + 1) - copy0;
+            strip.assign(static_cast<size_t>(copyCount) * w * 4, 0);
+            for (int r = 0; r < copyCount; ++r) {
+                const int sy = std::clamp(copy0 + r, 0, h - 1);
+                std::memcpy(strip.data() + static_cast<size_t>(r) * w * 4,
+                            rgba + static_cast<size_t>(sy) * w * 4,
+                            static_cast<size_t>(w) * 4);
+            }
+            auto srcPx = [&](int sx, int sy) -> const uint8_t* {
+                return strip.data() + (static_cast<size_t>(sy - copy0) * w + sx) * 4;
+            };
+            auto luma = [](const uint8_t* p) { return .299f * p[0] + .587f * p[1] + .114f * p[2]; };
+            for (int y = y0; y < y1; ++y) {
+                for (int x = 0; x < w; ++x) {
+                    const uint8_t* c = srcPx(x, y);
+                    const uint8_t* l = srcPx(std::max(x - 1, 0), y);
+                    const uint8_t* r = srcPx(std::min(x + 1, w - 1), y);
+                    const uint8_t* u = srcPx(x, y - 1);
+                    const uint8_t* d = srcPx(x, y + 1);
+                    const float Yc = luma(c);
+                    float lo = Yc, hi = Yc;
+                    for (const uint8_t* q : {l, r, u, d}) {
+                        const float Yq = luma(q);
+                        lo = std::min(lo, Yq);
+                        hi = std::max(hi, Yq);
+                    }
+                    const float grad = hi - lo;
+                    const float scale = std::clamp(1.f - grad / 64.f, 0.15f, 1.f) * kAmount;
+                    uint8_t* dst = rgba + (static_cast<size_t>(y) * w + x) * 4;
+                    for (int ch = 0; ch < 3; ++ch) {
+                        const float avg = .25f * (float(l[ch]) + float(r[ch]) + float(u[ch]) + float(d[ch]));
+                        const float delta = std::clamp(scale * (float(c[ch]) - avg), -kMaxDelta, kMaxDelta);
+                        dst[ch] = uint8_t(std::clamp(float(c[ch]) + delta + .5f, 0.f, 255.f));
+                    }
+                    dst[3] = c[3];
+                }
+            }
+        }
+    });
+}
+
 // Same-CFA 3x3 median, radius two in physical Bayer coordinates. Copy the
 // source so results do not depend on traversal/thread order. Only bright isolated outliers.
 inline void suppressHotPixels(uint16_t* raw, int w, int h) {
@@ -614,16 +741,25 @@ inline void demosaicMhc5x5(const uint16_t* raw, int w, int h, int x, int y,
         b = c * inv;
         g = crossG();
         r = (0.25f*gDiag + 0.75f*(c - 0.25f*nAxis2)) * inv;
-    } else { // G native: R and B neighbours sit on opposite axes
+    } else { // G native: R and B neighbours sit on opposite axes.
+        // GBRG: at (even,even) sites R is vertical and B horizontal; at
+        // (odd,odd) sites the axes swap. (Pass-9: the pre-existing kernel
+        // assumed the phase-0 axes for both, transposing R/B at odd G
+        // sites; the +-2 axis terms also aliased to the same samples.
+        // Flat-field hosts tests at both parities now pin this.)
         g = c * inv;
-        const float rAx = sample(x, y-1) + sample(x, y+1);   // R column
-        const float bAx = sample(x-1, y) + sample(x+1, y);   // B row
-        const float rAxis2 = sample(x, y-2) + sample(x, y+2);   // interpolation axis
-        const float bAxis2 = sample(x-2, y) + sample(x+2, y);
-        const float bAxis2b = sample(x, y-2) + sample(x, y+2);
-        const float rAxis2b = sample(x-2, y) + sample(x+2, y);
-        r = (0.5f*rAx + 0.625f*c + 0.0625f*rAxis2 - 0.125f*rAxis2b - 0.125f*gDiag) * inv;
-        b = (0.5f*bAx + 0.625f*c + 0.0625f*bAxis2 - 0.125f*bAxis2b - 0.125f*gDiag) * inv;
+        const float v1 = sample(x, y-1) + sample(x, y+1);
+        const float h1 = sample(x-1, y) + sample(x+1, y);
+        const float v2 = sample(x, y-2) + sample(x, y+2);
+        const float h2 = sample(x-2, y) + sample(x+2, y);
+        const float rAx = phase == 0 ? v1 : h1;
+        const float bAx = phase == 0 ? h1 : v1;
+        const float rI2 = phase == 0 ? v2 : h2; // G at +-2 along R interpolation axis
+        const float rN2 = phase == 0 ? h2 : v2; // G at +-2 along R native axis
+        const float bI2 = phase == 0 ? h2 : v2;
+        const float bN2 = phase == 0 ? v2 : h2;
+        r = (0.5f*rAx + 0.625f*c + 0.0625f*rI2 - 0.125f*rN2 - 0.125f*gDiag) * inv;
+        b = (0.5f*bAx + 0.625f*c + 0.0625f*bI2 - 0.125f*bN2 - 0.125f*gDiag) * inv;
     }
 }
 } // namespace m55

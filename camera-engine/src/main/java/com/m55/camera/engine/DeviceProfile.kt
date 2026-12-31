@@ -33,6 +33,20 @@ object DeviceProfile {
     const val AEB_MAX_EXP_NS = 250_000_000L
 }
 
+/**
+ * Per-lens SENSOR_FORWARD_MATRIX{1,2} as 9 row-major floats (XYZ D50), or
+ * null when the characteristic is absent. ColorSpaceTransform.getElement
+ * is (column, row); the renderers expect row-major, matching the per-shot
+ * transform flattening in MediaStoreSaver.renderColorMatrix.
+ */
+internal fun readForwardMatrix(
+    chars: CameraCharacteristics,
+    key: CameraCharacteristics.Key<android.hardware.camera2.params.ColorSpaceTransform>,
+): List<Float>? {
+    val matrix = chars.get(key) ?: return null
+    return List(9) { i -> matrix.getElement(i % 3, i / 3).toFloat() }
+}
+
 data class LensCapabilities(
     val cameraId: String,
     val lens: CameraLens,
@@ -84,6 +98,22 @@ data class LensCapabilities(
     val sensorPhysicalWidthMm: Float = 0f,
     val sensorPhysicalHeightMm: Float = 0f,
     val blackLevels: List<Int> = listOf(64, 64, 64, 64),
+    // Pass 9 runtime gates (docs/research-pass-9.md §1/§3): per-lens forward
+    // matrices and flash/ZSL/face/ISP-mode availability, all read from the
+    // live characteristics — absent key means unavailable, never assumed.
+    val forwardMatrixD65: List<Float>? = null,
+    val forwardMatrixStdA: List<Float>? = null,
+    val hasFlashHardware: Boolean = false,
+    val aeFlashAutoAvailable: Boolean = false,
+    val aeFlashAlwaysAvailable: Boolean = false,
+    val precaptureTriggerAvailable: Boolean = false,
+    val enableZslAvailable: Boolean = false,
+    val faceDetectSimpleAvailable: Boolean = false,
+    val facesInResults: Boolean = false,
+    val edgeHighQualityMode: Int? = null,
+    val noiseHighQualityMode: Int? = null,
+    val edgeKeyAvailable: Boolean = false,
+    val noiseKeyAvailable: Boolean = false,
 ) {
     val pixelPitchM: Float
         get() = if (sensorPhysicalWidthMm > 0f && rawSize != null) {
@@ -166,6 +196,8 @@ data class LensCapabilities(
                 runCatching { map?.getOutputMinFrameDuration(ImageFormat.RAW_SENSOR, size) }
                     .getOrNull() ?: 0L
             } ?: 0L
+            val aeModes = chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_MODES) ?: intArrayOf()
+            val faceModes = chars.get(CameraCharacteristics.STATISTICS_INFO_AVAILABLE_FACE_DETECT_MODES)
             val blackLevels = if (blackPattern != null) {
                 listOf(
                     blackPattern.getOffsetForIndex(0, 0),
@@ -241,6 +273,26 @@ data class LensCapabilities(
                 sensorPhysicalWidthMm = physical?.width ?: 0f,
                 sensorPhysicalHeightMm = physical?.height ?: 0f,
                 blackLevels = blackLevels,
+                forwardMatrixD65 = readForwardMatrix(chars, CameraCharacteristics.SENSOR_FORWARD_MATRIX1),
+                forwardMatrixStdA = readForwardMatrix(chars, CameraCharacteristics.SENSOR_FORWARD_MATRIX2),
+                hasFlashHardware = chars.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true,
+                aeFlashAutoAvailable = aeModes.contains(CameraMetadata.CONTROL_AE_MODE_ON_AUTO_FLASH),
+                aeFlashAlwaysAvailable = aeModes.contains(CameraMetadata.CONTROL_AE_MODE_ON_ALWAYS_FLASH),
+                precaptureTriggerAvailable = CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER in keys,
+                enableZslAvailable = CaptureRequest.CONTROL_ENABLE_ZSL in keys,
+                faceDetectSimpleAvailable = CaptureRequest.STATISTICS_FACE_DETECT_MODE in keys &&
+                    faceModes?.contains(CameraMetadata.STATISTICS_FACE_DETECT_MODE_SIMPLE) == true,
+                facesInResults = CaptureResult.STATISTICS_FACES in resultKeys,
+                edgeHighQualityMode = CaptureMetadata.highQualityMode(
+                    chars.get(CameraCharacteristics.EDGE_AVAILABLE_MODES),
+                    CaptureRequest.EDGE_MODE in keys,
+                ),
+                noiseHighQualityMode = CaptureMetadata.highQualityMode(
+                    chars.get(CameraCharacteristics.NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES),
+                    CaptureRequest.NOISE_REDUCTION_MODE in keys,
+                ),
+                edgeKeyAvailable = CaptureRequest.EDGE_MODE in keys,
+                noiseKeyAvailable = CaptureRequest.NOISE_REDUCTION_MODE in keys,
             )
         }
 

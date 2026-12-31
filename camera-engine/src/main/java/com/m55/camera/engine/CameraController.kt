@@ -6,6 +6,7 @@ import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Matrix
+import android.graphics.Rect
 import android.hardware.Sensor
 import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
@@ -19,6 +20,7 @@ import android.hardware.camera2.CaptureFailure
 import android.hardware.camera2.CaptureRequest
 import android.hardware.camera2.CaptureResult
 import android.hardware.camera2.TotalCaptureResult
+import android.hardware.camera2.params.MeteringRectangle
 import android.hardware.camera2.params.SessionConfiguration
 import android.media.Image
 import android.media.ImageReader
@@ -90,6 +92,12 @@ class CameraController(private val appContext: Context) {
     private var recorder: VideoRecorder? = null
     private var orientation = 0
     private var videoOrientation = 0
+    // Pass 9 deferred-capture gates + face tracking (docs §4C); all mutated
+    // only on the camera HandlerThread like every other field here.
+    private val precapture = PrecaptureCoordinator()
+    private val screenFlashGate = ScreenFlashCoordinator()
+    private val faceTracker = FaceAeTracker()
+    private var lastFaceMs = 0L
     private var focusSequence = 0L
     private var controlsQueued = false
 
@@ -292,7 +300,15 @@ class CameraController(private val appContext: Context) {
         closeDevice()
     }
 
-    fun updateDeviceOrientation(degrees: Int) = post { orientation = degrees }
+    fun updateDeviceOrientation(degrees: Int) = post {
+        orientation = degrees
+        if (degrees >= 0) {
+            val snapped = ((degrees % 360) + 360) % 360
+            if (snapped != state.deviceOrientationDegrees) {
+                state = state.copy(deviceOrientationDegrees = snapped)
+            }
+        }
+    }
 
     fun retry() = post {
         if (state.busy) return@post
@@ -466,6 +482,7 @@ class CameraController(private val appContext: Context) {
         stopFlagshipForTeardown()
         focusSequence++
         handler.removeCallbacks(countdownTick)
+        cancelDeferredCaptureGates()
         val shot = acquiring
         acquiring = null
         if (shot != null) {
@@ -473,7 +490,8 @@ class CameraController(private val appContext: Context) {
             shot.close()
             clearCapture()
         }
-        state = state.copy(ready = false, countdown = 0, analysisAvailable = false, focusReticle = null)
+        state = state.copy(ready = false, countdown = 0, analysisAvailable = false, focusReticle = null,
+            screenFlashActive = false, faceRect = null)
         analysis.value = PreviewAnalysisState()
     }
 
@@ -528,7 +546,20 @@ class CameraController(private val appContext: Context) {
             applyLongExposureSettings(b, req)
         } else {
             if (flags.enabled) target.analysis?.let { b.addTarget(it.surface) }
-            req.apply(b, state, manual.value, trigger = trigger)
+            // Pass-9 face-AE region (docs §4C): tracker-gated; null on
+            // SM-M556B where CONTROL_MAX_REGIONS_AE == 0 on both lenses.
+            val faceRegion = faceTracker.aeRegionSensor(
+                maxAeRegions = req.caps.maxAeRegions,
+                manualExposure = manual.value.isManualExposure,
+                nowMs = SystemClock.elapsedRealtime(),
+                active = req.caps.activeArray,
+            )?.let {
+                MeteringRectangle(
+                    Rect(it.left, it.top, it.right, it.bottom),
+                    MeteringRectangle.METERING_WEIGHT_MAX - 1,
+                )
+            }
+            req.apply(b, state, manual.value, trigger = trigger, faceAeRegion = faceRegion)
         }
         return b.build()
     }
@@ -574,6 +605,24 @@ class CameraController(private val appContext: Context) {
                 pend.distance = result[CaptureResult.LENS_FOCUS_DISTANCE]
                 pend.distanceResolved = true
                 checkBracketStillComplete()
+            }
+            // Pass-9 precapture completion (docs §4C): this callback is the
+            // preview callback, already guarded by session identity above.
+            val tag = request.tag as? Int
+            if (tag != null && tag >= PrecaptureCoordinator.TOKEN_BASE && precapture.isAwaiting) {
+                when (result[CaptureResult.CONTROL_AE_STATE]) {
+                    CameraMetadata.CONTROL_AE_STATE_CONVERGED,
+                    CameraMetadata.CONTROL_AE_STATE_LOCKED,
+                    CameraMetadata.CONTROL_AE_STATE_FLASH_REQUIRED,
+                    -> if (precapture.consume(tag)) {
+                        handler.removeCallbacks(precaptureTimeout)
+                        takeStill()
+                    }
+                }
+            }
+            if (now - lastFaceMs >= 220L) {
+                lastFaceMs = now
+                updateFaceRect(result)
             }
         }
 
@@ -767,6 +816,7 @@ class CameraController(private val appContext: Context) {
         val u = x.coerceIn(0f, 1f)
         val v = y.coerceIn(0f, 1f)
         r.meterAt(u, v, visibleRectForTap(r.caps))
+        faceTracker.onManualTap(SystemClock.elapsedRealtime())
         manual.value = manual.value.copy(focusDistance = null, aeAfLocked = false)
         r.lockFocus(false)
         val sequence = ++focusSequence
@@ -913,6 +963,39 @@ class CameraController(private val appContext: Context) {
         }
         // Pass 7: the focus loupe is always restored before a still capture.
         restoreLoupe()
+        // Pass-9 deferred gates (docs §4C/§4B): rear flash runs a bounded
+        // precapture; front screen-flash settles ~300 ms. Either gate
+        // re-enters takeStill() exactly once when it completes; a second
+        // shutter while a gate is pending is ignored.
+        if (state.captureMode == CaptureMode.PHOTO || state.captureMode == CaptureMode.PORTRAIT) {
+            if (precapture.isAwaiting || screenFlashGate.isAwaiting) return
+            val manualExposure = manual.value.isManualExposure
+            if (!manualExposure && r.caps.lens == CameraLens.MAIN &&
+                FlashPolicy.needsPrecapture(state.flashMode) && r.caps.precaptureTriggerAvailable &&
+                FlashPolicy.aeModeOrNull(
+                    state.flashMode, r.caps.hasFlashHardware,
+                    r.caps.aeFlashAutoAvailable, r.caps.aeFlashAlwaysAvailable,
+                ) != null
+            ) {
+                val token = precapture.begin()
+                if (submitPrecapture(token)) {
+                    handler.postDelayed(precaptureTimeout, PrecaptureCoordinator.TIMEOUT_MS)
+                    return
+                }
+                precapture.cancel()
+            }
+            if (!manualExposure && r.caps.lens == CameraLens.FRONT &&
+                StillRequestPolicy.screenFlashRequested(
+                    state.screenFlashMode, true, state.captureMode, manualExposure,
+                    live.value.iso, live.value.exposureTimeNs,
+                )
+            ) {
+                val token = screenFlashGate.begin()
+                state = state.copy(screenFlashActive = true)
+                handler.postDelayed({ settleScreenFlash(token) }, ScreenFlashCoordinator.SETTLE_MS)
+                return
+            }
+        }
         var spoolSession: SpoolSession? = null
         if (state.captureMode == CaptureMode.NIGHT || state.captureMode == CaptureMode.AEB) {
             val rawSize = r.caps.rawSize
@@ -989,6 +1072,10 @@ class CameraController(private val appContext: Context) {
 
     fun cancelCapture() = post {
         when {
+            precapture.isAwaiting || screenFlashGate.isAwaiting -> {
+                cancelDeferredCaptureGates()
+                state = state.copy(statusMessage = "Capture cancelled")
+            }
             leRun != null -> finishLongExposure(save = false, message = "Long Exposure cancelled")
             bracketMachine != null -> {
                 bracketMachine?.onCancel()?.let { handleBracketAction(it) }
@@ -1089,7 +1176,99 @@ class CameraController(private val appContext: Context) {
     }
 
     private fun clearCapture() {
+        cancelDeferredCaptureGates()
         state = state.copy(isCapturing = false, canCancelCapture = false, longExposureMs = 0L, burstProgress = BurstProgress())
+    }
+
+    // ---------------------------------------------------------- pass 9: deferred gates + faces
+
+    private val precaptureTimeout = Runnable {
+        val token = precapture.awaitingToken
+        if (token != null && precapture.consume(token)) takeStill()
+    }
+
+    /** Invalidate both deferred gates and their runnables; restores the screen flag. */
+    private fun cancelDeferredCaptureGates() {
+        precapture.cancel()
+        screenFlashGate.cancel()
+        handler.removeCallbacks(precaptureTimeout)
+        faceTracker.reset()
+        if (state.screenFlashActive) state = state.copy(screenFlashActive = false)
+    }
+
+    /**
+     * One-shot AE precapture frame on the preview target (docs §4C). The
+     * repeating preview request carries the flash AE mode via
+     * [CameraRequests.apply]; this frame only adds the trigger. The result
+     * arrives through [previewCallback], tagged with the gate token.
+     */
+    private fun submitPrecapture(token: Int): Boolean {
+        val device = connection.device ?: return false
+        val target = outputs ?: return false
+        val session = target.session ?: return false
+        val r = requests ?: return false
+        return try {
+            val b = device.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW)
+            b.addTarget(target.preview)
+            r.apply(b, state, manual.value, still = false, burst = null, precapture = true)
+            b.set(CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER, CameraMetadata.CONTROL_AE_PRECAPTURE_TRIGGER_START)
+            b.setTag(token)
+            session.capture(b.build(), previewCallback, handler)
+            true
+        } catch (failure: Throwable) {
+            Log.w(DeviceProfile.LOG_TAG, "Precapture submit failed", failure)
+            false
+        }
+    }
+
+    /** Screen-flash settle elapsed: submit the still under the lit screen. */
+    private fun settleScreenFlash(token: Int) {
+        if (!screenFlashGate.consume(token)) return
+        takeStill()
+        // Guards in takeStill may have refused the capture; never strand the flash.
+        if (acquiring == null && !state.isCapturing) {
+            state = state.copy(screenFlashActive = false)
+        }
+    }
+
+    /** Read STATISTICS_FACES into the tracker and publish the overlay rect (docs §4C). */
+    private fun updateFaceRect(result: TotalCaptureResult) {
+        val caps = requests?.caps ?: return
+        if (!caps.faceDetectSimpleAvailable || !caps.facesInResults || state.focusLoupe.active) {
+            if (state.faceRect != null) state = state.copy(faceRect = null)
+            return
+        }
+        val faces = result[CaptureResult.STATISTICS_FACES].orEmpty().map { face ->
+            FaceAeTracker.SensorFace(
+                IntRect(face.bounds.left, face.bounds.top, face.bounds.right, face.bounds.bottom),
+                face.score,
+            )
+        }
+        faceTracker.onFaces(faces, SystemClock.elapsedRealtime())
+        val zoom = if (state.canZoom) state.zoom else 1f
+        val visible = TouchMapping.visibleRect(
+            caps.activeArray, state.previewSize.width, state.previewSize.height, zoom,
+        )
+        val rect = faceTracker.viewRect(visible, caps.sensorOrientation, caps.lens == CameraLens.FRONT)
+        if (rect != state.faceRect) state = state.copy(faceRect = rect)
+    }
+
+    /** Pass-9 rear flash pick (session-only, docs §4C). */
+    fun setFlashMode(mode: FlashMode) = post {
+        if (!state.busy && state.flashMode != mode) {
+            state = state.copy(flashMode = mode)
+            refreshPreview()
+        }
+    }
+
+    /** Pass-9 front screen-flash pick (session-only, docs §4B). */
+    fun setScreenFlashMode(mode: ScreenFlashMode) = post {
+        if (state.screenFlashMode != mode) state = state.copy(screenFlashMode = mode)
+    }
+
+    /** Pass-9 selfie-mirror preference (persisted, docs §4B). */
+    fun setMirrorFrontPhotos(enabled: Boolean) = post {
+        if (state.mirrorFrontPhotos != enabled) state = state.copy(mirrorFrontPhotos = enabled)
     }
 
 
@@ -1267,9 +1446,16 @@ class CameraController(private val appContext: Context) {
         val frames = run.frames
         val moved = gyroGate.moved
         val presetLabel = if (run.trails) "TRAILS" else "LONGEXP"
+        val mirrorFront = state.mirrorFrontPhotos && state.activeLens == CameraLens.FRONT
         saves.execute {
             val saved = runCatching {
                 val out = checkNotNull(acc.finish(wb[0], wb[1], wb[3])) { "Long Exposure render failed" }
+                if (mirrorFront) {
+                    SelfieMirror.flipBuffer(
+                        out.previewRgbaBuffer, out.previewSize.width, out.previewSize.height,
+                        SelfieMirror.storedFlipIsVertical(run.orientation),
+                    )
+                }
                 val base = mediaName(caps?.cameraId ?: "0", presetLabel)
                 PendingMedia(appContext).use { batch ->
                     if (run.saveDng && first != null && chars != null && caps?.rawSize != null) {
@@ -1708,6 +1894,7 @@ class CameraController(private val appContext: Context) {
     /** Pass 8D confirm: publish the preselected sharpest frame, delete the rest. */
     fun confirmSharpest(jobId: String) = post {
         val cameraId = requests?.caps?.cameraId ?: state.capabilities?.cameraId ?: "0"
+        val mirrorFront = state.mirrorFrontPhotos && state.activeLens == CameraLens.FRONT
         saves.execute {
             val saved = runCatching {
                 val job = flagshipStores.listSharpest().firstOrNull { it.jobId == jobId }
@@ -1716,7 +1903,14 @@ class CameraController(private val appContext: Context) {
                 val base = mediaName(cameraId, "SHARPEST")
                 val info = PendingMedia(appContext).use { batch ->
                     val item = batch.write("$base.jpg", "image/jpeg") { out ->
-                        File(job.dir, best).inputStream().use { it.copyTo(out) }
+                        // Pass-9 selfie mirror at publish (spool bytes stay untouched).
+                        val bytes = File(job.dir, best).readBytes()
+                        val buffer = MediaStoreSaver.mirrorJpegBytes(
+                            appContext, mirrorFront, ByteBuffer.wrap(bytes),
+                        )
+                        val arr = ByteArray(buffer.remaining())
+                        buffer.duplicate().get(arr)
+                        out.write(arr)
                     }
                     batch.publish()
                     item

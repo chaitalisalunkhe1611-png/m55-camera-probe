@@ -102,6 +102,39 @@ object TouchMapping {
         )
     }
 
+    /**
+     * Inverse of [mapToVisible] for a sensor rect: normalized sensor coords
+     * in [visible], inverse rotation, front mirror last (forward order is
+     * mirror-then-rotate). Pass-9 face-overlay mapping (docs §4C).
+     */
+    fun sensorRectToView(
+        sensor: IntRect,
+        visible: IntRect,
+        sensorOrientation: Int,
+        front: Boolean,
+    ): NormalizedRect {
+        require(visible.width > 0 && visible.height > 0) { "Empty visible rect" }
+        fun toView(x: Int, y: Int): Pair<Float, Float> {
+            var u = (x - visible.left).toFloat() / visible.width
+            var v = (y - visible.top).toFloat() / visible.height
+            // Inverse of rotateDisplayToSensor's step (u, v) -> (v, 1 - u).
+            val steps = (((sensorOrientation % 360) + 360) % 360) / 90
+            repeat(steps) {
+                val nu = 1f - v
+                val nv = u
+                u = nu
+                v = nv
+            }
+            val dx = if (front) 1f - u else u
+            return dx.coerceIn(0f, 1f) to v.coerceIn(0f, 1f)
+        }
+        val (x0, y0) = toView(sensor.left, sensor.top)
+        val (x1, y1) = toView(sensor.right, sensor.bottom)
+        return NormalizedRect(
+            minOf(x0, x1), minOf(y0, y1), maxOf(x0, x1), maxOf(y0, y1),
+        )
+    }
+
     /** Map a normalized view point to a sensor metering rect after aspect/zoom crops. */
     fun mapViewToSensor(
         normX: Float,

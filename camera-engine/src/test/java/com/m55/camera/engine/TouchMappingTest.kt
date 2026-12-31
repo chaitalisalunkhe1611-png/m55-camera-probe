@@ -26,6 +26,22 @@ class TouchMappingTest {
         assertEquals(1536, (rect.top + rect.bottom) / 2)
     }
 
+    @Test fun sensorRectToViewRoundTripsViewPoints() {
+        // Pass-9 face overlay mapping: a tap box mapped to sensor coords
+        // must map back to (approximately) the same view point, both lenses.
+        val rearVisible = TouchMapping.visibleRect(rearActive, 1440, 1080, 1f)
+        val rearBox = TouchMapping.mapToVisible(0.3f, 0.7f, 90, false, rearVisible)
+        val rearView = TouchMapping.sensorRectToView(rearBox, rearVisible, 90, false)
+        assertEquals(0.3f, (rearView.left + rearView.right) / 2f, 0.02f)
+        assertEquals(0.7f, (rearView.top + rearView.bottom) / 2f, 0.02f)
+
+        val frontVisible = TouchMapping.visibleRect(frontActive, 1440, 1080, 1f)
+        val frontBox = TouchMapping.mapToVisible(0.25f, 0.4f, 270, true, frontVisible)
+        val frontView = TouchMapping.sensorRectToView(frontBox, frontVisible, 270, true)
+        assertEquals(0.25f, (frontView.left + frontView.right) / 2f, 0.02f)
+        assertEquals(0.4f, (frontView.top + frontView.bottom) / 2f, 0.02f)
+    }
+
     @Test fun rear90Corners() {
         // Visible field is (0, 6, 4080, 3066) after the 4:3 centre crop.
         // Top-left of the view (0,0) -> sensor point (0, 1): box clamps to left/bottom edges.

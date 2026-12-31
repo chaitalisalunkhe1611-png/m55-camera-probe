@@ -437,63 +437,81 @@ inline float filmicTone(float x) {
     return std::clamp(m, 0.0f, 1.0f);
 }
 
-void downsampleFloat2x(const float* src, int sw, int sh, float* dst, int dw, int dh) {
+// Pass-9 (docs/research-pass-9.md §4A): the LTM pyramid is stored
+// fixed-point (sRGB levels uint16 x65535, Mertens weights uint8 x255) so
+// the half-res gain map coexists with the full-res per-pixel demosaic and
+// the caller-held buffers under the 189 MiB ceiling. Quantisation error
+// (<= 1.6e-5 luminance, < 1 DN after sRGB) is far below the render
+// tolerances. The collapse upsamples the level below on the fly instead
+// of materialising upsampled planes, with the same bilinear coordinates
+// as the old float upsampler.
+
+inline uint16_t quantizeU16(float v) {
+    return static_cast<uint16_t>(std::clamp(std::lround(v * 65535.0f), 0L, 65535L));
+}
+inline uint8_t quantizeU8(float v) {
+    return static_cast<uint8_t>(std::clamp(std::lround(v * 255.0f), 0L, 255L));
+}
+
+void downsampleU16x2(const uint16_t* src, int sw, int sh, uint16_t* dst, int dw, int dh) {
     auto worker = [&](int tIdx) {
         const int yStart = (dh * tIdx) / kNumThreads;
         const int yEnd = (dh * (tIdx + 1)) / kNumThreads;
         for (int y = yStart; y < yEnd; ++y) {
             const int sy0 = y * 2;
             const int sy1 = std::min(sy0 + 1, sh - 1);
-            const float* r0 = src + static_cast<size_t>(sy0) * sw;
-            const float* r1 = src + static_cast<size_t>(sy1) * sw;
-            float* out = dst + static_cast<size_t>(y) * dw;
-            int x = 0;
-#if defined(__ARM_NEON) || defined(__aarch64__)
-            for (; x + 4 <= dw && 2 * x + 8 <= sw; x += 4) {
-                const float32x4x2_t a = vld2q_f32(r0 + 2 * x);
-                const float32x4x2_t b = vld2q_f32(r1 + 2 * x);
-                const float32x4_t s = vaddq_f32(
-                    vaddq_f32(a.val[0], a.val[1]), vaddq_f32(b.val[0], b.val[1]));
-                vst1q_f32(out + x, vmulq_f32(s, vdupq_n_f32(0.25f)));
-            }
-#endif
-            for (; x < dw; ++x) {
+            const uint16_t* r0 = src + static_cast<size_t>(sy0) * sw;
+            const uint16_t* r1 = src + static_cast<size_t>(sy1) * sw;
+            uint16_t* out = dst + static_cast<size_t>(y) * dw;
+            for (int x = 0; x < dw; ++x) {
                 const int sx0 = x * 2;
                 const int sx1 = std::min(sx0 + 1, sw - 1);
-                out[x] = 0.25f * (r0[sx0] + r0[sx1] + r1[sx0] + r1[sx1]);
+                out[x] = quantizeU16((float(r0[sx0]) + float(r0[sx1]) + float(r1[sx0]) + float(r1[sx1])) *
+                                     (0.25f / 65535.0f));
             }
         }
     };
     m55::parallel(worker);
 }
 
-void upsampleFloatBilinear(const float* src, int sw, int sh, float* dst, int dw, int dh) {
+void downsampleU8x2(const uint8_t* src, int sw, int sh, uint8_t* dst, int dw, int dh) {
     auto worker = [&](int tIdx) {
         const int yStart = (dh * tIdx) / kNumThreads;
         const int yEnd = (dh * (tIdx + 1)) / kNumThreads;
-        const float scaleX = static_cast<float>(sw) / static_cast<float>(dw);
-        const float scaleY = static_cast<float>(sh) / static_cast<float>(dh);
         for (int y = yStart; y < yEnd; ++y) {
-            float fy = (static_cast<float>(y) + 0.5f) * scaleY - 0.5f;
-            int y0 = std::clamp(static_cast<int>(std::floor(fy)), 0, sh - 1);
-            int y1 = std::min(y0 + 1, sh - 1);
-            float wy = std::clamp(fy - static_cast<float>(y0), 0.0f, 1.0f);
-            const float* r0 = src + static_cast<size_t>(y0) * sw;
-            const float* r1 = src + static_cast<size_t>(y1) * sw;
-            float* out = dst + static_cast<size_t>(y) * dw;
+            const int sy0 = y * 2;
+            const int sy1 = std::min(sy0 + 1, sh - 1);
+            const uint8_t* r0 = src + static_cast<size_t>(sy0) * sw;
+            const uint8_t* r1 = src + static_cast<size_t>(sy1) * sw;
+            uint8_t* out = dst + static_cast<size_t>(y) * dw;
             for (int x = 0; x < dw; ++x) {
-                float fx = (static_cast<float>(x) + 0.5f) * scaleX - 0.5f;
-                int x0 = std::clamp(static_cast<int>(std::floor(fx)), 0, sw - 1);
-                int x1 = std::min(x0 + 1, sw - 1);
-                float wx = std::clamp(fx - static_cast<float>(x0), 0.0f, 1.0f);
-                float top = r0[x0] + (r0[x1] - r0[x0]) * wx;
-                float bot = r1[x0] + (r1[x1] - r1[x0]) * wx;
-                out[x] = top + (bot - top) * wy;
+                const int sx0 = x * 2;
+                const int sx1 = std::min(sx0 + 1, sw - 1);
+                out[x] = quantizeU8((float(r0[sx0]) + float(r0[sx1]) + float(r1[sx0]) + float(r1[sx1])) *
+                                    (0.25f / 255.0f));
             }
         }
     };
     m55::parallel(worker);
 }
+
+// Bilinear sample of a uint16 plane in normalised [0,1] units; fx/fy are
+// source-space coordinates (caller maps destination pixel centres exactly
+// like the previous float upsampler: f = (dst + 0.5) * (srcSize/dstSize) - 0.5).
+inline float sampleU16Norm(const uint16_t* src, int sw, int sh, float fx, float fy) {
+    const int x0 = std::clamp(static_cast<int>(std::floor(fx)), 0, sw - 1);
+    const int x1 = std::min(x0 + 1, sw - 1);
+    const float wx = std::clamp(fx - static_cast<float>(x0), 0.0f, 1.0f);
+    const int y0 = std::clamp(static_cast<int>(std::floor(fy)), 0, sh - 1);
+    const int y1 = std::min(y0 + 1, sh - 1);
+    const float wy = std::clamp(fy - static_cast<float>(y0), 0.0f, 1.0f);
+    const float top = float(src[static_cast<size_t>(y0) * sw + x0]) * (1.0f - wx) +
+                      float(src[static_cast<size_t>(y0) * sw + x1]) * wx;
+    const float bot = float(src[static_cast<size_t>(y1) * sw + x0]) * (1.0f - wx) +
+                      float(src[static_cast<size_t>(y1) * sw + x1]) * wx;
+    return (top + (bot - top) * wy) * (1.0f / 65535.0f);
+}
+
 
 // Clip strengths per channel, examining exactly the Bayer sites demosaicQuad
 // reads (GBRG quad at the even coordinate (px, py); mirror at the border).
@@ -538,9 +556,9 @@ void renderPreviewLocalToneMap(
     const float invRange = 1.0f / static_cast<float>(std::max(1, whiteLevel - blackLevel));
 
     // Level 0 virtual exposures (luminance domain): short (highlight-safe) & long (shadow-lift)
-    std::vector<float> eShort0(n0);
-    std::vector<float> eLong0(n0);
-    std::vector<float> wShort0(n0);
+    std::vector<uint16_t> eShort0(n0);
+    std::vector<uint16_t> eLong0(n0);
+    std::vector<uint8_t> wShort0(n0);
 
     {
         auto worker = [&](int tIdx) {
@@ -572,9 +590,9 @@ void renderPreviewLocalToneMap(
                     // Extra protection for bright highlights so lamps don't blow out
                     if (lum > 0.35f) ws *= 1.8f;
 
-                    eShort0[rowOff + px] = sVal;
-                    eLong0[rowOff + px] = lVal;
-                    wShort0[rowOff + px] = ws / (ws + wl);
+                    eShort0[rowOff + px] = quantizeU16(sVal);
+                    eLong0[rowOff + px] = quantizeU16(lVal);
+                    wShort0[rowOff + px] = quantizeU8(ws / (ws + wl));
                 };
                 // Pass-6 plane row demosaic for interior 8-quad chunks
                 // (docs/research-pass-6.md §2.1); borders/tails keep the
@@ -609,7 +627,8 @@ void renderPreviewLocalToneMap(
         lh[k] = std::max(1, lh[k - 1] / 2);
     }
 
-    std::vector<float> gS[kLevels], gL[kLevels], gW[kLevels];
+    std::vector<uint16_t> gS[kLevels], gL[kLevels];
+    std::vector<uint8_t> gW[kLevels];
     gS[0] = std::move(eShort0);
     gL[0] = std::move(eLong0);
     gW[0] = std::move(wShort0);
@@ -619,78 +638,94 @@ void renderPreviewLocalToneMap(
         gS[k].resize(nk);
         gL[k].resize(nk);
         gW[k].resize(nk);
-        downsampleFloat2x(gS[k - 1].data(), lw[k - 1], lh[k - 1], gS[k].data(), lw[k], lh[k]);
-        downsampleFloat2x(gL[k - 1].data(), lw[k - 1], lh[k - 1], gL[k].data(), lw[k], lh[k]);
-        downsampleFloat2x(gW[k - 1].data(), lw[k - 1], lh[k - 1], gW[k].data(), lw[k], lh[k]);
+        downsampleU16x2(gS[k - 1].data(), lw[k - 1], lh[k - 1], gS[k].data(), lw[k], lh[k]);
+        downsampleU16x2(gL[k - 1].data(), lw[k - 1], lh[k - 1], gL[k].data(), lw[k], lh[k]);
+        downsampleU8x2(gW[k - 1].data(), lw[k - 1], lh[k - 1], gW[k].data(), lw[k], lh[k]);
     }
 
     // Blend coarsest base level
-    std::vector<float> fused(static_cast<size_t>(lw[kLevels - 1]) * lh[kLevels - 1]);
+    std::vector<uint16_t> fused(static_cast<size_t>(lw[kLevels - 1]) * lh[kLevels - 1]);
     {
         const size_t nb = fused.size();
-        const float* sB = gS[kLevels - 1].data();
-        const float* lB = gL[kLevels - 1].data();
-        const float* wB = gW[kLevels - 1].data();
+        const uint16_t* sB = gS[kLevels - 1].data();
+        const uint16_t* lB = gL[kLevels - 1].data();
+        const uint8_t* wB = gW[kLevels - 1].data();
         for (size_t i = 0; i < nb; ++i) {
-            float w = wB[i];
-            fused[i] = w * sB[i] + (1.0f - w) * lB[i];
+            const float w = float(wB[i]) * (1.0f / 255.0f);
+            fused[i] = quantizeU16(w * (float(sB[i]) * (1.0f / 65535.0f)) +
+                                   (1.0f - w) * (float(lB[i]) * (1.0f / 65535.0f)));
         }
     }
 
-    // Collapse Laplacian pyramid from level kLevels-2 down to 0
+    // Collapse Laplacian pyramid from level kLevels-2 down to 0, sampling
+    // the level below on the fly (no upsampled planes materialised).
     for (int k = kLevels - 2; k >= 0; --k) {
-        const size_t nk = static_cast<size_t>(lw[k]) * lh[k];
-        std::vector<float> upFused(nk);
-        std::vector<float> upS(nk);
-        std::vector<float> upL(nk);
-        upsampleFloatBilinear(fused.data(), lw[k + 1], lh[k + 1], upFused.data(), lw[k], lh[k]);
-        upsampleFloatBilinear(gS[k + 1].data(), lw[k + 1], lh[k + 1], upS.data(), lw[k], lh[k]);
-        upsampleFloatBilinear(gL[k + 1].data(), lw[k + 1], lh[k + 1], upL.data(), lw[k], lh[k]);
-
-        const float* curS = gS[k].data();
-        const float* curL = gL[k].data();
-        const float* curW = gW[k].data();
+        const int sw = lw[k + 1], sh = lh[k + 1];
+        const int dw = lw[k], dh = lh[k];
+        const float scaleX = static_cast<float>(sw) / static_cast<float>(dw);
+        const float scaleY = static_cast<float>(sh) / static_cast<float>(dh);
+        std::vector<uint16_t> upFused(static_cast<size_t>(dw) * dh);
+        const uint16_t* prevFused = fused.data();
+        const uint16_t* curS = gS[k].data();
+        const uint16_t* curL = gL[k].data();
+        const uint8_t* curW = gW[k].data();
         // Slight local contrast boost on fine detail band (k == 0)
         const float detailGain = (k == 0) ? 1.08f : 1.0f;
 
         auto worker = [&](int tIdx) {
-            const size_t start = (nk * tIdx) / kNumThreads;
-            const size_t end = (nk * (tIdx + 1)) / kNumThreads;
-            for (size_t i = start; i < end; ++i) {
-                float lapS = curS[i] - upS[i];
-                float lapL = curL[i] - upL[i];
-                float w = curW[i];
-                float lapFused = (w * lapS + (1.0f - w) * lapL) * detailGain;
-                upFused[i] = std::clamp(upFused[i] + lapFused, 0.0f, 1.0f);
+            const int yStart = (dh * tIdx) / kNumThreads;
+            const int yEnd = (dh * (tIdx + 1)) / kNumThreads;
+            for (int y = yStart; y < yEnd; ++y) {
+                const float fy = (static_cast<float>(y) + 0.5f) * scaleY - 0.5f;
+                uint16_t* out = upFused.data() + static_cast<size_t>(y) * dw;
+                const size_t rowOff = static_cast<size_t>(y) * dw;
+                for (int x = 0; x < dw; ++x) {
+                    const float fx = (static_cast<float>(x) + 0.5f) * scaleX - 0.5f;
+                    const float upS = sampleU16Norm(gS[k + 1].data(), sw, sh, fx, fy);
+                    const float upL = sampleU16Norm(gL[k + 1].data(), sw, sh, fx, fy);
+                    const float upF = sampleU16Norm(prevFused, sw, sh, fx, fy);
+                    const size_t i = rowOff + static_cast<size_t>(x);
+                    const float lapS = float(curS[i]) * (1.0f / 65535.0f) - upS;
+                    const float lapL = float(curL[i]) * (1.0f / 65535.0f) - upL;
+                    const float w = float(curW[i]) * (1.0f / 255.0f);
+                    const float lapFused = (w * lapS + (1.0f - w) * lapL) * detailGain;
+                    out[x] = quantizeU16(std::clamp(upF + lapFused, 0.0f, 1.0f));
+                }
             }
         };
         m55::parallel(worker);
 
         fused = std::move(upFused);
-        gS[k + 1].clear();
-        gL[k + 1].clear();
-        gW[k + 1].clear();
+        std::vector<uint16_t>().swap(gS[k + 1]);
+        std::vector<uint16_t>().swap(gL[k + 1]);
+        std::vector<uint8_t>().swap(gW[k + 1]);
     }
 
-    // Reconstruct color RGB from fused sRGB luminance while preserving natural chromaticity
+    // Pass-9 full-resolution reconstruction (docs §4A.2): per-pixel MHC
+    // demosaic + site shading/WB/clip/CCM, scaled by the bilinearly
+    // upsampled fused gain target exactly as the half-res path did.
+    const uint16_t* gainMap = fused.data();
     auto colorWorker = [&](int tIdx) {
-        const int yStart = (ph * tIdx) / kNumThreads;
-        const int yEnd = (ph * (tIdx + 1)) / kNumThreads;
-        for (int py = yStart; py < yEnd; ++py) {
-
-            const float* fRow = fused.data() + static_cast<size_t>(py) * pw;
-            uint8_t* dst = outRgba + static_cast<size_t>(py) * pw * 4;
-            auto emitQuad = [&](int px, float r, float g, float b) {
-                const int x = px * 2;
-                m55::applyQuadShading(shading, x, py*2, r, g, b);
+        const int yStart = (height * tIdx) / kNumThreads;
+        const int yEnd = (height * (tIdx + 1)) / kNumThreads;
+        const float scaleX = static_cast<float>(pw) / static_cast<float>(width);
+        const float scaleY = static_cast<float>(ph) / static_cast<float>(height);
+        for (int y = yStart; y < yEnd; ++y) {
+            const float fy = (static_cast<float>(y) + 0.5f) * scaleY - 0.5f;
+            uint8_t* dst = outRgba + static_cast<size_t>(y) * width * 4;
+            for (int x = 0; x < width; ++x) {
+                float r, g, b;
+                m55::demosaicMhc5x5(mergedRaw, width, height, x, y, blackLevel, invRange, r, g, b);
+                m55::applySiteShading(shading, x, y, r, g, b);
                 r*=rGain; g*=gGain; b*=bGain;
                 m55::highlightChromaRollOff(r, g, b,
-                                 clipStrengthsAt(mergedRaw, clipPlane, width, height, x, py * 2,
-                                                 blackLevel, whiteLevel));
+                             clipStrengthsAt(mergedRaw, clipPlane, width, height, x & ~1, y & ~1,
+                                             blackLevel, whiteLevel));
                 m55::applyColor(ccm, r, g, b);
 
                 float lumLin = 0.2126f * r + 0.7152f * g + 0.0722f * b;
-                float targetSrgb = fRow[px];
+                const float fx = (static_cast<float>(x) + 0.5f) * scaleX - 0.5f;
+                float targetSrgb = sampleU16Norm(gainMap, pw, ph, fx, fy);
                 // Invert sRGB roughly (pow 2.2) to get target linear luminance ratio
                 float targetLin = std::pow(targetSrgb, 2.2f);
                 float ratio = (lumLin > 1e-5f) ? (targetLin / lumLin) : 0.0f;
@@ -701,32 +736,18 @@ void renderPreviewLocalToneMap(
                 float gOut = linearToSrgb(g * ratio);
                 float bOut = linearToSrgb(b * ratio);
 
-                dst[px * 4 + 0] = static_cast<uint8_t>(std::clamp(rOut * 255.0f + 0.5f, 0.0f, 255.0f));
-                dst[px * 4 + 1] = static_cast<uint8_t>(std::clamp(gOut * 255.0f + 0.5f, 0.0f, 255.0f));
-                dst[px * 4 + 2] = static_cast<uint8_t>(std::clamp(bOut * 255.0f + 0.5f, 0.0f, 255.0f));
-                dst[px * 4 + 3] = 255;
-            };
-            for (int px = 0; px < pw; ) {
-                const int x = px * 2;
-                if (px + 8 <= pw && m55::quadRow8InBounds(width, height, x, py * 2)) {
-                    float rr[8], gg[8], bb[8];
-                    m55::demosaicQuadRow8(mergedRaw, width, x, py * 2,
-                                          blackLevel, invRange, rr, gg, bb);
-                    for (int k = 0; k < 8; ++k) emitQuad(px + k, rr[k], gg[k], bb[k]);
-                    px += 8;
-                } else {
-                    float r, g, b;
-                    m55::demosaicQuad(mergedRaw, width, height, x, py*2, blackLevel, invRange, r, g, b);
-                    emitQuad(px, r, g, b);
-                    ++px;
-                }
+                dst[x * 4 + 0] = static_cast<uint8_t>(std::clamp(rOut * 255.0f + 0.5f, 0.0f, 255.0f));
+                dst[x * 4 + 1] = static_cast<uint8_t>(std::clamp(gOut * 255.0f + 0.5f, 0.0f, 255.0f));
+                dst[x * 4 + 2] = static_cast<uint8_t>(std::clamp(bOut * 255.0f + 0.5f, 0.0f, 255.0f));
+                dst[x * 4 + 3] = 255;
             }
         }
     };
     m55::parallel(colorWorker);
 }
 
-// Fast global filmic fallback (Phase 2 curve, selectable via LTM toggle)
+// Fast global filmic fallback (Phase 2 curve, selectable via LTM toggle).
+// Pass-9: full-resolution per-pixel MHC demosaic (docs §4A.2).
 void renderPreviewGlobalFilmic(
     const uint16_t* mergedRaw,
     int width,
@@ -741,8 +762,6 @@ void renderPreviewGlobalFilmic(
     const uint8_t* clipPlane,
     uint8_t* outRgba
 ) {
-    const int pw = width / 2;
-    const int ph = height / 2;
     const float invRange = 1.0f / static_cast<float>(std::max(1, whiteLevel - blackLevel));
 
     constexpr int kLutSize = 4096;
@@ -754,43 +773,28 @@ void renderPreviewGlobalFilmic(
     }
 
     auto worker = [&](int tIdx) {
-        const int yStart = (ph * tIdx) / kNumThreads;
-        const int yEnd = (ph * (tIdx + 1)) / kNumThreads;
-        for (int py = yStart; py < yEnd; ++py) {
-
-            uint8_t* dst = outRgba + static_cast<size_t>(py) * pw * 4;
-            auto emitQuad = [&](int px, float r, float g, float b) {
-                int x = px * 2;
-                m55::applyQuadShading(shading, x, py*2, r, g, b);
+        const int yStart = (height * tIdx) / kNumThreads;
+        const int yEnd = (height * (tIdx + 1)) / kNumThreads;
+        for (int y = yStart; y < yEnd; ++y) {
+            uint8_t* dst = outRgba + static_cast<size_t>(y) * width * 4;
+            for (int x = 0; x < width; ++x) {
+                float r, g, b;
+                m55::demosaicMhc5x5(mergedRaw, width, height, x, y, blackLevel, invRange, r, g, b);
+                m55::applySiteShading(shading, x, y, r, g, b);
                 r*=rGain; g*=gGain; b*=bGain;
                 m55::highlightChromaRollOff(r, g, b,
-                                 clipStrengthsAt(mergedRaw, clipPlane, width, height, x, py * 2,
-                                                 blackLevel, whiteLevel));
+                             clipStrengthsAt(mergedRaw, clipPlane, width, height, x & ~1, y & ~1,
+                                             blackLevel, whiteLevel));
                 m55::applyColor(ccm, r, g, b);
 
                 int ri = std::clamp(static_cast<int>(r * (kLutSize - 1)), 0, kLutSize - 1);
                 int gi = std::clamp(static_cast<int>(g * (kLutSize - 1)), 0, kLutSize - 1);
                 int bi = std::clamp(static_cast<int>(b * (kLutSize - 1)), 0, kLutSize - 1);
 
-                dst[px * 4 + 0] = gammaLut[ri];
-                dst[px * 4 + 1] = gammaLut[gi];
-                dst[px * 4 + 2] = gammaLut[bi];
-                dst[px * 4 + 3] = 255;
-            };
-            for (int px = 0; px < pw; ) {
-                const int x = px * 2;
-                if (px + 8 <= pw && m55::quadRow8InBounds(width, height, x, py * 2)) {
-                    float rr[8], gg[8], bb[8];
-                    m55::demosaicQuadRow8(mergedRaw, width, x, py * 2,
-                                          blackLevel, invRange, rr, gg, bb);
-                    for (int k = 0; k < 8; ++k) emitQuad(px + k, rr[k], gg[k], bb[k]);
-                    px += 8;
-                } else {
-                    float r, g, b;
-                    m55::demosaicQuad(mergedRaw, width, height, x, py*2, blackLevel, invRange, r, g, b);
-                    emitQuad(px, r, g, b);
-                    ++px;
-                }
+                dst[x * 4 + 0] = gammaLut[ri];
+                dst[x * 4 + 1] = gammaLut[gi];
+                dst[x * 4 + 2] = gammaLut[bi];
+                dst[x * 4 + 3] = 255;
             }
         }
     };
@@ -1385,9 +1389,9 @@ Java_com_m55_camera_night_NightBurstProcessor_nativeMergeAndFinish(
     parseNoiseProfiles(env, noiseProfiles, numFrames, noise, calibrated);
 
     const jlong numPixels = static_cast<jlong>(w) * h;
-    // Preview is half resolution RGBA. Validate signed capacities before conversion.
+    // Pass-9: preview RGBA is full resolution. Validate signed capacities before conversion.
     if (env->GetDirectBufferCapacity(outMergedRawBuffer) < numPixels * 2 ||
-        env->GetDirectBufferCapacity(outPreviewRgbaBuffer) < numPixels) return -1;
+        env->GetDirectBufferCapacity(outPreviewRgbaBuffer) < numPixels * 4) return -1;
     auto* outRaw = static_cast<uint16_t*>(env->GetDirectBufferAddress(outMergedRawBuffer));
     auto* outRgba = static_cast<uint8_t*>(env->GetDirectBufferAddress(outPreviewRgbaBuffer));
     if (!outRaw || !outRgba || reinterpret_cast<uintptr_t>(outRaw) % alignof(uint16_t)) return -1;
@@ -1562,7 +1566,11 @@ Java_com_m55_camera_night_NightBurstProcessor_nativeMergeAndFinish(
         int(std::count(calibrated, calibrated+numFrames, true))
     );
 
-    m55::chromaDenoise(outRgba, w/2, h/2);
+    // Pass-9: clamped unsharp first, strip-tiled chroma denoise last (the
+    // denoise preserves luma exactly, so sharpening survives while the
+    // amplified chroma noise is cleaned).
+    m55::applyUnsharpMask(outRgba, w, h);
+    m55::chromaDenoiseStriped(outRgba, w, h);
     return static_cast<jint>(refIdx);
 } catch (...) {
     return -1;
@@ -1602,7 +1610,7 @@ Java_com_m55_camera_night_AebFusion_nativeFuseBracket(
         frames[f] = data;
     }
     const jlong numPixels = static_cast<jlong>(width) * height;
-    if (env->GetDirectBufferCapacity(outPreviewRgba) < numPixels) return JNI_FALSE;
+    if (env->GetDirectBufferCapacity(outPreviewRgba) < numPixels * 4) return JNI_FALSE;
     auto* outRgba = static_cast<uint8_t*>(env->GetDirectBufferAddress(outPreviewRgba));
     if (!outRgba) return JNI_FALSE;
 
@@ -1631,8 +1639,10 @@ Java_com_m55_camera_night_AebFusion_nativeFuseBracket(
     if (!ok) return JNI_FALSE;
     // Pass-5 parity with the Night merge (which already calls this): the
     // fused companion JPEG must not keep the long frame's amplified shadow
-    // chroma noise. One half-size RGBA copy (12.58 MB transient).
-    m55::chromaDenoise(outRgba, width / 2, height / 2);
+    // chroma noise. Pass-9: strip-tiled at full resolution (bounded temp),
+    // plus the same clamped unsharp as the Night path.
+    m55::applyUnsharpMask(outRgba, width, height);
+    m55::chromaDenoiseStriped(outRgba, width, height);
     return JNI_TRUE;
 } catch (...) {
     return JNI_FALSE;

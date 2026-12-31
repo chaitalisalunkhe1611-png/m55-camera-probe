@@ -106,6 +106,8 @@ internal class CameraRequests(val caps: LensCapabilities, val chars: CameraChara
         still: Boolean = false,
         burst: Exposure? = null,
         trigger: Int? = null,
+        precapture: Boolean = false,
+        faceAeRegion: MeteringRectangle? = null,
     ) {
         val video = state.captureMode.isVideo
         val quality = if (video) state.video.format?.quality else null
@@ -149,10 +151,30 @@ internal class CameraRequests(val caps: LensCapabilities, val chars: CameraChara
             b.set(CaptureRequest.SENSOR_EXPOSURE_TIME, ns)
             if (quality != null) b.set(CaptureRequest.SENSOR_FRAME_DURATION, quality.frameNs)
         } else {
-            b.set(CaptureRequest.CONTROL_AE_MODE, Meta.CONTROL_AE_MODE_ON)
+            // Pass-9 rear flash (docs §4C): single stills (or the one-shot
+            // precapture frame) in PHOTO/PORTRAIT map the flash pick onto
+            // the AE mode; manual exposure, bursts and video never carry it.
+            // The mapping itself is dump-gated in FlashPolicy (hardware +
+            // advertised AE modes); OFF keeps the plain AE_ON behaviour.
+            val flashAeMode = if ((still || precapture) && burst == null && !video &&
+                (state.captureMode == CaptureMode.PHOTO || state.captureMode == CaptureMode.PORTRAIT)
+            ) {
+                FlashPolicy.aeModeOrNull(
+                    state.flashMode, caps.hasFlashHardware,
+                    caps.aeFlashAutoAvailable, caps.aeFlashAlwaysAvailable,
+                )
+            } else {
+                null
+            }
+            b.set(CaptureRequest.CONTROL_AE_MODE, flashAeMode ?: Meta.CONTROL_AE_MODE_ON)
             b.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, controls.evIndex)
             b.set(CaptureRequest.CONTROL_AE_LOCK, controls.aeAfLocked)
             region?.takeIf { caps.maxAeRegions > 0 }?.let { b.set(CaptureRequest.CONTROL_AE_REGIONS, arrayOf(it)) }
+            // Face-AE feed (docs §4C): only when no manual tap region is
+            // active. Inert on SM-M556B (maxAeRegions == 0 on both lenses).
+            if (region == null && faceAeRegion != null && caps.maxAeRegions > 0 && !manual) {
+                b.set(CaptureRequest.CONTROL_AE_REGIONS, arrayOf(faceAeRegion))
+            }
         }
 
         val focus = controls.focusDistance ?: lockedFocus ?: meteredFocus.takeIf { burst != null }
@@ -191,6 +213,11 @@ internal class CameraRequests(val caps: LensCapabilities, val chars: CameraChara
             (state.captureMode == CaptureMode.NIGHT || state.captureMode == CaptureMode.AEB)
         ) {
             b.set(CaptureRequest.STATISTICS_LENS_SHADING_MAP_MODE, Meta.STATISTICS_LENS_SHADING_MAP_MODE_ON)
+        }
+        // Pass 9 face tracking (docs §4C): SIMPLE mode wherever advertised,
+        // never in bursts (frame pacing) — preview, stills and video alike.
+        if (burst == null && caps.faceDetectSimpleAvailable) {
+            b.set(CaptureRequest.STATISTICS_FACE_DETECT_MODE, Meta.STATISTICS_FACE_DETECT_MODE_SIMPLE)
         }
         // Pass 5: lateral-aberration correction on single-frame ISP-JPEG
         // stills only (docs/research-pass-5.md §2.4). Bursts (burst != null:

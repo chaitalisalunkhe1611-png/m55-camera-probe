@@ -91,6 +91,8 @@ class QueueManifest(
     val outputs: MutableList<OutputMeta> = mutableListOf(),
     var lastError: String? = null,
     var dngPhaseDone: Boolean = false,
+    /** Pass 9: selfie-mirror the rendered JPEG (front jobs only; absent in older manifests). */
+    val mirrorFront: Boolean = false,
 ) {
     fun outputNamed(name: String): OutputMeta? = outputs.firstOrNull { it.name == name }
 
@@ -198,6 +200,7 @@ object QueueManifestCodec {
         key("shadingWidth"); sb.append(m.shadingWidth); sb.append(',')
         key("shadingHeight"); sb.append(m.shadingHeight); sb.append(',')
         key("localToneMapping"); sb.append(m.localToneMapping); sb.append(',')
+        key("mirrorFront"); sb.append(m.mirrorFront); sb.append(',')
         key("dngPhaseDone"); sb.append(m.dngPhaseDone); sb.append(',')
         key("lastError"); str(m.lastError); sb.append(',')
         key("exposuresUnit"); floats(m.exposuresUnit); sb.append(',')
@@ -319,6 +322,7 @@ object QueueManifestCodec {
             frames = frames,
             exposuresUnit = flts("exposuresUnit"),
             localToneMapping = bool("localToneMapping"),
+            mirrorFront = (root["mirrorFront"] as? Boolean) ?: false,
             outputs = outputs,
             lastError = optStr("lastError"),
             dngPhaseDone = bool("dngPhaseDone"),

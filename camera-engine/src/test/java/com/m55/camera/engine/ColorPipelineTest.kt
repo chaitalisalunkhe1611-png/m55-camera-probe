@@ -26,6 +26,43 @@ class ColorPipelineTest {
         assertEquals(1f, b, 0.02f)
     }
 
+    @Test fun frontStaticChainRendersNeutral() {
+        // Pass-9: the front lens has its own dump forward matrices; the
+        // static chain through them must still send (1,1,1) to neutral.
+        val m = ColorPipeline.matrix(
+            perShotTransform = null,
+            forwardD65 = ColorPipeline.M55_FRONT_FORWARD_D65,
+            forwardStdA = ColorPipeline.M55_FRONT_FORWARD_STD_A,
+            redGain = 1.6f, blueGain = 1.6f,
+        )
+        assertNotNull(m)
+        assertEquals(1f, m!![0] + m[1] + m[2], 0.02f)
+        assertEquals(1f, m[3] + m[4] + m[5], 0.02f)
+        assertEquals(1f, m[6] + m[7] + m[8], 0.02f)
+    }
+
+    @Test fun frontTungstenEndpointUsesFrontStdA() {
+        val xyzD50ToSrgb = floatArrayOf(
+            3.1338561f, -1.6168667f, -0.4906146f,
+            -0.9787684f, 1.9161415f, 0.0334540f,
+            0.0719453f, -0.2289914f, 1.4052427f,
+        )
+        val aComposed = ColorPipeline.multiply(xyzD50ToSrgb, ColorPipeline.M55_FRONT_FORWARD_STD_A)
+        val m = ColorPipeline.matrix(
+            null, ColorPipeline.M55_FRONT_FORWARD_D65, ColorPipeline.M55_FRONT_FORWARD_STD_A,
+            redGain = 0.5f, greenGain = 1f, blueGain = 4f,
+        )
+        assertArrayEquals(aComposed, m!!, 1e-6f)
+    }
+
+    @Test fun frontIlluminantAnchorIsExact() {
+        // The calibration triple maps to t = 0 through the front matrix too.
+        assertEquals(0f, ColorPipeline.illuminantT(1.6f, 1f, 1.6f, ColorPipeline.M55_FRONT_FORWARD_D65), 0f)
+        // Front and rear matrices are distinct measurements, not copies.
+        assertFalse(ColorPipeline.M55_FRONT_FORWARD_D65.contentEquals(ColorPipeline.M55_FORWARD_D65))
+        assertFalse(ColorPipeline.M55_FRONT_FORWARD_STD_A.contentEquals(ColorPipeline.M55_FORWARD_STD_A))
+    }
+
     @Test fun perShotTransformWinsOverStaticMatrices() {
         val perShot = FloatArray(9) { 0.5f }
         val m = ColorPipeline.matrix(perShot, redGain = 1f, blueGain = 2f)

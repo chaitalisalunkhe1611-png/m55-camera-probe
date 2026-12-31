@@ -119,6 +119,36 @@ object HalJpegLooker {
         }
     }
 
+    /**
+     * Pass-9 selfie mirror for HAL JPEGs (docs §4B): decode upright
+     * (ImageDecoder honours EXIF), flip rows in place, re-encode q97 and
+     * copy the photographic EXIF with orientation rewritten to NORMAL —
+     * the same temp-file pattern as [applyLookJpeg]. The caller owns the
+     * HeavyWorkGate decision (this helper does not take it).
+     */
+    fun mirrorJpeg(context: Context, jpeg: ByteArray): ByteArray {
+        val bitmap = ImageDecoder.decodeBitmap(ImageDecoder.createSource(jpeg)) { decoder, _, _ ->
+            decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+            decoder.isMutableRequired = true
+            decoder.setTargetColorSpace(ColorSpace.get(ColorSpace.Named.SRGB))
+        }
+        try {
+            SelfieMirror.flipBitmapHorizontal(bitmap)
+            val tmp = File(context.cacheDir, "mirror_${System.nanoTime()}.jpg")
+            try {
+                tmp.outputStream().use { out ->
+                    check(bitmap.compress(Bitmap.CompressFormat.JPEG, 97, out)) { "Mirror encode failed" }
+                }
+                copyExif(jpeg, tmp)
+                return tmp.readBytes()
+            } finally {
+                tmp.delete()
+            }
+        } finally {
+            bitmap.recycle()
+        }
+    }
+
     private val COPIED_TAGS = listOf(
         ExifInterface.TAG_DATETIME,
         ExifInterface.TAG_DATETIME_ORIGINAL,

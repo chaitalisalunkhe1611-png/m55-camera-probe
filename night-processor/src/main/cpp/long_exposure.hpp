@@ -45,6 +45,8 @@ public:
     }
 
     int frameCount() const { return count_; }
+    int width() const { return w_; }
+    int height() const { return h_; }
     bool trails() const { return trails_; }
     size_t bytesHeld() const { return sum_.size() * 4 + peak_.size() * 2; }
 
@@ -243,27 +245,28 @@ private:
         }
     }
 
+    // Pass-9: full-resolution per-pixel MHC demosaic (docs §4A.5); the
+    // plain sRGB tone of pass 8 is unchanged (no LTM/CCM invented here).
     void renderRgba(const uint16_t* mosaic, uint8_t* rgba, float rGain, float gGain, float bGain) {
-        const int pw = w_ / 2, ph = h_ / 2;
         const int blackScalar = (black_[0] + black_[1] + black_[2] + black_[3] + 2) / 4;
         const float inv = 1.0f / float(std::max(1, white_ - blackScalar));
+        auto enc = [](float v) -> uint8_t {
+            const float c = std::clamp(v, 0.f, 1.f);
+            const float srgb = c <= 0.0031308f ? 12.92f * c : 1.055f * std::pow(c, 1.f / 2.4f) - 0.055f;
+            return static_cast<uint8_t>(std::clamp(srgb, 0.f, 1.f) * 255.f + 0.5f);
+        };
         m55::parallel([&](int t) {
-            const int y0 = ph * t / kNumThreads;
-            const int y1 = ph * (t + 1) / kNumThreads;
-            for (int py = y0; py < y1; ++py) {
-                uint8_t* dst = rgba + static_cast<size_t>(py) * pw * 4;
-                for (int px = 0; px < pw; ++px) {
+            const int y0 = h_ * t / kNumThreads;
+            const int y1 = h_ * (t + 1) / kNumThreads;
+            for (int y = y0; y < y1; ++y) {
+                uint8_t* dst = rgba + static_cast<size_t>(y) * w_ * 4;
+                for (int x = 0; x < w_; ++x) {
                     float r, g, b;
-                    demosaicQuad(mosaic, w_, h_, px * 2, py * 2, blackScalar, inv, r, g, b);
-                    auto enc = [](float v) -> uint8_t {
-                        const float c = std::clamp(v, 0.f, 1.f);
-                        const float srgb = c <= 0.0031308f ? 12.92f * c : 1.055f * std::pow(c, 1.f / 2.4f) - 0.055f;
-                        return static_cast<uint8_t>(std::clamp(srgb, 0.f, 1.f) * 255.f + 0.5f);
-                    };
-                    dst[px * 4] = enc(r * rGain);
-                    dst[px * 4 + 1] = enc(g * gGain);
-                    dst[px * 4 + 2] = enc(b * bGain);
-                    dst[px * 4 + 3] = 255;
+                    m55::demosaicMhc5x5(mosaic, w_, h_, x, y, blackScalar, inv, r, g, b);
+                    dst[x * 4] = enc(r * rGain);
+                    dst[x * 4 + 1] = enc(g * gGain);
+                    dst[x * 4 + 2] = enc(b * bGain);
+                    dst[x * 4 + 3] = 255;
                 }
             }
         });

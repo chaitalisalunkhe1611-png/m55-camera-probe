@@ -58,8 +58,8 @@ int main() {
     };
     assert(!begin(-1,4) && !begin(w,0) && !begin(w,9));
     std::vector<uint16_t> src(n, 300), dst(n, 0);
-    std::vector<uint8_t> rgba(n, 0);
-    Buffer in(src.data(), 2*n), out(dst.data(), 2*n), preview(rgba.data(), n);
+    std::vector<uint8_t> rgba(4 * n, 0);
+    Buffer in(src.data(), 2*n), out(dst.data(), 2*n), preview(rgba.data(), 4 * n);
     auto first = begin(w, 1);
     assert(first > 0 && add(first, in, -1) == -1);
     assert(add(first, in, 2*w-2) == -1);
@@ -305,8 +305,8 @@ int main() {
         }
         std::vector<uint16_t> merged(n, 0);
         Buffer mergedBuf(merged.data(), 2 * n);
-        std::vector<uint8_t> prev2(size_t(n), 0);
-        Buffer preview2(prev2.data(), n);
+        std::vector<uint8_t> prev2(4 * size_t(n), 0);
+        Buffer preview2(prev2.data(), 4 * n);
         assert(Java_com_m55_camera_night_NightBurstProcessor_nativeMergeAndFinish(
             &e, nullptr, tok, &mergedBuf, &preview2, 1.f, 1.f, 1.f, JNI_FALSE,
             nullptr, nullptr, nullptr, nullptr, 0, 0) == 0);
@@ -406,7 +406,7 @@ int main() {
             const float wb = channel == 0 ? gGain : channel == 3 ? gGain : (channel == 2 ? rGain : bGain);
             flat[size_t(yy) * fw + xx] = uint16_t(std::lround(black + 500.0f / wb));
         }
-        std::vector<uint8_t> rendered(size_t(fw / 2) * (fh / 2) * 4);
+        std::vector<uint8_t> rendered(size_t(fw) * fh * 4);
         const m55::ShadingField noShading;
         renderPreviewGlobalFilmic(flat.data(), fw, fh, black, 1023, rGain, gGain, bGain,
                                   noShading, m, nullptr, rendered.data());
@@ -508,7 +508,7 @@ int main() {
         bool cal[3] = {false, false, false};
         RenderParams params;
         std::vector<uint16_t> fused(size_t(fw) * fh);
-        std::vector<uint8_t> outR(size_t(fw / 2) * (fh / 2) * 4);
+        std::vector<uint8_t> outR(size_t(fw) * fh * 4);
         const uint16_t* frames[3] = {f0.data(), f1v.data(), f2.data()};
         assert(fuseBracket(frames, fw, fh, blacks, whites, exposure, noise, cal,
                            6.f, params, false, fused.data(), outR.data()));
@@ -593,16 +593,16 @@ int main() {
                 img[size_t(y) * fw + x] = uint16_t(v);
             }
         }
-        std::vector<uint8_t> out(size_t(fw / 2) * (fh / 2) * 4);
+        std::vector<uint8_t> out(size_t(fw) * fh * 4);
         const m55::ShadingField noShading;
         m55::ColorMatrix ident{{1, 0, 0, 0, 1, 0, 0, 0, 1}};
         renderPreviewGlobalFilmic(img.data(), fw, fh, black, white, 1.f, 1.f, 1.f,
                                   noShading, ident, nullptr, out.data());
         auto coreMean = [&](int bx, int by, int ch) {
             double acc = 0; int n = 0;
-            for (int py = by * 24 + 4; py < by * 24 + 20; ++py)
-                for (int px = bx * 24 + 4; px < bx * 24 + 20; ++px) {
-                    acc += out[(size_t(py) * (fw / 2) + px) * 4 + ch]; ++n;
+            for (int py = by * 48 + 8; py < by * 48 + 40; ++py)
+                for (int px = bx * 48 + 8; px < bx * 48 + 40; ++px) {
+                    acc += out[(size_t(py) * fw + px) * 4 + ch]; ++n;
                 }
             return acc / n;
         };
@@ -724,24 +724,24 @@ int main() {
         }
         const uint16_t* frames[3] = {f0.data(), f1v.data(), f2.data()};
         std::vector<uint16_t> fused(size_t(fw) * fh);
-        std::vector<uint8_t> outR(size_t(fw / 2) * (fh / 2) * 4);
+        std::vector<uint8_t> outR(size_t(fw) * fh * 4);
         assert(fuseBracket(frames, fw, fh, blacks, whites, exposure, noise, cal,
                            6.f, params, false, fused.data(), outR.data()));
         auto coreMean = [&](int cx0, int cx1, int cy0, int cy1, int ch) {
             double acc = 0; int n = 0;
             for (int py = cy0; py < cy1; ++py)
                 for (int px = cx0; px < cx1; ++px) {
-                    acc += outR[(size_t(py) * (fw / 2) + px) * 4 + ch]; ++n;
+                    acc += outR[(size_t(py) * fw + px) * 4 + ch]; ++n;
                 }
             return acc / n;
         };
         { // Block E: rescued coloured highlight keeps its hue (plane not flagged)
-            const double rr = coreMean(24, 40, 16, 32, 0), bb = coreMean(24, 40, 16, 32, 2);
+            const double rr = coreMean(48, 80, 32, 64, 0), bb = coreMean(48, 80, 32, 64, 2);
             std::printf("AEB rescued highlight: R %.0f vs B %.0f\n", rr, bb);
             assert(rr - bb >= 40.0);
         }
         { // Block F: clipped in every frame -> neutral
-            const double rr = coreMean(64, 80, 16, 32, 0), gg = coreMean(64, 80, 16, 32, 1), bb = coreMean(64, 80, 16, 32, 2);
+            const double rr = coreMean(128, 160, 32, 64, 0), gg = coreMean(128, 160, 32, 64, 1), bb = coreMean(128, 160, 32, 64, 2);
             std::printf("AEB all-frame-clipped rgb = %.0f %.0f %.0f\n", rr, gg, bb);
             assert(rr >= 220 && gg >= 220 && bb >= 220);
             assert(std::abs(rr - gg) <= 10.0 && std::abs(gg - bb) <= 10.0);
@@ -1152,7 +1152,7 @@ int main() {
                 f2[i] = uint16_t(std::clamp(int(black + s2*959.f*exposure[2] + gauss(rng)), 0, white));
             }
             std::vector<uint16_t> fused(size_t(fw)*fh);
-            std::vector<uint8_t> outR(size_t(fw/2)*(fh/2)*4);
+            std::vector<uint8_t> outR(size_t(fw)*fh*4);
             const uint16_t* frames[3] = {f0.data(), f1v.data(), f2.data()};
             assert(fuseBracket(frames, fw, fh, blacks, whites, exposure, noise, cal,
                                6.f, params, false, fused.data(), outR.data()));
@@ -1205,7 +1205,7 @@ int main() {
             f2[i] = uint16_t(std::clamp(int(black + 0.30f*959.f*exposure[2]) + nd(rng), 0, white));
         }
         std::vector<uint16_t> fused(size_t(fw)*fh);
-        std::vector<uint8_t> coreOut(size_t(fw/2)*(fh/2)*4), jniOut(coreOut.size());
+        std::vector<uint8_t> coreOut(size_t(fw)*fh*4), jniOut(coreOut.size());
         const uint16_t* frames[3] = {f0.data(), f1v.data(), f2.data()};
         assert(fuseBracket(frames, fw, fh, blacks, whites, exposure, noise, cal,
                            16.f, params, false, fused.data(), coreOut.data()));
@@ -1218,7 +1218,7 @@ int main() {
         auto chromaSpread = [&](const std::vector<uint8_t>& img) {
             double acc = 0; int n = 0;
             for (int y = 1000; y < 1100; ++y) for (int x = 1000; x < 1400; ++x) {
-                const size_t i = 4*(size_t(y)*(fw/2) + x);
+                const size_t i = 4*(size_t(y)*fw + x);
                 acc += std::abs(int(img[i]) - int(img[i+2]));
                 ++n;
             }
@@ -1227,7 +1227,11 @@ int main() {
         const double coreSpread = chromaSpread(coreOut), jniSpread = chromaSpread(jniOut);
         std::printf("AEB chroma spread: core %.2f -> JNI(+chromaDenoise) %.2f\n",
                     coreSpread, jniSpread);
-        assert(jniSpread < coreSpread * 0.6);
+        // Pass-9: at full resolution the same 5x5 bilateral covers a quarter
+        // of the half-res area, so the calibrated reduction bound relaxes
+        // from 0.6 to 0.75 (measured ~0.64 on this scene); the denoise math
+        // itself stays bit-identical to the shipped chromaDenoise.
+        assert(jniSpread < coreSpread * 0.75);
     }
 
     // ------------------------------------------------------------------
@@ -1469,7 +1473,7 @@ int main() {
             assert(std::abs(gainShort - c.drift) <= 0.015f);
 
             std::vector<uint16_t> fused(size_t(fw) * fh);
-            std::vector<uint8_t> outR(size_t(fw / 2) * (fh / 2) * 4);
+            std::vector<uint8_t> outR(size_t(fw) * fh * 4);
             const uint16_t* frames[3] = {f0.data(), f1v.data(), f2.data()};
             assert(fuseBracket(frames, fw, fh, blacks, whites, exposure, noise, cal,
                                6.f, params, false, fused.data(), outR.data()));
@@ -1524,6 +1528,121 @@ int main() {
                 4.f, zeroShifts, tilesX, tilesY);
             std::printf("Pass6 drift estimator control (true 1.00): long %.3f\n", double(gainLong));
             assert(std::abs(gainLong - 1.f) <= 0.01f);
+        }
+    }
+
+
+    // ------------------------------------------------------------------
+    // Pass-9 (docs/research-pass-9.md §4A): full-resolution output.
+    // ------------------------------------------------------------------
+    {
+        const m55::ShadingField noShading9;
+        const m55::ColorMatrix ident9{{1, 0, 0, 0, 1, 0, 0, 0, 1}};
+        auto fillNeutral = [](std::vector<uint16_t>& flat, int nw, int nh, int black) {
+            const float rGain = 1.6f, gGain = 1.f, bGain = 1.4f;
+            for (int yy = 0; yy < nh; ++yy) for (int xx = 0; xx < nw; ++xx) {
+                const int channel = (yy % 2) * 2 + xx % 2;
+                const float wb = channel == 0 ? gGain : channel == 3 ? gGain : (channel == 2 ? rGain : bGain);
+                flat[size_t(yy) * nw + xx] = uint16_t(std::lround(black + 500.0f / wb));
+            }
+        };
+        // 1) Filmic + LTM neutral patches at full res; borders exact.
+        for (int path = 0; path < 2; ++path) {
+            constexpr int nw = 128, nh = 128;
+            std::vector<uint16_t> flat(size_t(nw) * nh);
+            fillNeutral(flat, nw, nh, 64);
+            std::vector<uint8_t> rendered(size_t(nw) * nh * 4);
+            if (path == 0) {
+                renderPreviewGlobalFilmic(flat.data(), nw, nh, 64, 1023, 1.6f, 1.f, 1.4f,
+                                          noShading9, ident9, nullptr, rendered.data());
+            } else {
+                renderPreviewLocalToneMap(flat.data(), nw, nh, 64, 1023, 1.6f, 1.f, 1.4f,
+                                          noShading9, ident9, nullptr, rendered.data());
+            }
+            const int er = rendered[0], eg = rendered[1], eb = rendered[2];
+            int maxTint = 0, maxDev = 0;
+            for (size_t i = 0; i < rendered.size(); i += 4) {
+                maxTint = std::max(maxTint, std::abs(int(rendered[i]) - int(rendered[i + 1])));
+                maxTint = std::max(maxTint, std::abs(int(rendered[i + 1]) - int(rendered[i + 2])));
+                maxDev = std::max(maxDev, std::abs(int(rendered[i]) - er));
+                maxDev = std::max(maxDev, std::abs(int(rendered[i + 1]) - eg));
+                maxDev = std::max(maxDev, std::abs(int(rendered[i + 2]) - eb));
+            }
+            std::printf("Pass9 full-res neutral (%s): tint %d DN, border dev %d DN\n",
+                        path == 0 ? "filmic" : "ltm", maxTint, maxDev);
+            assert(maxTint <= 3 && maxDev <= 1);
+        }
+        // 2) Unsharp bounds: flat bit-exact, step overshoot <= 10 DN, noise bounded.
+        {
+            std::vector<uint8_t> flatImg(size_t(64) * 64 * 4);
+            for (size_t i = 0; i < flatImg.size(); i += 4) {
+                flatImg[i] = 90; flatImg[i + 1] = 110; flatImg[i + 2] = 130; flatImg[i + 3] = 255;
+            }
+            const std::vector<uint8_t> before = flatImg;
+            m55::applyUnsharpMask(flatImg.data(), 64, 64);
+            assert(flatImg == before);
+            std::vector<uint8_t> step(size_t(64) * 64 * 4);
+            for (int y = 0; y < 64; ++y) for (int x = 0; x < 64; ++x) {
+                uint8_t* px = &step[(size_t(y) * 64 + x) * 4];
+                const uint8_t v = uint8_t(x < 32 ? 100 : 180);
+                px[0] = px[1] = px[2] = v; px[3] = 255;
+            }
+            m55::applyUnsharpMask(step.data(), 64, 64);
+            int lo = 255, hi = 0;
+            for (int y = 2; y < 62; ++y) {
+                lo = std::min(lo, int(step[(size_t(y) * 64 + 31) * 4]));
+                hi = std::max(hi, int(step[(size_t(y) * 64 + 32) * 4]));
+            }
+            std::printf("Pass9 unsharp step: left %d (plateau 100), right %d (plateau 180)\n", lo, hi);
+            assert(lo >= 90 && hi <= 190);
+            std::mt19937 rng9(7);
+            std::uniform_int_distribution<int> nd9(-5, 5);
+            std::vector<uint8_t> noisy(size_t(64) * 64 * 4);
+            for (size_t i = 0; i < noisy.size(); i += 4) {
+                const uint8_t v = uint8_t(100 + nd9(rng9));
+                noisy[i] = noisy[i + 1] = noisy[i + 2] = v; noisy[i + 3] = 255;
+            }
+            m55::applyUnsharpMask(noisy.data(), 64, 64);
+            for (size_t i = 0; i < noisy.size(); i += 4) {
+                assert(noisy[i] >= 84 && noisy[i] <= 116);
+            }
+        }
+        // 3) Sensor-size JNI merges at full resolution (rear LTM, front filmic),
+        //    including the one-byte-short capacity refusal.
+        {
+            auto sensorMerge = [&](int W, int H, bool ltm) {
+                const size_t np = size_t(W) * H;
+                std::vector<uint16_t> src9(np, 300), dst9(np, 0);
+                std::vector<uint8_t> rgba9(4 * np, 0);
+                Buffer in9(src9.data(), 2 * np), out9(dst9.data(), 2 * np), prev9(rgba9.data(), 4 * np);
+                auto begin9 = [&]() {
+                    const jlong tok = Java_com_m55_camera_night_NightBurstProcessor_nativeBeginBurst(
+                        &e, nullptr, W, H, 2, 64, 1023, 12.f);
+                    assert(tok > 0);
+                    assert(Java_com_m55_camera_night_NightBurstProcessor_nativeAddFrame(
+                        &e, nullptr, tok, &in9, 2 * W) == 1);
+                    assert(Java_com_m55_camera_night_NightBurstProcessor_nativeAddFrame(
+                        &e, nullptr, tok, &in9, 2 * W) == 2);
+                    return tok;
+                };
+                auto merge9 = [&](jlong tok) {
+                    return Java_com_m55_camera_night_NightBurstProcessor_nativeMergeAndFinish(
+                        &e, nullptr, tok, &out9, &prev9, 1.f, 1.f, 1.f,
+                        ltm ? JNI_TRUE : JNI_FALSE, nullptr, nullptr, nullptr, nullptr, 0, 0);
+                };
+                const jlong shortTok = begin9();
+                prev9.bytes--;
+                assert(merge9(shortTok) == -1); // full-res capacity gate
+                prev9.bytes++;
+                assert(merge9(begin9()) == 0);
+                assert(src9 == dst9);
+                assert(rgba9[3] == 255 && rgba9[rgba9.size() - 1] == 255);
+                const size_t c = 4 * ((size_t(H / 2) * W) + W / 2);
+                assert(rgba9[c] > 30 && rgba9[c] < 235); // DN300 renders ~186, neither black nor clipped
+                std::printf("Pass9 sensor merge %dx%d ltm=%d centre DN=%d\n", W, H, int(ltm), int(rgba9[c]));
+            };
+            sensorMerge(4080, 3072, true);
+            sensorMerge(4096, 3072, false);
         }
     }
 

@@ -49,7 +49,7 @@ static void testSilkMeanAndStride() {
         assert(acc.addFrame(buf.data(), w * 2 + 34) == f + 1);
     }
     std::vector<uint16_t> mosaic(static_cast<size_t>(w) * h, 0);
-    std::vector<uint8_t> rgba(static_cast<size_t>(w / 2) * (h / 2) * 4, 0);
+    std::vector<uint8_t> rgba(static_cast<size_t>(w) * h * 4, 0);
     assert(acc.finish(mosaic.data(), rgba.data(), 1.f, 1.f, 1.f) == 3);
     for (uint16_t v : mosaic) assert(v == 200); // mean(100,200,300)=200
     printf("silk mean + padded stride OK\n");
@@ -118,7 +118,7 @@ static void testTrailsHueAndHotPixel() {
         assert(acc.addFrame(buf.data(), w * 2) == f + 1);
     }
     std::vector<uint16_t> mosaic(static_cast<size_t>(w) * h, 0);
-    std::vector<uint8_t> rgba(static_cast<size_t>(w / 2) * (h / 2) * 4, 0);
+    std::vector<uint8_t> rgba(static_cast<size_t>(w) * h * 4, 0);
     assert(acc.finish(mosaic.data(), rgba.data(), 1.f, 1.f, 1.f) == frames);
     // First dot quad (frame 0): red site high, green/blue sites low.
     const int rVal = mosaic[static_cast<size_t>(13) * w + 8];

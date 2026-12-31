@@ -41,6 +41,8 @@ internal class StillCapture(
     val portrait = state.portrait
     val colorLook = state.colorLook
     val customLookName = state.customLookName
+    /** Pass-9 selfie mirror (docs §4B): front lens + persisted preference. */
+    val mirrorFront = state.mirrorFrontPhotos && caps.lens == CameraLens.FRONT
     private val base = requests.base(controls)
     private val exposures: List<Exposure> = when (mode) {
         CaptureMode.NIGHT -> {
@@ -98,6 +100,32 @@ internal class StillCapture(
                 builder.set(CaptureRequest.JPEG_QUALITY, 97.toByte())
             }
             requests.apply(builder, state, controls, still = true, burst = exposures[index].takeIf { count > 1 })
+            // Pass-9 ZSL + ISP still quality (docs §4D): resolved per output.
+            // JPEG-only singles may take ZSL and HIGH_QUALITY edge/NR;
+            // RAW-output stills pin the companion JPEG to OFF/OFF (RAW is
+            // never ISP-processed); bursts get explicit ZSL=false.
+            val jpegOnlySingle = count == 1 && !output.raw && output.jpeg
+            val flashRequested = state.screenFlashActive ||
+                (FlashPolicy.aeModeOrNull(
+                    state.flashMode, caps.hasFlashHardware,
+                    caps.aeFlashAutoAvailable, caps.aeFlashAlwaysAvailable,
+                ) != null && !controls.isManualExposure)
+            if (caps.enableZslAvailable) {
+                builder.set(
+                    CaptureRequest.CONTROL_ENABLE_ZSL,
+                    StillRequestPolicy.enableZsl(
+                        supported = true, mode = mode, jpegOnlySingle = jpegOnlySingle,
+                        manualExposure = controls.isManualExposure, flashRequested = flashRequested,
+                    ),
+                )
+            }
+            if (jpegOnlySingle) {
+                caps.edgeHighQualityMode?.let { builder.set(CaptureRequest.EDGE_MODE, it) }
+                caps.noiseHighQualityMode?.let { builder.set(CaptureRequest.NOISE_REDUCTION_MODE, it) }
+            } else if (output.raw) {
+                if (caps.edgeKeyAvailable) builder.set(CaptureRequest.EDGE_MODE, CameraMetadata.EDGE_MODE_OFF)
+                if (caps.noiseKeyAvailable) builder.set(CaptureRequest.NOISE_REDUCTION_MODE, CameraMetadata.NOISE_REDUCTION_MODE_OFF)
+            }
             if (night != null) {
                 builder.set(CaptureRequest.NOISE_REDUCTION_MODE, CameraMetadata.NOISE_REDUCTION_MODE_OFF)
                 builder.set(CaptureRequest.EDGE_MODE, CameraMetadata.EDGE_MODE_OFF)

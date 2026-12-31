@@ -86,9 +86,10 @@ class NightBurstProcessor : AutoCloseable {
         if (handle == 0L || width <= 0 || height <= 0) return null
         // Keep ownership until all direct allocations succeed. close() can still reclaim it.
         val rawBytes = width * height * 2
-        val previewW = width / 2
-        val previewH = height / 2
-        val previewBytes = previewW * previewH * 4
+        // Pass-9: the render is full-resolution RGBA (was half-res preview).
+        val previewW = width
+        val previewH = height
+        val previewBytes = width * height * 4
 
         val mergedRaw = ByteBuffer.allocateDirect(rawBytes)
         val previewRgba = ByteBuffer.allocateDirect(previewBytes)

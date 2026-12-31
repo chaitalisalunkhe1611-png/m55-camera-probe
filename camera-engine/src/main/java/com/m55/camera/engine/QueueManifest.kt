@@ -102,6 +102,9 @@ class QueueManifest(
     }
 
     fun frameBytes(): Long = width.toLong() * height * 2L
+
+    /** Pending MediaStore rows that belong to unfinished outputs (never published). */
+    fun unfinishedUris(): List<String> = outputs.filter { !it.complete }.mapNotNull { it.uri }
 }
 
 /** Pure queue policy: pending cap, disk gate, retry cap (pass 7 §3A). */
@@ -129,6 +132,16 @@ object QueuePolicy {
     /** After a failed/interrupted attempt: retry while attempts remain, else FAILED-keep. */
     fun stateAfterFailure(attempts: Int): JobState =
         if (attempts >= MAX_ATTEMPTS) JobState.FAILED else JobState.COMMITTED
+
+    /**
+     * The worker may claim jobs unless the foreground-service budget ran out while the app
+     * is in the background. A blocked worker must not be re-kicked, or it spins on disk scans.
+     */
+    fun canClaim(timeoutBlocked: Boolean, foreground: Boolean): Boolean = !(timeoutBlocked && !foreground)
+
+    /** Re-run the worker after a pass only when a committed job exists and it is allowed to claim it. */
+    fun shouldRekick(hasCommittable: Boolean, timeoutBlocked: Boolean, foreground: Boolean): Boolean =
+        hasCommittable && canClaim(timeoutBlocked, foreground)
 }
 
 /**

@@ -13,6 +13,7 @@ import com.m55.camera.engine.CubeLutParser
 import com.m55.camera.engine.HapticEngine
 import com.m55.camera.engine.LevelSnapGate
 import com.m55.camera.engine.LookResolver
+import com.m55.camera.engine.RollDeadband
 import com.m55.camera.engine.VideoQuality
 import com.m55.camera.engine.CameraController
 import com.m55.camera.engine.CameraEngineState
@@ -123,7 +124,8 @@ class CameraViewModel(private val appContext: Context, private val haptics: Hapt
 
     fun onRollDegreesChanged(rollDeg: Float) {
         if (!rollDeg.isFinite()) return
-        roll.value = rollDeg
+        // Sensor-rate input: publish only visible changes so the HUD does not recompose per sample.
+        if (RollDeadband.shouldPublish(roll.value, rollDeg)) roll.value = rollDeg
         val st = engineState.value
         // Pass 7 §3B: one CONFIRM on entering ±0.5° (pure gate, host-tested);
         // never while capturing or recording.

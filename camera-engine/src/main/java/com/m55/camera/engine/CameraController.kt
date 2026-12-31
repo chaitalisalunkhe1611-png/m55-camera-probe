@@ -904,6 +904,14 @@ class CameraController(private val appContext: Context) {
         val target = outputs ?: return
         val session = target.session ?: return
         if (target.video || state.busy || !state.ready) return
+        // Refresh thermal before admission: the frame cap and the refusal must not use a
+        // reading up to 5 s old (thermalTick period). Applies to every burst mode below.
+        val thermal = thermalGuard.refresh()
+        state = state.copy(thermalState = thermal, errorMessage = null, statusMessage = null)
+        burstRefusal(state.captureMode, thermal)?.let { refusal ->
+            state = state.copy(errorMessage = refusal)
+            return
+        }
         // Pass 8 modes have their own sequential capture engines.
         when (state.captureMode) {
             CaptureMode.LONG_EXPOSURE -> { startLongExposure(); return }
@@ -942,9 +950,10 @@ class CameraController(private val appContext: Context) {
                 }
             }
         }
+        var constructed: StillCapture? = null
         try {
-            state = state.copy(thermalState = thermalGuard.refresh(), errorMessage = null, statusMessage = null)
             val shot = StillCapture(state, manual.value, r, outputOrientation(r), spoolSession)
+            constructed = shot
             acquiring = shot
             val list = shot.build(device, r, state, checkNotNull(target.jpeg).surface, target.raw?.surface)
             state = state.copy(isCapturing = true, canCancelCapture = shot.count > 1 || shot.exposureMs >= 500L,
@@ -961,6 +970,8 @@ class CameraController(private val appContext: Context) {
         } catch (failure: Throwable) {
             Log.e(DeviceProfile.LOG_TAG, "Cannot start still capture", failure)
             val message = failure.message ?: "Capture failed"
+            // Once a StillCapture owns the spool it closes it; before that, nobody else will.
+            if (constructed == null) spoolSession?.abort()
             val shot = acquiring
             if (shot != null) abortCapture(shot, message) else state = state.copy(errorMessage = message)
         }
@@ -1858,9 +1869,11 @@ class CameraController(private val appContext: Context) {
         val clip = VideoRecorder(appContext, state.video)
         recorder = clip
         return try {
-            clip.prepare(r.caps.cameraId, videoOrientation) { message ->
+            clip.prepare(r.caps.cameraId, videoOrientation, { message ->
                 post { if (recorder === clip) recorderFailed(message) }
-            }
+            }, { message ->
+                post { if (recorder === clip) stopVideo(message) }
+            })
             true
         } catch (failure: Throwable) {
             Log.e(DeviceProfile.LOG_TAG, "Recorder preparation failed", failure)
@@ -1953,9 +1966,10 @@ class CameraController(private val appContext: Context) {
         if (state.video.active && format != null && thermal.blocksVideo(format.quality)) {
             stopVideo("Thermal guard · recording stopped")
         }
-        if (thermal.burstBlocked) acquiring?.takeIf { it.mode == CaptureMode.NIGHT }?.let {
+        if (thermal.burstBlocked) acquiring?.takeIf { it.mode == CaptureMode.NIGHT || it.mode == CaptureMode.AEB }?.let {
             abortCapture(it, "Thermal guard · burst cancelled")
         }
+        if (thermal.burstBlocked && sharpestSession != null) cancelSharpest()
         if (leRun != null && (thermal.thermalStatus >= android.os.PowerManager.THERMAL_STATUS_SEVERE ||
                 thermal.batteryTempC >= 43f)) {
             finishLongExposure(save = true, message = "Thermal guard · saving Long Exposure")

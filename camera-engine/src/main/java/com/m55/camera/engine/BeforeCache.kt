@@ -25,13 +25,18 @@ object BeforeCache {
         dir.mkdirs()
         val target = fileFor(dir, baseName)
         val tmp = File(dir, "$baseName.jpg.tmp")
-        FileOutputStream(tmp).use { out ->
-            body(out)
-            out.flush()
-            runCatching { out.channel.force(true) }
-        }
-        if (!tmp.renameTo(target)) {
-            tmp.copyTo(target, overwrite = true)
+        try {
+            FileOutputStream(tmp).use { out ->
+                body(out)
+                out.flush()
+                runCatching { out.channel.force(true) }
+            }
+            if (!tmp.renameTo(target)) {
+                tmp.copyTo(target, overwrite = true)
+            }
+        } finally {
+            // A failed writer must not leave a partial temp file counting against the cap.
+            // After a successful rename this is a no-op.
             tmp.delete()
         }
         prune(dir, capBytes)

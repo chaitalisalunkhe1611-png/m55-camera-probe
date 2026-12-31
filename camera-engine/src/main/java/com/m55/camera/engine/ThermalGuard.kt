@@ -28,6 +28,14 @@ data class ThermalGuardState(
         (quality.width >= 3840 && (thermalStatus >= PowerManager.THERMAL_STATUS_SEVERE || batteryTempC >= 43f))
 }
 
+/**
+ * Admission gate for a Night burst, evaluated before any durable spool is created.
+ * Returns the user-facing refusal, or null when the burst may start. Pure so the
+ * CRITICAL/ hot-battery policy is host-tested.
+ */
+internal fun nightBurstRefusal(thermal: ThermalGuardState): String? =
+    if (thermal.burstBlocked) "Too hot for a Night burst · cool down first" else null
+
 /** Registration, refresh and notifications all run on the camera queue. */
 internal class ThermalGuard(private val context: Context, private val onChange: (ThermalGuardState) -> Unit) {
     private val power = context.getSystemService(Context.POWER_SERVICE) as PowerManager

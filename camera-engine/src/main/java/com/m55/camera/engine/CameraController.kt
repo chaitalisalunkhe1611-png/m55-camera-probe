@@ -913,6 +913,16 @@ class CameraController(private val appContext: Context) {
         }
         // Pass 7: the focus loupe is always restored before a still capture.
         restoreLoupe()
+        // Refresh thermal before admission: the frame cap and the refusal must not use a
+        // reading up to 5 s old (thermalTick period).
+        val thermal = thermalGuard.refresh()
+        state = state.copy(thermalState = thermal, errorMessage = null, statusMessage = null)
+        if (state.captureMode == CaptureMode.NIGHT) {
+            nightBurstRefusal(thermal)?.let { refusal ->
+                state = state.copy(errorMessage = refusal)
+                return
+            }
+        }
         var spoolSession: SpoolSession? = null
         if (state.captureMode == CaptureMode.NIGHT || state.captureMode == CaptureMode.AEB) {
             val rawSize = r.caps.rawSize
@@ -942,9 +952,10 @@ class CameraController(private val appContext: Context) {
                 }
             }
         }
+        var constructed: StillCapture? = null
         try {
-            state = state.copy(thermalState = thermalGuard.refresh(), errorMessage = null, statusMessage = null)
             val shot = StillCapture(state, manual.value, r, outputOrientation(r), spoolSession)
+            constructed = shot
             acquiring = shot
             val list = shot.build(device, r, state, checkNotNull(target.jpeg).surface, target.raw?.surface)
             state = state.copy(isCapturing = true, canCancelCapture = shot.count > 1 || shot.exposureMs >= 500L,
@@ -961,6 +972,8 @@ class CameraController(private val appContext: Context) {
         } catch (failure: Throwable) {
             Log.e(DeviceProfile.LOG_TAG, "Cannot start still capture", failure)
             val message = failure.message ?: "Capture failed"
+            // Once a StillCapture owns the spool it closes it; before that, nobody else will.
+            if (constructed == null) spoolSession?.abort()
             val shot = acquiring
             if (shot != null) abortCapture(shot, message) else state = state.copy(errorMessage = message)
         }

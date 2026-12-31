@@ -27,11 +27,35 @@ internal class CameraPreferences(context: Context) {
     fun changed(old: CameraEngineState, next: CameraEngineState) {
         if (old.captureFormat == next.captureFormat && old.localToneMappingEnabled == next.localToneMappingEnabled &&
             old.hotPixelCorrection == next.hotPixelCorrection && old.aebFusionEnabled == next.aebFusionEnabled &&
-            old.video.format == next.video.format) return
-        val edit = prefs.edit().putString("format", next.captureFormat.name)
-            .putBoolean("ltm", next.localToneMappingEnabled).putBoolean("hot_pixels", next.hotPixelCorrection)
-            .putBoolean("aeb_hdr", next.aebFusionEnabled)
-        next.video.format?.let { edit.putString("quality", it.quality.name).putString("codec", it.codec.name) }
+            old.video.format == next.video.format && old.colorLook == next.colorLook &&
+            old.customLookName == next.customLookName && old.shutterSound == next.shutterSound) return
+        val edit = prefs.edit()
+        for ((key, value) in preferenceValues(next)) {
+            when (value) {
+                null -> edit.remove(key)
+                is Boolean -> edit.putBoolean(key, value)
+                else -> edit.putString(key, value.toString())
+            }
+        }
         edit.apply()
+    }
+}
+
+/**
+ * Every persisted value and its key. Pure so the key set is host-tested: [CameraPreferences.initial]
+ * reads each of these keys back, so each one must be written here or it is silently lost on restart.
+ * Video quality and codec are written only when a video format is selected.
+ */
+internal fun preferenceValues(state: CameraEngineState): Map<String, Any?> = buildMap {
+    put("format", state.captureFormat.name)
+    put("ltm", state.localToneMappingEnabled)
+    put("hot_pixels", state.hotPixelCorrection)
+    put("aeb_hdr", state.aebFusionEnabled)
+    put("look", state.colorLook.name)
+    put("custom_look", state.customLookName)
+    put("shutter_sound", state.shutterSound)
+    state.video.format?.let {
+        put("quality", it.quality.name)
+        put("codec", it.codec.name)
     }
 }

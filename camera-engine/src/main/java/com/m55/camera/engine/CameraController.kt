@@ -616,7 +616,7 @@ class CameraController(private val appContext: Context) {
                     CameraMetadata.CONTROL_AE_STATE_FLASH_REQUIRED,
                     -> if (precapture.consume(tag)) {
                         handler.removeCallbacks(precaptureTimeout)
-                        takeStill()
+                        takeStill(skipDeferredGates = true)
                     }
                 }
             }
@@ -948,7 +948,7 @@ class CameraController(private val appContext: Context) {
     private fun outputOrientation(r: CameraRequests) =
         imageOrientation(r.caps.sensorOrientation, orientation, r.caps.lens == CameraLens.FRONT)
 
-    private fun takeStill() {
+    private fun takeStill(skipDeferredGates: Boolean = false) {
         val r = requests ?: return
         val device = connection.device ?: return
         val target = outputs ?: return
@@ -965,17 +965,25 @@ class CameraController(private val appContext: Context) {
         restoreLoupe()
         // Pass-9 deferred gates (docs §4C/§4B): rear flash runs a bounded
         // precapture; front screen-flash settles ~300 ms. Either gate
-        // re-enters takeStill() exactly once when it completes; a second
-        // shutter while a gate is pending is ignored.
+        // re-enters takeStill() exactly once when it completes (with
+        // skipDeferredGates = true, so the still-firing request conditions
+        // cannot re-arm the gate and starve the capture); a second shutter
+        // while a gate is pending is ignored.
         if (state.captureMode == CaptureMode.PHOTO || state.captureMode == CaptureMode.PORTRAIT) {
             if (precapture.isAwaiting || screenFlashGate.isAwaiting) return
             val manualExposure = manual.value.isManualExposure
-            if (!manualExposure && r.caps.lens == CameraLens.MAIN &&
-                FlashPolicy.needsPrecapture(state.flashMode) && r.caps.precaptureTriggerAvailable &&
-                FlashPolicy.aeModeOrNull(
-                    state.flashMode, r.caps.hasFlashHardware,
-                    r.caps.aeFlashAutoAvailable, r.caps.aeFlashAlwaysAvailable,
-                ) != null
+            if (DeferredGatePolicy.shouldRunPrecapture(
+                    skipGates = skipDeferredGates,
+                    awaiting = false,
+                    manualExposure = manualExposure,
+                    mainLens = r.caps.lens == CameraLens.MAIN,
+                    flashMode = state.flashMode,
+                    precaptureAvailable = r.caps.precaptureTriggerAvailable,
+                    aeModeAvailable = FlashPolicy.aeModeOrNull(
+                        state.flashMode, r.caps.hasFlashHardware,
+                        r.caps.aeFlashAutoAvailable, r.caps.aeFlashAlwaysAvailable,
+                    ) != null,
+                )
             ) {
                 val token = precapture.begin()
                 if (submitPrecapture(token)) {
@@ -984,10 +992,15 @@ class CameraController(private val appContext: Context) {
                 }
                 precapture.cancel()
             }
-            if (!manualExposure && r.caps.lens == CameraLens.FRONT &&
-                StillRequestPolicy.screenFlashRequested(
-                    state.screenFlashMode, true, state.captureMode, manualExposure,
-                    live.value.iso, live.value.exposureTimeNs,
+            if (DeferredGatePolicy.shouldRunScreenFlash(
+                    skipGates = skipDeferredGates,
+                    awaiting = false,
+                    manualExposure = manualExposure,
+                    frontLens = r.caps.lens == CameraLens.FRONT,
+                    requested = StillRequestPolicy.screenFlashRequested(
+                        state.screenFlashMode, true, state.captureMode, manualExposure,
+                        live.value.iso, live.value.exposureTimeNs,
+                    ),
                 )
             ) {
                 val token = screenFlashGate.begin()
@@ -1184,7 +1197,7 @@ class CameraController(private val appContext: Context) {
 
     private val precaptureTimeout = Runnable {
         val token = precapture.awaitingToken
-        if (token != null && precapture.consume(token)) takeStill()
+        if (token != null && precapture.consume(token)) takeStill(skipDeferredGates = true)
     }
 
     /** Invalidate both deferred gates and their runnables; restores the screen flag. */
@@ -1224,7 +1237,7 @@ class CameraController(private val appContext: Context) {
     /** Screen-flash settle elapsed: submit the still under the lit screen. */
     private fun settleScreenFlash(token: Int) {
         if (!screenFlashGate.consume(token)) return
-        takeStill()
+        takeStill(skipDeferredGates = true)
         // Guards in takeStill may have refused the capture; never strand the flash.
         if (acquiring == null && !state.isCapturing) {
             state = state.copy(screenFlashActive = false)

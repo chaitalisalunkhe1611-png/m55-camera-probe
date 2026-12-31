@@ -167,3 +167,36 @@ class ScreenFlashCoordinator {
         const val SETTLE_MS = 300L
     }
 }
+
+/**
+ * One-shot decision for the deferred-capture gates in
+ * `CameraController.takeStill`. A gate completion (precapture result /
+ * timeout, screen-flash settle) re-enters `takeStill` with
+ * [skipGates] = true: the underlying *requested* conditions (flash mode,
+ * screen-flash policy, metering) are unchanged at that point, so without
+ * the skip latch the branch would re-arm the gate and loop forever
+ * without ever capturing (front screen-flash regression, pass-9 fix).
+ */
+internal object DeferredGatePolicy {
+
+    fun shouldRunPrecapture(
+        skipGates: Boolean,
+        awaiting: Boolean,
+        manualExposure: Boolean,
+        mainLens: Boolean,
+        flashMode: FlashMode,
+        precaptureAvailable: Boolean,
+        aeModeAvailable: Boolean,
+    ): Boolean =
+        !skipGates && !awaiting && !manualExposure && mainLens &&
+            FlashPolicy.needsPrecapture(flashMode) && precaptureAvailable && aeModeAvailable
+
+    fun shouldRunScreenFlash(
+        skipGates: Boolean,
+        awaiting: Boolean,
+        manualExposure: Boolean,
+        frontLens: Boolean,
+        requested: Boolean,
+    ): Boolean =
+        !skipGates && !awaiting && !manualExposure && frontLens && requested
+}

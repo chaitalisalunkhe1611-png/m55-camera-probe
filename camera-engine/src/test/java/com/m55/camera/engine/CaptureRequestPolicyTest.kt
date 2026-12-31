@@ -196,4 +196,81 @@ class CaptureRequestPolicyTest {
         assertEquals(0.5f, (rect!!.left + rect.right) / 2f, 0.01f)
         assertEquals(0.5f, (rect.top + rect.bottom) / 2f, 0.01f)
     }
+
+    // ---- Deferred-gate one-shot composition (front capture regression) ----
+
+    @Test fun screenFlashSettleReentryDoesNotRearmGate() {
+        // Regression: takeStill used to re-evaluate screenFlashRequested on
+        // the settle re-entry, find the same conditions still true, re-arm
+        // the gate and loop forever — front photos were never captured.
+        val gate = ScreenFlashCoordinator()
+        val requested = StillRequestPolicy.screenFlashRequested(
+            ScreenFlashMode.AUTO, frontLens = true, CaptureMode.PHOTO,
+            manualExposure = false, iso = 1600, exposureNs = 16_666_666L,
+        )
+        assertTrue(requested)
+        // First shutter intent runs the settle.
+        assertTrue(
+            DeferredGatePolicy.shouldRunScreenFlash(
+                skipGates = false, awaiting = gate.isAwaiting,
+                manualExposure = false, frontLens = true, requested = requested,
+            ),
+        )
+        val token = gate.begin()
+        // While awaiting, a second shutter intent is ignored.
+        assertFalse(
+            DeferredGatePolicy.shouldRunScreenFlash(
+                skipGates = false, awaiting = gate.isAwaiting,
+                manualExposure = false, frontLens = true, requested = requested,
+            ),
+        )
+        // Settle consumes the token and re-enters with skipGates = true.
+        // The request conditions are unchanged (still requested), yet the
+        // gate must NOT run again or the capture starves.
+        assertTrue(gate.consume(token))
+        assertFalse(
+            DeferredGatePolicy.shouldRunScreenFlash(
+                skipGates = true, awaiting = gate.isAwaiting,
+                manualExposure = false, frontLens = true, requested = requested,
+            ),
+        )
+        // And the plain non-requested cases still never defer.
+        assertFalse(
+            DeferredGatePolicy.shouldRunScreenFlash(
+                skipGates = false, awaiting = false,
+                manualExposure = false, frontLens = true, requested = false,
+            ),
+        )
+        assertFalse(
+            DeferredGatePolicy.shouldRunScreenFlash(
+                skipGates = false, awaiting = false,
+                manualExposure = true, frontLens = true, requested = true,
+            ),
+        )
+    }
+
+    @Test fun precaptureCompletionReentryDoesNotRearmGate() {
+        // Same one-shot shape on the rear flash path: after the precapture
+        // completes, re-entry must proceed to the still, not re-precapture.
+        val gate = PrecaptureCoordinator()
+        fun decide(skip: Boolean) = DeferredGatePolicy.shouldRunPrecapture(
+            skipGates = skip, awaiting = gate.isAwaiting, manualExposure = false,
+            mainLens = true, flashMode = FlashMode.ON,
+            precaptureAvailable = true, aeModeAvailable = true,
+        )
+        assertTrue(decide(skip = false))
+        val token = gate.begin()
+        assertFalse(decide(skip = false)) // awaiting: second shutter ignored
+        assertTrue(gate.consume(token))
+        assertFalse(decide(skip = true)) // completion re-entry captures now
+        assertTrue(decide(skip = false)) // a fresh shutter intent may defer again
+        // Flash OFF never defers, whatever the latch state.
+        assertFalse(
+            DeferredGatePolicy.shouldRunPrecapture(
+                skipGates = false, awaiting = false, manualExposure = false,
+                mainLens = true, flashMode = FlashMode.OFF,
+                precaptureAvailable = true, aeModeAvailable = true,
+            ),
+        )
+    }
 }

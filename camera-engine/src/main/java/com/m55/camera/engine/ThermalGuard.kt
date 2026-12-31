@@ -29,12 +29,24 @@ data class ThermalGuardState(
 }
 
 /**
- * Admission gate for a Night burst, evaluated before any durable spool is created.
- * Returns the user-facing refusal, or null when the burst may start. Pure so the
- * CRITICAL/ hot-battery policy is host-tested.
+ * One admission rule for every multi-frame capture (Night, AEB, Sharpest, Focus Bracket,
+ * Long Exposure): refused at CRITICAL / hot battery, before any spool or sensor request.
+ * Single-frame Photo and Portrait are not bursts and stay allowed. Evaluated on a fresh
+ * reading. Returns the user-facing refusal, or null when the capture may start.
+ *
+ * Why AEB matches Night: both run a multi-frame sensor sequence and an NEON merge/fusion
+ * whose work is deferred to the durable queue. That queue only claims jobs below SEVERE,
+ * so refusing new bursts at CRITICAL keeps the device from adding sensor load while the
+ * deferred work is still waiting to run.
  */
-internal fun nightBurstRefusal(thermal: ThermalGuardState): String? =
-    if (thermal.burstBlocked) "Too hot for a Night burst · cool down first" else null
+internal fun burstRefusal(mode: CaptureMode, thermal: ThermalGuardState): String? {
+    val multiFrame = when (mode) {
+        CaptureMode.NIGHT, CaptureMode.AEB, CaptureMode.SHARPEST,
+        CaptureMode.FOCUS_BRACKET, CaptureMode.LONG_EXPOSURE -> true
+        else -> false
+    }
+    return if (multiFrame && thermal.burstBlocked) "Too hot for ${mode.label} · cool down first" else null
+}
 
 /** Registration, refresh and notifications all run on the camera queue. */
 internal class ThermalGuard(private val context: Context, private val onChange: (ThermalGuardState) -> Unit) {

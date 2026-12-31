@@ -49,8 +49,11 @@ internal class StillCapture(
             val exposure = if (controls.isManualExposure) base else scale(0.71, DeviceProfile.NIGHT_HANDHELD_MAX_EXP_NS)
             List(count) { exposure }
         }
-        CaptureMode.AEB -> listOf(0.25, 1.0, 4.0).map { multiplier ->
-            scale(multiplier, if (controls.isManualExposure) caps.exposureTimeRangeNs.upper else DeviceProfile.AEB_MAX_EXP_NS)
+        CaptureMode.AEB -> {
+            check(!state.thermalState.burstBlocked) { "Too hot for AEB" }
+            listOf(0.25, 1.0, 4.0).map { multiplier ->
+                scale(multiplier, if (controls.isManualExposure) caps.exposureTimeRangeNs.upper else DeviceProfile.AEB_MAX_EXP_NS)
+            }
         }
         CaptureMode.PHOTO, CaptureMode.PORTRAIT -> listOf(base)
         else -> error("Not a still mode")

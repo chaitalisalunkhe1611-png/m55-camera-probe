@@ -27,7 +27,7 @@ internal class VideoRecorder(
     private var finished = false
     val surface: Surface get() = checkNotNull(input)
 
-    fun prepare(id: String, orientation: Int, onFailure: (String) -> Unit) {
+    fun prepare(id: String, orientation: Int, onFailure: (String) -> Unit, onLimit: (String) -> Unit) {
         check(recorder == null && !finished)
         check(CaptureMemoryLane.acquire(this)) { "Previous capture is still finishing" }
         val format = checkNotNull(options.format)
@@ -40,9 +40,10 @@ internal class VideoRecorder(
         recorder = mr
         mr.setOnErrorListener { _, what, extra -> onFailure("Recorder error $what / $extra") }
         mr.setOnInfoListener { _, what, _ ->
+            // A reached size/duration limit ends a valid clip: stop and keep it, never discard it.
             if (what == MediaRecorder.MEDIA_RECORDER_INFO_MAX_FILESIZE_REACHED ||
                 what == MediaRecorder.MEDIA_RECORDER_INFO_MAX_DURATION_REACHED
-            ) onFailure("Recorder limit reached")
+            ) onLimit("Recording limit reached · saved")
         }
         if (options.microphone) {
             check(context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED)

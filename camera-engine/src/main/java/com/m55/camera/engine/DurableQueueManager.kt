@@ -79,6 +79,7 @@ class DurableJobQueue(
 ) {
     val store: SpoolStore = SpoolStore(context.noBackupFilesDir)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val ledger = JobLedger()
     private val _uiState = MutableStateFlow(QueueUiState())
     val uiState: StateFlow<QueueUiState> = _uiState.asStateFlow()
 
@@ -163,11 +164,20 @@ class DurableJobQueue(
             outputs = outputs,
         )
         val targetDir = File(store.pendingRoot, jobId)
+        // Manifest first, inside the source spool, then move. Recovery deletes any pending
+        // directory without a manifest as uncommitted, so the old move-then-write order could
+        // destroy a finished bracket after a crash between the two steps.
+        store.writeManifest(sourceDir, manifest)
         if (sourceDir != targetDir) {
-            store.pendingRoot.mkdirs()
-            java.nio.file.Files.move(sourceDir.toPath(), targetDir.toPath())
+            try {
+                store.pendingRoot.mkdirs()
+                java.nio.file.Files.move(sourceDir.toPath(), targetDir.toPath())
+            } catch (failure: Throwable) {
+                // Not committed: withdraw the manifest so the source is not mistaken for a job.
+                File(sourceDir, "manifest.json").delete()
+                throw failure
+            }
         }
-        store.writeManifest(targetDir, manifest)
         updateUi()
         serviceStarter?.let { runCatching { it.invoke() } }
         kick()
@@ -356,7 +366,7 @@ class DurableJobQueue(
                 continue
             }
             pausedReason = null
-            val claimed = claimNext() ?: run {
+            val claimed = ledger.exclusive { claimNext() } ?: run {
                 updateUi()
                 return
             }
@@ -374,6 +384,7 @@ class DurableJobQueue(
                 m.state = JobState.PROCESSING
                 m.attempts += 1
                 store.writeManifest(entry.dir, m)
+                ledger.begin(m.jobId)
                 return entry.dir to m
             }
         }
@@ -382,7 +393,8 @@ class DurableJobQueue(
 
     private fun processClaimed(claimed: Pair<File, QueueManifest>): JobState {
         val (dir, m) = claimed
-        try {
+        // Heavy work runs outside the ledger lock so user actions stay responsive.
+        val failure: Throwable? = try {
             HeavyWorkGate.withGate {
                 when (m.kind) {
                     QueueKind.NIGHT -> processNight(dir, m)
@@ -390,14 +402,27 @@ class DurableJobQueue(
                     QueueKind.FOCUS_STACK -> processFocusStack(dir, m)
                 }
             }
-            m.state = JobState.PUBLISHED
-            store.writeManifest(dir, m)
-            store.deleteJob(dir)
-            onPublished(m)
-            return JobState.PUBLISHED
+            null
         } catch (t: Throwable) {
             Log.e(DeviceProfile.LOG_TAG, "Durable job ${m.jobId} attempt ${m.attempts} failed", t)
-            m.lastError = t.message ?: t.javaClass.simpleName
+            t
+        }
+        // Publish-or-fail runs under the ledger so a concurrent delete or retry cannot interleave.
+        return ledger.finish(m.jobId) { userDeleted ->
+            if (userDeleted) {
+                // The user deleted this job while it ran: remove every pending row and the spool.
+                discardJob(dir, m)
+                return@finish JobState.FAILED
+            }
+            val error = failure ?: runCatching {
+                m.state = JobState.PUBLISHED
+                store.writeManifest(dir, m)
+                store.deleteJob(dir)
+                onPublished(m)
+            }.exceptionOrNull()
+            if (error == null) return@finish JobState.PUBLISHED
+            Log.e(DeviceProfile.LOG_TAG, "Durable job ${m.jobId} publish failed", error)
+            m.lastError = error.message ?: error.javaClass.simpleName
             m.state = QueuePolicy.stateAfterFailure(m.attempts)
             // Partial rows must not survive into the next attempt (which would write into a
             // half-written file) or into FAILED (which would leave IS_PENDING rows behind).
@@ -408,8 +433,14 @@ class DurableJobQueue(
                 }
             }
             runCatching { store.writeManifest(dir, m) }
-            return m.state
+            m.state
         }
+    }
+
+    /** Removes every pending row of an unpublished job and its spool. Nothing is user-visible yet. */
+    private fun discardJob(dir: File, m: QueueManifest) {
+        for (output in m.outputs) deleteUri(output.uri)
+        store.deleteJob(dir)
     }
 
     // ------------------------------------------------------------------ commit
@@ -749,32 +780,45 @@ class DurableJobQueue(
     fun retryJob(jobId: String) {
         scope.launch {
             val dir = File(store.pendingRoot, jobId)
-            val m = runCatching { store.readManifest(dir) }.getOrNull() ?: return@launch
-            for (output in m.outputs) {
-                if (!output.complete) {
-                    deleteUri(output.uri)
-                    output.uri = null
-                    output.skipped = null
+            val retried = ledger.exclusive {
+                if (ledger.isActive(jobId)) return@exclusive false
+                val m = runCatching { store.readManifest(dir) }.getOrNull() ?: return@exclusive false
+                for (output in m.outputs) {
+                    if (!output.complete) {
+                        deleteUri(output.uri)
+                        output.uri = null
+                        output.skipped = null
+                    }
                 }
+                m.attempts = 0
+                m.state = JobState.COMMITTED
+                m.lastError = null
+                store.writeManifest(dir, m)
+                true
             }
-            m.attempts = 0
-            m.state = JobState.COMMITTED
-            m.lastError = null
-            store.writeManifest(dir, m)
+            if (!retried) return@launch
             updateUi()
             serviceStarter?.let { runCatching { it.invoke() } }
             kick()
         }
     }
 
-    /** User-confirmed delete: removes the spool dir and any unfinished pending rows. Published files stay. */
+    /**
+     * User-confirmed delete: removes the spool dir and any unfinished pending rows. Published
+     * files stay. A job that is mid-processing is not touched here; the worker discards it when
+     * it finishes, so its pending rows are never removed under a running merge.
+     */
     fun deleteJob(jobId: String) {
         scope.launch {
-            val dir = File(store.pendingRoot, jobId)
-            runCatching { store.readManifest(dir) }.getOrNull()?.outputs?.forEach { output ->
-                if (!output.complete) deleteUri(output.uri)
+            ledger.exclusive {
+                if (ledger.deleteNowOrDefer(jobId)) {
+                    val dir = File(store.pendingRoot, jobId)
+                    runCatching { store.readManifest(dir) }.getOrNull()?.outputs?.forEach { output ->
+                        if (!output.complete) deleteUri(output.uri)
+                    }
+                    store.deleteJob(dir)
+                }
             }
-            store.deleteJob(dir)
             updateUi()
         }
     }

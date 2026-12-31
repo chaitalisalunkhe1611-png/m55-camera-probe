@@ -58,29 +58,43 @@ internal object SelfieMirror {
 
     /**
      * Flip a packed RGBA direct buffer in stored space, row by row (one
-     * row of temporary storage, never a full-frame copy).
+     * row of temporary storage, never a full-frame copy). Position-based
+     * reads on a private duplicate (absolute bulk IntBuffer access is
+     * API 35+; minSdk is 34). The duplicate's byte order is restored
+     * explicitly — ByteBuffer.duplicate() does not preserve it — so pixel
+     * quads move byte-identically under either order.
      */
     fun flipBuffer(buffer: ByteBuffer, width: Int, height: Int, vertical: Boolean) {
         require(width > 0 && height > 0)
-        val ints = buffer.duplicate().asIntBuffer()
+        val ints = buffer.duplicate().order(buffer.order()).asIntBuffer()
         require(ints.capacity() >= width * height) { "RGBA buffer too small to mirror" }
+        fun getRow(offset: Int, dst: IntArray) {
+            val view = ints.duplicate()
+            view.position(offset)
+            view.get(dst)
+        }
+        fun putRow(offset: Int, src: IntArray) {
+            val view = ints.duplicate()
+            view.position(offset)
+            view.put(src)
+        }
         val rowA = IntArray(width)
         if (vertical) {
             val rowB = IntArray(width)
             for (y in 0 until height / 2) {
                 val top = y * width
                 val bottom = (height - 1 - y) * width
-                ints.get(top, rowA, 0, width)
-                ints.get(bottom, rowB, 0, width)
-                ints.put(top, rowB, 0, width)
-                ints.put(bottom, rowA, 0, width)
+                getRow(top, rowA)
+                getRow(bottom, rowB)
+                putRow(top, rowB)
+                putRow(bottom, rowA)
             }
         } else {
             for (y in 0 until height) {
                 val offset = y * width
-                ints.get(offset, rowA, 0, width)
+                getRow(offset, rowA)
                 flipHorizontalInPlace(rowA, width, 1)
-                ints.put(offset, rowA, 0, width)
+                putRow(offset, rowA)
             }
         }
     }

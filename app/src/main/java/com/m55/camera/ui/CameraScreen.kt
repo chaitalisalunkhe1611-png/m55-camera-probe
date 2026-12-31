@@ -1,6 +1,5 @@
 package com.m55.camera.ui
 
-import android.app.Activity
 import android.content.Intent
 import android.graphics.Bitmap
 import android.os.SystemClock
@@ -41,6 +40,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.activity.compose.LocalActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.core.Spring
@@ -464,7 +464,7 @@ private fun ShutterBlackout(capturing: Boolean) {
  */
 @Composable
 private fun ScreenFlashBrightness(active: Boolean) {
-    val activity = LocalContext.current as? Activity ?: return
+    val activity = LocalActivity.current ?: return
     var prior by remember { mutableStateOf<Float?>(null) }
     SideEffect {
         val window = activity.window

@@ -74,6 +74,15 @@ public:
         return sub > 0 ? sub : 0;
     }
 
+    // Bytes the caller's frame buffer must hold for addFrame. The JNI layer checks
+    // capacity against this before any read, so a short buffer cannot be over-read.
+    size_t frameBytesNeeded(int rowStrideBytes) const {
+        if (h_ <= 0 || w_ <= 0 || rowStrideBytes < w_ * 2) return 0;
+        return static_cast<size_t>(h_ - 1) * static_cast<size_t>(rowStrideBytes) + static_cast<size_t>(w_) * 2;
+    }
+    size_t mosaicBytes() const { return static_cast<size_t>(w_) * h_ * sizeof(uint16_t); }
+    size_t rgbaBytes() const { return static_cast<size_t>(w_) * h_ * 4; }
+
     // Returns the accepted frame count (>0), or -1 on bad input / cap.
     int addFrame(const uint8_t* base, int rowStrideBytes) {
         if (!base || sum_.empty() || count_ >= 4096) return -1;

@@ -289,6 +289,10 @@ public:
         return true;
     }
 
+    // Buffer sizes the JNI layer checks before touching caller memory. finish() also reads
+    // the full frame from its output buffer, so the output needs the whole frame, not the crop.
+    size_t rgbaBytes() const { return static_cast<size_t>(w_) * h_ * 4; }
+
     // rgba: w*h*4. Returns 0 ok, -1 bad args/order, -2 registration failed
     // (caller keeps the bracket only), -3 duplicate index.
     int addFrame(const uint8_t* rgba, int index) {

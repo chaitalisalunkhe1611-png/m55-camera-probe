@@ -403,10 +403,33 @@ static void testPickerRanking() {
     printf("picker ranking OK\n");
 }
 
+// Regression: JNI bounds-checks Java buffers with these sizes before reading or writing
+// native-sized memory. A short buffer must be rejected, and the size math must not overflow.
+static void testBufferGeometry() {
+    float blacks[4] = {0, 0, 0, 0};
+    float noise[8];
+    for (auto& v : noise) v = std::nan("");
+    LongExposureAccumulator acc;
+    assert(acc.begin(16, 8, false, blacks, 1023, noise, 12.f));
+    // Last row needs w*2 bytes, not a full stride: (h-1)*stride + w*2.
+    assert(acc.frameBytesNeeded(40) == 7u * 40u + 32u);
+    assert(acc.frameBytesNeeded(31) == 0u); // stride smaller than one row is invalid
+    assert(acc.mosaicBytes() == 16u * 8u * 2u);
+    assert(acc.rgbaBytes() == 16u * 8u * 4u);
+    // Full-resolution size: 12.5 MP RGBA frame must not overflow 32-bit size math.
+    LongExposureAccumulator big;
+    float fallbackBlacks[4] = {64, 64, 64, 64};
+    assert(big.begin(4032, 3024, false, fallbackBlacks, 1023, noise, 12.f));
+    assert(big.rgbaBytes() == 4032ull * 3024ull * 4ull);
+    assert(big.mosaicBytes() == 4032ull * 3024ull * 2ull);
+    std::printf("buffer geometry ok\n");
+}
+
 int main() {
     setvbuf(stdout, nullptr, _IONBF, 0);
     testSilkMeanAndStride();
     testOverflowExact();
+    testBufferGeometry();
     testCancelEveryFrame();
     testTrailsHueAndHotPixel();
     testTrailsStaticNoiseNotRaised();

@@ -70,7 +70,8 @@ Java_com_m55_camera_night_LongExposureProcessor_nativeAddFrameLe(
         found = &item->second;
     }
     if (rowStride <= 0) return -1;
-    const uint8_t* data = static_cast<const uint8_t*>(env->GetDirectBufferAddress(buffer));
+    // Bounds-check the Java buffer against the session geometry before reading any row.
+    const uint8_t* data = directBytes(env, buffer, static_cast<jlong>((*found)->frameBytesNeeded(rowStride)));
     if (!data) return -1;
     return (*found)->addFrame(data, rowStride);
 } catch (...) {
@@ -84,6 +85,9 @@ Java_com_m55_camera_night_LongExposureProcessor_nativeFinishLe(
 ) try {
     auto session = takeSession(leMutex, leSessions, handle);
     if (!session || !outRaw || !outRgba) return -1;
+    // Output capacity must cover the session geometry: finish writes mosaic and RGBA in full.
+    if (env->GetDirectBufferCapacity(outRaw) < static_cast<jlong>(session->mosaicBytes()) ||
+        env->GetDirectBufferCapacity(outRgba) < static_cast<jlong>(session->rgbaBytes())) return -1;
     uint16_t* raw = static_cast<uint16_t*>(env->GetDirectBufferAddress(outRaw));
     uint8_t* rgba = static_cast<uint8_t*>(env->GetDirectBufferAddress(outRgba));
     if (!raw || !rgba) return -1;
@@ -128,9 +132,9 @@ Java_com_m55_camera_night_FocusStackProcessor_nativeAddFrameStack(
         if (item == stackSessions.end()) return -1;
         found = &item->second;
     }
-    const uint8_t* data = static_cast<const uint8_t*>(env->GetDirectBufferAddress(rgba));
+    // A focus frame is exactly w*h*4 bytes; reject a short Java buffer before reading it.
+    const uint8_t* data = directBytes(env, rgba, static_cast<jlong>((*found)->rgbaBytes()));
     if (!data) return -1;
-    (void)directBytes;
     return (*found)->addFrame(data, index);
 } catch (...) {
     return -1;
@@ -142,6 +146,7 @@ Java_com_m55_camera_night_FocusStackProcessor_nativeFinishStack(
 ) try {
     auto session = takeSession(stackMutex, stackSessions, handle);
     if (!session || !outRgba || !dims || env->GetArrayLength(dims) < 3) return JNI_FALSE;
+    if (env->GetDirectBufferCapacity(outRgba) < static_cast<jlong>(session->rgbaBytes())) return JNI_FALSE;
     uint8_t* rgba = static_cast<uint8_t*>(env->GetDirectBufferAddress(outRgba));
     if (!rgba) return JNI_FALSE;
     int outW = 0, outH = 0, clamped = 0;

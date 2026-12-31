@@ -284,7 +284,7 @@ data class LensCapabilities(
                     faceModes?.contains(CameraMetadata.STATISTICS_FACE_DETECT_MODE_SIMPLE) == true,
                 facesInResults = CaptureResult.STATISTICS_FACES in resultKeys,
                 edgeHighQualityMode = CaptureMetadata.highQualityMode(
-                    chars.get(CameraCharacteristics.EDGE_AVAILABLE_MODES),
+                    chars.get(CameraCharacteristics.EDGE_AVAILABLE_EDGE_MODES),
                     CaptureRequest.EDGE_MODE in keys,
                 ),
                 noiseHighQualityMode = CaptureMetadata.highQualityMode(

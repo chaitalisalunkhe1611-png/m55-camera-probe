@@ -88,6 +88,8 @@ class DurableJobQueue(
     @Volatile private var timeoutBlocked = false
     @Volatile private var workerRunning = false
     @Volatile private var pausedReason: String? = null
+    /** Workers wait for startup recovery so they never claim a job whose stale rows are still being removed. */
+    @Volatile private var recovered = false
 
     fun pendingCount(): Int = _uiState.value.pendingCount
 
@@ -281,6 +283,7 @@ class DurableJobQueue(
     /** Startup recovery: execute the pure planner's decisions, then resume work. */
     fun recover() {
         scope.launch {
+          try {
             for (action in RecoveryPlanner.plan(store.scan())) {
                 when (action) {
                     is RecoveryAction.DeleteUncommitted -> store.deleteJob(action.dir)
@@ -309,14 +312,18 @@ class DurableJobQueue(
                     }
                 }
             }
+          } finally {
+            // Runs even if an action threw: a stuck recovery must not leave the worker gated forever.
+            recovered = true
             updateUi()
             kick()
+          }
         }
     }
 
     fun kick() {
         synchronized(this) {
-            if (workerRunning) return
+            if (workerRunning || !recovered) return
             workerRunning = true
         }
         scope.launch {
@@ -324,7 +331,9 @@ class DurableJobQueue(
                 workerLoop()
             } finally {
                 synchronized(this@DurableJobQueue) { workerRunning = false }
-                if (hasCommittable()) kick()
+                // Re-kick only if the worker can actually claim work; otherwise this spins
+                // on disk scans while backgrounded after the FGS budget expired.
+                if (QueuePolicy.shouldRekick(hasCommittable(), timeoutBlocked, foreground)) kick()
             }
         }
     }
@@ -390,6 +399,14 @@ class DurableJobQueue(
             Log.e(DeviceProfile.LOG_TAG, "Durable job ${m.jobId} attempt ${m.attempts} failed", t)
             m.lastError = t.message ?: t.javaClass.simpleName
             m.state = QueuePolicy.stateAfterFailure(m.attempts)
+            // Partial rows must not survive into the next attempt (which would write into a
+            // half-written file) or into FAILED (which would leave IS_PENDING rows behind).
+            for (output in m.outputs) {
+                if (!output.complete && output.uri != null) {
+                    deleteUri(output.uri)
+                    output.uri = null
+                }
+            }
             runCatching { store.writeManifest(dir, m) }
             return m.state
         }
@@ -664,6 +681,7 @@ class DurableJobQueue(
         if (!m.dngPhaseDone) {
             for (output in m.outputs) {
                 if (!output.complete && output.skipped == null && !output.name.endsWith("_HDR.jpg")) {
+                    deleteUri(output.uri) // otherwise the IS_PENDING row is orphaned
                     output.skipped = "results lost (killed during capture)"
                     output.uri = null
                 }

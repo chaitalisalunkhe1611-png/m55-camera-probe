@@ -212,15 +212,21 @@ object RecoveryPlanner {
                 is SpoolStore.ScanEntry.Corrupt -> actions.add(RecoveryAction.KeepCorrupt(entry.dir, entry.reason))
                 is SpoolStore.ScanEntry.Valid -> {
                     val m = entry.manifest
+                    // Every unfinished pending row is removed before the job is resumed or failed,
+                    // including rows of FAILED jobs and of outputs already marked skipped.
+                    if (m.state != JobState.PUBLISHED) {
+                        for (output in m.outputs) {
+                            if (!output.complete && output.uri != null) {
+                                actions.add(RecoveryAction.DeleteUnfinishedUri(entry.dir, m, output))
+                            }
+                        }
+                    }
                     when (m.state) {
                         JobState.PUBLISHED -> actions.add(RecoveryAction.DeleteUncommitted(entry.dir))
                         JobState.FAILED -> actions.add(RecoveryAction.MarkFailed(entry.dir, m, m.lastError ?: "failed"))
                         JobState.PROCESSING, JobState.COMMITTED -> {
                             for (output in m.outputs) {
                                 if (output.complete || output.skipped != null) continue
-                                if (output.uri != null) {
-                                    actions.add(RecoveryAction.DeleteUnfinishedUri(entry.dir, m, output))
-                                }
                                 // AEB phase-1 DNGs need live CaptureResults; after a kill they
                                 // cannot be rewritten, so they are honestly skipped and only
                                 // the HDR companion is redone (design doc §4).

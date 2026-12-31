@@ -12,7 +12,7 @@ import java.io.File
 import java.io.IOException
 
 /** Regression: a failed preview write must not leak a temp file or overwrite a good preview. */
-class BeforeCacheTest {
+class BeforeCacheWriteTest {
     @get:Rule val tmp = TemporaryFolder()
 
     @Test fun successfulWriteLeavesOnlyTheFinalFile() {

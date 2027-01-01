@@ -188,7 +188,7 @@ inline void warpRgbaFixed(const uint8_t* src, int w, int h, const StackTransform
             for (int c = 0; c < 4; ++c) {
                 const int64_t v = int64_t(r0[x0 * 4 + c]) * w00 + int64_t(r0[x1 * 4 + c]) * w10 +
                                   int64_t(r1[x0 * 4 + c]) * w01 + int64_t(r1[x1 * 4 + c]) * w11;
-                out[x * 4 + c] = static_cast<uint8_t>(std::clamp<int64_t>((v + (1 << 31)) >> 32, 0, 255));
+                out[x * 4 + c] = static_cast<uint8_t>(std::clamp<int64_t>((v + (int64_t{1} << 31)) >> 32, 0, 255));
             }
             (void)syi;
         }
@@ -276,7 +276,10 @@ inline void buildPyramidFromLuma(const uint8_t* luma, int w, int h, Pyramid& p) 
 class FocusStacker {
 public:
     bool begin(int w, int h, int refIndex, int frameCount) {
-        if (w < 32 || h < 32 || (w & 1) || (h & 1) || frameCount < 2 || frameCount > 16) return false;
+        if (w < 32 || h < 32 || w > 4096 || h > 3072 ||
+            static_cast<int64_t>(w) * h > 4096LL * 3072LL ||
+            (w & 1) || (h & 1) || frameCount < 2 || frameCount > 16 ||
+            refIndex < 0 || refIndex >= frameCount) return false;
         w_ = w; h_ = h; refIndex_ = refIndex; frameCount_ = frameCount;
         cw_ = w / 2; ch_ = h / 2;
         fused_.clear(); current_.clear();
@@ -345,6 +348,8 @@ public:
     }
 
     int added() const { return added_; }
+    int width() const { return w_; }
+    int height() const { return h_; }
 
     // Collapses the fused pyramid, applies the crop covered by every
     // accepted transform, writes cropped RGBA. Returns false when fewer

@@ -16,6 +16,21 @@ package com.m55.camera.engine
 internal object CaptureMetadata {
 
     /**
+     * Camera2 SENSOR_INFO_COLOR_FILTER_ARRANGEMENT values are stable API
+     * constants: RGGB=0, GRBG=1, GBRG=2, BGGR=3. Keep this conversion pure so
+     * the reading-order string used by manifests and DNG writers is testable
+     * without an Android runtime. Unknown/non-Bayer values stay explicit;
+     * callers must not silently treat them as GBRG.
+     */
+    fun camera2CfaPattern(arrangement: Int?): String = when (arrangement) {
+        0 -> "RGGB"
+        1 -> "GRBG"
+        2 -> "GBRG"
+        3 -> "BGGR"
+        else -> "UNKNOWN"
+    }
+
+    /**
      * Flattened SENSOR_NOISE_PROFILE per frame: [S0, O0, S1, O1, ...] for the
      * 4 row-major quad channels; invalid entries become NaN (native fallback).
      * The camera glue flattens android.util.Pair so this stays pure.
@@ -35,6 +50,9 @@ internal object CaptureMetadata {
      * SENSOR_DYNAMIC_WHITE_LEVEL is a single Integer); anything missing or out
      * of range falls back to the session statics so the native always receives
      * a valid array (it rejects malformed ones wholesale, dropping the capture).
+     * Black levels are also checked against the selected white level after the
+     * same rounding used by the native parser; a driver reporting black >= white
+     * must not turn into a rejected capture.
      */
     fun frameCalibration(
         dynamicBlackLevels: List<FloatArray?>,
@@ -45,16 +63,32 @@ internal object CaptureMetadata {
         val frames = dynamicBlackLevels.size
         require(frames == dynamicWhiteLevels.size)
         require(staticBlack.size == 4)
+        val fallbackWhite = staticWhite.coerceIn(2, 1023)
+
+        fun whiteForFrame(frame: Int): Int = dynamicWhiteLevels[frame]
+            ?.takeIf { it in 2..1023 } ?: fallbackWhite
+
+        // Match native parseFrameCalibration: black < white and the rounded
+        // integer black must remain below the rounded integer white.
+        fun validBlack(value: Float, white: Int): Boolean =
+            value.isFinite() && value in 0f..256f && value < white.toFloat() &&
+                (value + 0.5f).toInt() < white
+
+        fun staticForSlot(slot: Int, white: Int): Float {
+            val candidate = staticBlack[slot].toFloat().coerceIn(0f, 256f)
+            return if (validBlack(candidate, white)) candidate else (white - 1).coerceIn(0, 256).toFloat()
+        }
+
         return FloatArray(frames * 5) { index ->
             val frame = index / 5
             val slot = index % 5
-            if (slot < 4) {
+            val white = whiteForFrame(frame)
+            if (slot == 4) {
+                white.toFloat()
+            } else {
                 val dynamic = dynamicBlackLevels[frame]
                 val value = dynamic?.takeIf { it.size == 4 }?.get(slot)
-                value?.takeIf { it.isFinite() && it in 0f..256f } ?: staticBlack[slot].coerceIn(0, 256).toFloat()
-            } else {
-                val dynamic = dynamicWhiteLevels[frame]
-                dynamic?.takeIf { it in 2..1023 }?.toFloat() ?: staticWhite.coerceIn(2, 1023).toFloat()
+                if (value != null && validBlack(value, white)) value else staticForSlot(slot, white)
             }
         }
     }

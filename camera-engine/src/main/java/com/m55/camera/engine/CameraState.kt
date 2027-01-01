@@ -123,7 +123,7 @@ data class LongExposureRunUi(
 data class CameraEngineState(
     val activeLens: CameraLens = CameraLens.MAIN,
     val captureMode: CaptureMode = CaptureMode.PHOTO,
-    val nightFrameCount: Int = 8,
+    val nightFrameCount: Int = 6,
     val localToneMappingEnabled: Boolean = true,
     val hotPixelCorrection: Boolean = false,
     val aebFusionEnabled: Boolean = true,

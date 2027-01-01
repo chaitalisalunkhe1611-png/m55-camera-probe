@@ -42,13 +42,14 @@ object NightDngWriter {
     private const val T_ASCII = 2
     private const val T_SHORT = 3
     private const val T_LONG = 4
+    private const val T_RATIONAL = 5
     private const val T_SRATIONAL = 10
 
     private fun typeSize(type: Int) = when (type) {
         T_BYTE, T_ASCII -> 1
         T_SHORT -> 2
         T_LONG -> 4
-        T_SRATIONAL -> 8
+        T_RATIONAL, T_SRATIONAL -> 8
         else -> throw IllegalArgumentException("tag type $type")
     }
 
@@ -78,6 +79,7 @@ object NightDngWriter {
     }
 
     private fun srationalsFromFloats(values: FloatArray, scale: Int = 10000): ByteArray {
+        require(values.all { it.isFinite() }) { "Cannot encode a non-finite rational" }
         val b = ByteArray(values.size * 8)
         for (i in values.indices) {
             val num = (values[i] * scale).roundToInt().coerceIn(Int.MIN_VALUE, Int.MAX_VALUE)
@@ -86,7 +88,7 @@ object NightDngWriter {
         return b
     }
 
-    private fun srationals(values: IntArray): ByteArray {
+    private fun rationals(values: IntArray): ByteArray {
         val b = ByteArray(values.size * 8)
         for (i in values.indices) {
             le32(b, i * 8, values[i]); le32(b, i * 8 + 4, 1)
@@ -94,17 +96,23 @@ object NightDngWriter {
         return b
     }
 
+    private fun srationals(values: IntArray): ByteArray = rationals(values)
+
     private fun ascii(s: String): ByteArray = (s + "\u0000").toByteArray(Charsets.US_ASCII)
 
     /** CFA char → DNG CFA colour code (R=0, G=1, B=2). */
     private fun cfaCodes(cfa: String): IntArray {
         require(cfa.length == 4) { "CFA pattern must have 4 entries" }
-        return IntArray(4) { i ->
+        val codes = IntArray(4) { i ->
             when (cfa[i]) {
                 'R' -> 0; 'G' -> 1; 'B' -> 2
                 else -> throw IllegalArgumentException("Unsupported CFA colour '${cfa[i]}'")
             }
         }
+        require(codes.count { it == 0 } == 1 && codes.count { it == 1 } == 2 &&
+            codes.count { it == 2 } == 1
+        ) { "CFA pattern must contain one red, two green and one blue sensel" }
+        return codes
     }
 
     /** CFAPlaneColor: unique plane colours in first-appearance order. */
@@ -129,8 +137,26 @@ object NightDngWriter {
     }
 
     fun write(out: OutputStream, meta: Meta, data: ByteBuffer) {
+        require(meta.width > 0 && meta.height > 0) { "Invalid RAW dimensions" }
+        require(meta.blackPattern.size == 4) { "BlackLevel requires four CFA values" }
+        require(meta.forwardD65.size == 9 && meta.forwardStdA.size == 9) {
+            "Forward matrices must be 3x3"
+        }
+        require(meta.asShotNeutral.size == 3) { "AsShotNeutral requires three values" }
+        require(meta.orientationExif in 1..8) { "Invalid EXIF orientation" }
+        require(meta.whiteLevel in 1..65535) { "Invalid white level" }
+        require(meta.blackPattern.all { it in 0 until meta.whiteLevel }) {
+            "BlackLevel entries must be non-negative and below WhiteLevel"
+        }
+        require(meta.forwardD65.all { it.isFinite() } && meta.forwardStdA.all { it.isFinite() }) {
+            "Forward matrices must be finite"
+        }
+        require(meta.asShotNeutral.all { it.isFinite() && it > 0f }) {
+            "AsShotNeutral values must be finite and positive"
+        }
         val pixels = meta.width.toLong() * meta.height
-        val src = data.duplicate()
+        require(pixels <= Int.MAX_VALUE / 2L) { "RAW image is too large for a TIFF strip" }
+        val src = data.duplicate().slice()
         require(src.remaining().toLong() >= pixels * 2) { "Merged RAW buffer too small" }
         val codes = cfaCodes(meta.cfa)
         val stripBytes = (pixels * 2).toInt()
@@ -138,33 +164,37 @@ object NightDngWriter {
         fun add(tag: Int, type: Int, values: ByteArray, count: Int) {
             entries.add(Entry(tag, type, values, count))
         }
+        fun addAscii(tag: Int, value: String) {
+            val bytes = ascii(value)
+            add(tag, T_ASCII, bytes, bytes.size)
+        }
         add(254, T_LONG, longs(intArrayOf(0)), 1) // NewSubfileType
         add(256, T_LONG, longs(intArrayOf(meta.width)), 1)
         add(257, T_LONG, longs(intArrayOf(meta.height)), 1)
         add(258, T_SHORT, shorts(intArrayOf(16)), 1)
         add(259, T_SHORT, shorts(intArrayOf(1)), 1) // Compression = none
         add(262, T_SHORT, shorts(intArrayOf(32803)), 1) // CFA
-        add(271, T_ASCII, ascii(meta.make), meta.make.length + 1)
-        add(272, T_ASCII, ascii(meta.model), meta.model.length + 1)
+        addAscii(271, meta.make)
+        addAscii(272, meta.model)
         add(273, T_LONG, longs(intArrayOf(0)), 1) // patched below
         add(274, T_SHORT, shorts(intArrayOf(meta.orientationExif)), 1)
         add(277, T_SHORT, shorts(intArrayOf(1)), 1)
         add(278, T_LONG, longs(intArrayOf(meta.height)), 1)
         add(279, T_LONG, longs(intArrayOf(stripBytes)), 1)
         add(284, T_SHORT, shorts(intArrayOf(1)), 1)
-        add(305, T_ASCII, ascii(meta.software), meta.software.length + 1)
-        if (meta.dateTime.isNotEmpty()) add(306, T_ASCII, ascii(meta.dateTime), meta.dateTime.length + 1)
+        addAscii(305, meta.software)
+        if (meta.dateTime.isNotEmpty()) addAscii(306, meta.dateTime)
         add(33421, T_SHORT, shorts(intArrayOf(2, 2)), 2)
         add(33422, T_BYTE, ByteArray(4) { codes[it].toByte() }, 4)
-        add(50706, T_SHORT, shorts(intArrayOf(1, 4, 0, 0)), 4) // DNGVersion 1.4.0.0
-        add(50707, T_SHORT, shorts(intArrayOf(1, 1, 0, 0)), 4) // BackwardVersion 1.1.0.0
-        add(50708, T_ASCII, ascii(meta.model), meta.model.length + 1)
+        add(50706, T_BYTE, byteArrayOf(1, 4, 0, 0), 4) // DNGVersion 1.4.0.0
+        add(50707, T_BYTE, byteArrayOf(1, 1, 0, 0), 4) // BackwardVersion 1.1.0.0
+        addAscii(50708, meta.model)
         add(50710, T_BYTE, ByteArray(planeColors(codes).size) { planeColors(codes)[it].toByte() }, planeColors(codes).size)
         add(50711, T_SHORT, shorts(intArrayOf(1)), 1) // CFALayout rectangular
         add(50713, T_SHORT, shorts(intArrayOf(2, 2)), 2) // BlackLevelRepeatDim
-        add(50714, T_SRATIONAL, srationals(meta.blackPattern.copyOf(4)), 4)
+        add(50714, T_RATIONAL, rationals(meta.blackPattern), 4)
         add(50717, T_LONG, longs(intArrayOf(meta.whiteLevel)), 1)
-        add(50718, T_SRATIONAL, srationals(intArrayOf(1, 1)), 2) // DefaultScale
+        add(50718, T_RATIONAL, rationals(intArrayOf(1, 1)), 2) // DefaultScale
         add(50721, T_SRATIONAL, srationalsFromFloats(invert3(meta.forwardD65)), 9) // ColorMatrix1
         add(50722, T_SRATIONAL, srationalsFromFloats(invert3(meta.forwardStdA)), 9) // ColorMatrix2
         add(50723, T_SRATIONAL, srationals(intArrayOf(1, 1, 0, 0, 1, 0, 0, 0, 1)), 9) // CameraCalibration1 = I
@@ -172,13 +202,17 @@ object NightDngWriter {
             add(50724, T_SRATIONAL, srationals(intArrayOf(1, 1, 0, 0, 1, 0, 0, 0, 1)), 9)
         }
         add(50727, T_SRATIONAL, srationalsFromFloats(floatArrayOf(1f, 1f, 1f)), 3) // AnalogBalance
-        add(50728, T_SRATIONAL, srationalsFromFloats(meta.asShotNeutral.copyOf(3)), 3)
+        add(50728, T_SRATIONAL, srationalsFromFloats(meta.asShotNeutral), 3)
         add(50730, T_SRATIONAL, srationals(intArrayOf(0)), 1) // BaselineExposure
-        add(50741, T_BYTE, (meta.rawUniqueId ?: ByteArray(16)).copyOf(16), 16)
+        if (meta.rawUniqueId != null) {
+            require(meta.rawUniqueId.size == 16) { "RawDataUniqueID requires 16 bytes" }
+            add(50781, T_BYTE, meta.rawUniqueId, 16)
+        }
         add(50778, T_SHORT, shorts(intArrayOf(meta.illuminant1)), 1)
         if (meta.illuminant2 != 0) add(50779, T_SHORT, shorts(intArrayOf(meta.illuminant2)), 1)
-        add(50780, T_SRATIONAL, srationalsFromFloats(meta.forwardD65.copyOf(9)), 9)
-        add(50781, T_SRATIONAL, srationalsFromFloats(meta.forwardStdA.copyOf(9)), 9)
+        add(50780, T_RATIONAL, rationals(intArrayOf(1)), 1) // BestQualityScale
+        add(50964, T_SRATIONAL, srationalsFromFloats(meta.forwardD65), 9) // ForwardMatrix1
+        add(50965, T_SRATIONAL, srationalsFromFloats(meta.forwardStdA), 9) // ForwardMatrix2
         entries.sortBy { it.tag }
 
         // Layout: header(8) + IFD(2 + n*12 + 4) + extra data (even-aligned) + strip.
@@ -192,13 +226,14 @@ object NightDngWriter {
                 extraBytes += entry.dataSize
             }
         }
-        val stripOffset = extraOffset + extraBytes
+        val unalignedStripOffset = extraOffset + extraBytes
+        val stripOffset = unalignedStripOffset + (unalignedStripOffset % 2)
         // Patch StripOffsets now that the layout is known.
         val stripEntryIndex = entries.indexOfFirst { it.tag == 273 }
         entries[stripEntryIndex] = Entry(273, T_LONG, longs(intArrayOf(stripOffset)), 1)
 
         val header = ByteArray(8)
-        header[0] = 'I'.code.toByte(); header[1] = 'M'.code.toByte()
+        header[0] = 'I'.code.toByte(); header[1] = 'I'.code.toByte() // little-endian TIFF
         le16(header, 2, 42); le32(header, 4, 8)
         out.write(header)
         val ifdHead = ByteArray(2); le16(ifdHead, 0, entries.size); out.write(ifdHead)
@@ -207,7 +242,7 @@ object NightDngWriter {
             val rec = ByteArray(12)
             le16(rec, 0, entry.tag); le16(rec, 2, entry.type); le32(rec, 4, entry.count)
             if (entry.dataSize <= 4) {
-                entry.values.copyInto(rec, 0, 0, entry.dataSize)
+                entry.values.copyInto(rec, 8, 0, entry.dataSize)
             } else {
                 le32(rec, 8, extraOffsets[index])
             }
@@ -228,6 +263,10 @@ object NightDngWriter {
             out.write(entry.values)
             written += entry.dataSize
         }
+        if (written < stripOffset) {
+            out.write(ByteArray(stripOffset - written))
+            written = stripOffset
+        }
         require(written == stripOffset)
         // Strip: stream the merged RAW bytes without materialising a copy.
         src.limit(stripBytes)
@@ -246,6 +285,10 @@ object NightDngWriter {
         val r = wbGains[0].takeIf { it.isFinite() && it > 0 } ?: 1.6f
         val g = wbGains[1].takeIf { it.isFinite() && it > 0 } ?: 1f
         val b = wbGains[3].takeIf { it.isFinite() && it > 0 } ?: 1.6f
-        return floatArrayOf(g / r, 1f, g / b)
+        fun reciprocal(value: Float): Float {
+            val result = g / value
+            return if (result.isFinite() && result > 0f) result else 1f
+        }
+        return floatArrayOf(reciprocal(r), 1f, reciprocal(b))
     }
 }

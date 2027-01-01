@@ -403,11 +403,95 @@ static void testPickerRanking() {
     printf("picker ranking OK\n");
 }
 
+static void testOddGeometryTails() {
+    const int w = 5, h = 5;
+    float blacks[4] = {10, 20, 30, 40};
+    float noise[8] = {0};
+    std::vector<uint16_t> px(static_cast<size_t>(w) * h);
+    for (int y = 0; y < h; ++y) for (int x = 0; x < w; ++x) {
+        const int ch = (y & 1) * 2 + (x & 1);
+        px[static_cast<size_t>(y) * w + x] = uint16_t(int(blacks[ch]) + 100);
+    }
+    auto buf = packFrame(px, w, h, 0);
+    for (bool trails : {false, true}) {
+        LongExposureAccumulator acc;
+        assert(acc.begin(w, h, trails, blacks, 1023, noise, 12.f));
+        assert(acc.addFrame(buf.data(), w * 2) == 1);
+        std::vector<uint16_t> mosaic(px.size());
+        assert(acc.finish(mosaic.data(), nullptr, 1.f, 1.f, 1.f) == 1);
+        for (size_t i = 0; i < px.size(); ++i) assert(mosaic[i] == px[i]);
+    }
+    printf("odd-size Silk/Trails tail channel indices OK\n");
+}
+
+static void testDynamicBlackRenderNormalization() {
+    const int w = 16, h = 16;
+    float blacks[4] = {0, 1000, 2000, 3000};
+    float noise[8] = {0};
+    LongExposureAccumulator acc;
+    assert(acc.begin(w, h, false, blacks, 65535, noise, 12.f));
+    std::vector<uint16_t> px(static_cast<size_t>(w) * h);
+    for (int y = 0; y < h; ++y) for (int x = 0; x < w; ++x) {
+        const int ch = (y & 1) * 2 + (x & 1);
+        // Equal normalized signal in every CFA channel, despite different
+        // black offsets and therefore different white-minus-black ranges.
+        px[static_cast<size_t>(y) * w + x] = uint16_t(
+            blacks[ch] + (65535 - int(blacks[ch])) / 10);
+    }
+    auto buf = packFrame(px, w, h, 0);
+    assert(acc.addFrame(buf.data(), w * 2) == 1);
+    std::vector<uint16_t> mosaic(px.size());
+    std::vector<uint8_t> rgba(static_cast<size_t>(w / 2) * (h / 2) * 4);
+    assert(acc.finish(mosaic.data(), rgba.data(), 1.f, 1.f, 1.f) == 1);
+    for (size_t i = 0; i < rgba.size(); i += 4) {
+        assert(std::abs(int(rgba[i]) - int(rgba[i + 1])) <= 1);
+        assert(std::abs(int(rgba[i]) - int(rgba[i + 2])) <= 1);
+        assert(rgba[i] >= 85 && rgba[i] <= 93);
+    }
+    printf("dynamic-black per-channel render normalization OK\n");
+}
+
+static void testDefensiveLimitsAndReuse() {
+    const int w = 8, h = 8;
+    float blacks[4] = {64, 64, 64, 64};
+    float noise[8] = {0.f};
+    LongExposureAccumulator acc;
+    assert(!acc.begin(w + 4089, h, false, blacks, 1023, noise, 12.f));
+    float badBlacks[4] = {64, 64, std::numeric_limits<float>::quiet_NaN(), 64};
+    assert(!acc.begin(w, h, false, badBlacks, 1023, noise, 12.f));
+    assert(!acc.begin(w, h, false, blacks, 1023, noise,
+                      std::numeric_limits<float>::quiet_NaN()));
+    float blackAtWhite[4] = {1023, 64, 64, 64};
+    assert(!acc.begin(w, h, false, blackAtWhite, 1023, noise, 12.f));
+    assert(!acc.begin(w, h, false, nullptr, 2, noise, 12.f));
+    assert(acc.begin(w, h, false, blacks, 1023, noise, 12.f, 2));
+    std::vector<uint16_t> px(static_cast<size_t>(w) * h, 300);
+    auto buf = packFrame(px, w, h, 0);
+    assert(acc.addFrame(buf.data(), w * 2) == 1);
+    assert(acc.addFrame(buf.data(), w * 2) == 2);
+    assert(acc.addFrame(buf.data(), w * 2) == -1); // configured cap, not 4096
+    acc.cancel();
+    assert(acc.bytesHeld() == 0);
+    assert(acc.begin(w, h, true, blacks, 1023, noise, 12.f));
+    assert(acc.bytesHeld() == static_cast<size_t>(w) * h * 6);
+    assert(acc.begin(w, h, false, blacks, 1023, noise, 12.f));
+    assert(acc.bytesHeld() == static_cast<size_t>(w) * h * 4); // no stale peak plane
+
+    FocusStacker stack;
+    assert(!stack.begin(32, 32, -1, 2));
+    assert(!stack.begin(32, 32, 2, 2));
+    assert(stack.begin(32, 32, 1, 2));
+    printf("defensive limits + accumulator reuse OK\n");
+}
+
 int main() {
     setvbuf(stdout, nullptr, _IONBF, 0);
     testSilkMeanAndStride();
     testOverflowExact();
     testCancelEveryFrame();
+    testOddGeometryTails();
+    testDynamicBlackRenderNormalization();
+    testDefensiveLimitsAndReuse();
     testTrailsHueAndHotPixel();
     testTrailsStaticNoiseNotRaised();
     testPyramidExactReconstruction();

@@ -5,7 +5,7 @@
 #include <cstdint>
 #include <vector>
 
-#if defined(__ARM_NEON) || defined(__aarch64__)
+#if defined(__aarch64__)
 #include <arm_neon.h>
 #define M55_RAW_NEON 1
 #else
@@ -119,21 +119,38 @@ inline void subpixelTaps(float shift, int& evenOffset, float& frac) {
 // corner — equal weights are off-centre and measured far worse). Samples are
 // black-subtracted up front; every quantity below is linear in that space.
 // Output stays half-size; no full-size float RGB allocation.
-inline void demosaicQuad(const uint16_t* raw, int w, int h, int x, int y,
-                         int black, float inv, float& r, float& g, float& b) {
+template <bool kPerChannelScale>
+inline void demosaicQuadImpl(const uint16_t* raw, int w, int h, int x, int y,
+                             const int black[4], const float* channelInv, float inv,
+                             float& r, float& g, float& b) {
     // Interior fast path: every tap below stays inside [x-3, x+4] x [y-3, y+4]
     // (the HA windows of the own and neighbouring R/B sites), so in-bounds
     // quads skip the per-tap mirror branches. Identical values; border quads
     // take the mirrored path. (Host: this is most of the pass-5/pass-4 cost gap.)
+    if (!raw || w <= 0 || h <= 0) { r = g = b = 0.f; return; }
     const bool interior = x >= 3 && y >= 3 && x + 4 < w && y + 4 < h;
+    auto mirror = [](int v, int n) {
+        if (n <= 1) return 0;
+        // Repeat reflection for tiny frames; one pass is insufficient when a
+        // tap is farther than one frame width beyond the edge.
+        while (v < 0 || v >= n) {
+            if (v < 0) v = -v;
+            else v = 2 * n - 2 - v;
+        }
+        return v;
+    };
+    (void)channelInv;
+    (void)inv;
     auto sample = [&](int xx, int yy) {
-        if (interior) return float(raw[yy*w+xx]) - float(black);
-        // Mirror at the border, retaining Bayer parity.
-        if (xx<0) xx=-xx;
-        if (yy<0) yy=-yy;
-        if (xx>=w) xx=2*w-2-xx;
-        if (yy>=h) yy=2*h-2-yy;
-        return float(raw[yy*w+xx]) - float(black);
+        if (!interior) {
+            // Mirror at the border, retaining Bayer parity where possible.
+            xx = mirror(xx, w);
+            yy = mirror(yy, h);
+        }
+        const int channel = (yy & 1) * 2 + (xx & 1);
+        const float value = float(raw[yy*w+xx]) - float(black[channel]);
+        if constexpr (kPerChannelScale) return value * channelInv[channel];
+        else return value;
     };
     // Hamilton-Adams green at an R/B site: directional estimates carry the
     // native-channel Laplacian correction, soft-blended toward the axis with
@@ -162,9 +179,49 @@ inline void demosaicQuad(const uint16_t* raw, int w, int h, int x, int y,
     auto diffB = [&](int xx, int yy) { return sample(xx,yy)-greenHA(xx,yy); };
     const float dr=(9.f*(rSite-gAtR)+3.f*diffR(x+2,y+1)+3.f*diffR(x,y-1)+diffR(x+2,y-1))*.0625f;
     const float db=(9.f*(bSite-gAtB)+3.f*diffB(x-1,y)+3.f*diffB(x+1,y+2)+diffB(x-1,y+2))*.0625f;
-    r=std::max(0.f, blockG+dr)*inv;
-    b=std::max(0.f, blockG+db)*inv;
-    g=std::max(0.f, blockG)*inv;
+    if constexpr (kPerChannelScale) {
+        // Samples were normalized by their own CFA channel's range above.
+        r = std::max(0.f, blockG + dr);
+        b = std::max(0.f, blockG + db);
+        g = std::max(0.f, blockG);
+    } else {
+        r = std::max(0.f, blockG + dr) * inv;
+        b = std::max(0.f, blockG + db) * inv;
+        g = std::max(0.f, blockG) * inv;
+    }
+}
+
+// Scalar-black compatibility entry point used by the Night renderers and the
+// row-8 parity tests.  The array overload below preserves each CFA channel's
+// own black level for the streaming long-exposure renderer.
+inline void demosaicQuad(const uint16_t* raw, int w, int h, int x, int y,
+                         int black, float inv, float& r, float& g, float& b) {
+    const int levels[4] = {black, black, black, black};
+    demosaicQuadImpl<false>(raw, w, h, x, y, levels, nullptr, inv, r, g, b);
+}
+
+inline void demosaicQuad(const uint16_t* raw, int w, int h, int x, int y,
+                         const int black[4], float inv, float& r, float& g, float& b) {
+    demosaicQuadImpl<false>(raw, w, h, x, y, black, nullptr, inv, r, g, b);
+}
+
+// Dynamic-black variant: normalize each sensel by its own white-minus-black
+// range before doing any interpolation.  The scalar-black entry points above
+// retain their original arithmetic and row-8 parity behavior.
+inline void demosaicQuad(const uint16_t* raw, int w, int h, int x, int y,
+                         const int black[4], const float channelInv[4],
+                         float& r, float& g, float& b) {
+    demosaicQuadImpl<true>(raw, w, h, x, y, black, channelInv, 1.f, r, g, b);
+}
+
+inline void demosaicQuadDynamic(const uint16_t* raw, int w, int h, int x, int y,
+                                const int black[4], int whiteLevel,
+                                float& r, float& g, float& b) {
+    float channelInv[4];
+    for (int ch = 0; ch < 4; ++ch) {
+        channelInv[ch] = 1.0f / float(std::max(1, whiteLevel - black[ch]));
+    }
+    demosaicQuad(raw, w, h, x, y, black, channelInv, r, g, b);
 }
 
 // ---------------------------------------------------------------------
@@ -579,17 +636,24 @@ inline void highlightChromaRollOff(float& r, float& g, float& b, const ClipStren
 // ---------------------------------------------------------------------
 // Malvar-He-Cutler (ICASSP 2004) 5x5 gradient-corrected linear demosaic,
 // exact published constants (alpha = 1/2, beta = 5/8, gamma = 3/4) in the
-// paper's closed form. GBRG phase: G at (even, even) and (odd, odd), B at
-// (even, odd), R at (odd, even). Per-site entry point: a strip/tile driver
+// paper's closed form. GBRG phase: G at (even, even) and (odd, odd), R at
+// (even, odd), B at (odd, even). Per-site entry point: a strip/tile driver
 // only needs a 5-row sliding window of RAW — no full-res float plane.
 // ---------------------------------------------------------------------
 inline void demosaicMhc5x5(const uint16_t* raw, int w, int h, int x, int y,
                            int black, float inv, float& r, float& g, float& b) {
+    if (!raw || w <= 0 || h <= 0) { r = g = b = 0.f; return; }
+    auto mirror = [](int v, int n) {
+        if (n <= 1) return 0;
+        while (v < 0 || v >= n) {
+            if (v < 0) v = -v;
+            else v = 2 * n - 2 - v;
+        }
+        return v;
+    };
     auto sample = [&](int xx, int yy) {
-        if (xx < 0) xx = -xx;
-        if (yy < 0) yy = -yy;
-        if (xx >= w) xx = 2 * w - 2 - xx;
-        if (yy >= h) yy = 2 * h - 2 - yy;
+        xx = mirror(xx, w);
+        yy = mirror(yy, h);
         return float(raw[yy * w + xx]) - float(black);
     };
     // Native channel at this site per GBRG parity.
@@ -616,14 +680,24 @@ inline void demosaicMhc5x5(const uint16_t* raw, int w, int h, int x, int y,
         r = (0.25f*gDiag + 0.75f*(c - 0.25f*nAxis2)) * inv;
     } else { // G native: R and B neighbours sit on opposite axes
         g = c * inv;
-        const float rAx = sample(x, y-1) + sample(x, y+1);   // R column
-        const float bAx = sample(x-1, y) + sample(x+1, y);   // B row
-        const float rAxis2 = sample(x, y-2) + sample(x, y+2);   // interpolation axis
-        const float bAxis2 = sample(x-2, y) + sample(x+2, y);
-        const float bAxis2b = sample(x, y-2) + sample(x, y+2);
-        const float rAxis2b = sample(x-2, y) + sample(x+2, y);
-        r = (0.5f*rAx + 0.625f*c + 0.0625f*rAxis2 - 0.125f*rAxis2b - 0.125f*gDiag) * inv;
-        b = (0.5f*bAx + 0.625f*c + 0.0625f*bAxis2 - 0.125f*bAxis2b - 0.125f*gDiag) * inv;
+        // At phase 0 (even,even), R is vertical and B horizontal.  At
+        // phase 3 (odd,odd) those axes are exchanged; using the phase-0
+        // taps here swaps red and blue on half of the green sites.
+        const bool phase3 = phase == 3;
+        const float vertical = sample(x, y-1) + sample(x, y+1);
+        const float horizontal = sample(x-1, y) + sample(x+1, y);
+        const float vertical2 = sample(x, y-2) + sample(x, y+2);
+        const float horizontal2 = sample(x-2, y) + sample(x+2, y);
+        const float rAx = phase3 ? horizontal : vertical;
+        const float bAx = phase3 ? vertical : horizontal;
+        // Published green-site kernel: native-axis +/-2 is -1/8, while the
+        // opposite-axis +/-2 taps are +0.5/8.  Both axes transpose at phase 3.
+        const float rNative2 = phase3 ? horizontal2 : vertical2;
+        const float rOther2 = phase3 ? vertical2 : horizontal2;
+        const float bNative2 = phase3 ? vertical2 : horizontal2;
+        const float bOther2 = phase3 ? horizontal2 : vertical2;
+        r = (0.5f*rAx + 0.625f*c - 0.125f*rNative2 + 0.0625f*rOther2 - 0.125f*gDiag) * inv;
+        b = (0.5f*bAx + 0.625f*c - 0.125f*bNative2 + 0.0625f*bOther2 - 0.125f*gDiag) * inv;
     }
 }
 } // namespace m55

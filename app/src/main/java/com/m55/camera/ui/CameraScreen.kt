@@ -177,7 +177,10 @@ private fun Tools(state: CameraEngineState, hud: HudOverlayState, vm: CameraView
                 vm::toggleCaptureFormat, enabled = !state.busy && state.capabilities?.rawSize != null)
             CaptureMode.NIGHT -> {
                 val frames = minOf(state.nightFrameCount, state.thermalState.maxNightFrames)
-                HudToggleChip("${frames}F RAW", true, vm::toggleNightFrameCount, enabled = !state.busy,
+                // Under throttling both toggle positions capture at the same
+                // capped count, so disable it rather than implying a change.
+                HudToggleChip("${frames}F RAW", true, vm::toggleNightFrameCount,
+                    enabled = !state.busy && state.thermalState.maxNightFrames >= 6,
                     activeColor = if (state.thermalState.isThrottled) ProAmber else NightCyan)
                 HudToggleChip(if (state.localToneMappingEnabled) "LTM ON" else "FILMIC", state.localToneMappingEnabled,
                     vm::toggleLocalToneMapping, activeColor = NightCyan, enabled = !state.busy)

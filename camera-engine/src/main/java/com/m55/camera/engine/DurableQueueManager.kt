@@ -84,9 +84,10 @@ class DurableJobQueue(
 
     /** Installed by the app module: starts the foreground service. Failures are caught there. */
     @Volatile var serviceStarter: (() -> Unit)? = null
-    @Volatile private var foreground = true
     @Volatile private var timeoutBlocked = false
     @Volatile private var workerRunning = false
+    @Volatile private var recoveryPending = false
+    @Volatile private var closed = false
     @Volatile private var pausedReason: String? = null
 
     fun pendingCount(): Int = _uiState.value.pendingCount
@@ -114,6 +115,7 @@ class DurableJobQueue(
         width: Int,
         height: Int,
         cameraId: String,
+        cfaPattern: String,
         orientationDeg: Int,
         createdMs: Long,
     ): QueueManifest {
@@ -139,7 +141,7 @@ class DurableJobQueue(
             cameraId = cameraId,
             width = width,
             height = height,
-            cfa = "GBRG",
+            cfa = cfaPattern,
             sessionBlack = 0,
             sessionWhite = 0,
             orientationDeg = orientationDeg,
@@ -166,9 +168,7 @@ class DurableJobQueue(
             java.nio.file.Files.move(sourceDir.toPath(), targetDir.toPath())
         }
         store.writeManifest(targetDir, manifest)
-        updateUi()
-        serviceStarter?.let { runCatching { it.invoke() } }
-        kick()
+        onEnqueue()
         onCommitted(manifest.jobId)
         return manifest
     }
@@ -242,12 +242,14 @@ class DurableJobQueue(
             }
             publishUri(uri)
             stacked.complete = true
-            for (b in bracketOutputs) if (!b.complete) { b.skipped = "stacked into ${stacked.name}"; b.uri = null }
+            for (b in bracketOutputs) {
+                if (!b.complete) skipOutput(b, "stacked into ${stacked.name}")
+            }
             store.writeManifest(dir, m)
             return
         }
         // Registration failure: save the bracket frames only (design §5C).
-        stacked.skipped = failure ?: "registration failed"
+        skipOutput(stacked, failure ?: "registration failed")
         for ((frame, out) in frames.zip(bracketOutputs)) {
             if (out.complete) continue
             val uri = ensurePendingUri(dir, m, out)
@@ -260,7 +262,7 @@ class DurableJobQueue(
     }
 
     fun setForeground(value: Boolean) {
-        foreground = value
+        if (closed) return
         if (value) {
             timeoutBlocked = false
             updateUi()
@@ -270,51 +272,83 @@ class DurableJobQueue(
 
     /** FGS budget expired: stop claiming new jobs until next foreground/enqueue. */
     fun onServiceTimeout() {
+        if (closed) return
         timeoutBlocked = true
         updateUi()
     }
 
+    private fun onEnqueue() {
+        if (closed) return
+        timeoutBlocked = false
+        updateUi()
+        serviceStarter?.let { runCatching { it.invoke() } }
+        kick()
+    }
+
     fun close() {
+        if (closed) return
+        closed = true
+        if (DurableQueues.active === this) DurableQueues.active = null
         scope.cancel()
     }
 
     /** Startup recovery: execute the pure planner's decisions, then resume work. */
     fun recover() {
+        synchronized(this) {
+            if (closed || recoveryPending) return
+            recoveryPending = true
+        }
         scope.launch {
-            for (action in RecoveryPlanner.plan(store.scan())) {
-                when (action) {
-                    is RecoveryAction.DeleteUncommitted -> store.deleteJob(action.dir)
-                    is RecoveryAction.KeepCorrupt ->
-                        Log.w(DeviceProfile.LOG_TAG, "Keeping corrupt queue job ${action.dir.name}: ${action.reason}")
-                    is RecoveryAction.DeleteUnfinishedUri -> {
-                        deleteUri(action.output.uri)
-                        action.output.uri = null
-                        runCatching { store.writeManifest(action.dir, action.manifest) }
-                    }
-                    is RecoveryAction.MarkOutputSkipped -> {
-                        action.output.skipped = action.reason
-                        action.output.uri = null
-                        runCatching { store.writeManifest(action.dir, action.manifest) }
-                    }
-                    is RecoveryAction.MarkFailed -> {
-                        action.manifest.state = JobState.FAILED
-                        action.manifest.lastError = action.reason
-                        runCatching { store.writeManifest(action.dir, action.manifest) }
-                    }
-                    is RecoveryAction.Resume -> {
-                        if (action.manifest.state == JobState.PROCESSING) {
-                            action.manifest.state = JobState.COMMITTED
+            try {
+                for (action in RecoveryPlanner.plan(store.scan())) {
+                    when (action) {
+                        is RecoveryAction.DeleteUncommitted -> store.deleteJob(action.dir)
+                        is RecoveryAction.KeepCorrupt ->
+                            Log.w(DeviceProfile.LOG_TAG, "Keeping corrupt queue job ${action.dir.name}: ${action.reason}")
+                        is RecoveryAction.DeleteUnfinishedUri -> {
+                            clearUriIfDeleted(action.output)
                             runCatching { store.writeManifest(action.dir, action.manifest) }
+                        }
+                        is RecoveryAction.MarkOutputSkipped -> {
+                            // Keep this action self-contained: a caller may
+                            // execute a plan after an earlier cleanup failed.
+                            if (clearUriIfDeleted(action.output)) {
+                                action.output.skipped = action.reason
+                            } else {
+                                action.manifest.lastError = "Pending MediaStore row cleanup deferred"
+                            }
+                            runCatching { store.writeManifest(action.dir, action.manifest) }
+                        }
+                        is RecoveryAction.MarkFailed -> {
+                            discardUnfinishedUris(action.manifest)
+                            action.manifest.state = JobState.FAILED
+                            action.manifest.lastError = action.reason
+                            runCatching { store.writeManifest(action.dir, action.manifest) }
+                        }
+                        is RecoveryAction.Resume -> {
+                            if (action.manifest.state == JobState.PROCESSING) {
+                                action.manifest.state = JobState.COMMITTED
+                                runCatching { store.writeManifest(action.dir, action.manifest) }
+                            }
                         }
                     }
                 }
+            } catch (t: Throwable) {
+                Log.e(DeviceProfile.LOG_TAG, "Queue recovery failed", t)
+            } finally {
+                // A foreground/enqueue kick may arrive while this coroutine is
+                // scanning.  Do not let the worker claim jobs before cleanup.
+                recoveryPending = false
+                if (!closed) {
+                    updateUi()
+                    kick()
+                }
             }
-            updateUi()
-            kick()
         }
     }
 
     fun kick() {
+        if (closed || recoveryPending || timeoutBlocked) return
         synchronized(this) {
             if (workerRunning) return
             workerRunning = true
@@ -324,7 +358,7 @@ class DurableJobQueue(
                 workerLoop()
             } finally {
                 synchronized(this@DurableJobQueue) { workerRunning = false }
-                if (hasCommittable()) kick()
+                if (!closed && !recoveryPending && !timeoutBlocked && hasCommittable()) kick()
             }
         }
     }
@@ -335,7 +369,7 @@ class DurableJobQueue(
 
     private suspend fun workerLoop() {
         while (true) {
-            if (timeoutBlocked && !foreground) {
+            if (recoveryPending || timeoutBlocked) {
                 updateUi()
                 return
             }
@@ -390,6 +424,7 @@ class DurableJobQueue(
             Log.e(DeviceProfile.LOG_TAG, "Durable job ${m.jobId} attempt ${m.attempts} failed", t)
             m.lastError = t.message ?: t.javaClass.simpleName
             m.state = QueuePolicy.stateAfterFailure(m.attempts)
+            if (m.state == JobState.FAILED) discardUnfinishedUris(m)
             runCatching { store.writeManifest(dir, m) }
             return m.state
         }
@@ -418,9 +453,22 @@ class DurableJobQueue(
         val shading = MediaStoreSaver.shadingGains(
             renderResult[CaptureResult.STATISTICS_LENS_SHADING_CORRECTION_MAP],
         )
+        val staticBlack = IntArray(4) {
+            shot.caps.blackLevels.getOrElse(it) { shot.caps.blackLevel }
+        }
+        val staticWhite = shot.caps.whiteLevel
         val frameMetas = frames.mapIndexed { requestIndex, frame ->
             val raw = frame.raw as RawFrame.Spool
             val result = frame.result
+            // Use the same validation/fallback contract as the native merge.
+            // In particular, do not let copyOf(4) turn a short driver array
+            // into zero black levels or persist an invalid dynamic white.
+            val calibration = CaptureMetadata.frameCalibration(
+                listOf(result[CaptureResult.SENSOR_DYNAMIC_BLACK_LEVEL]),
+                listOf(result[CaptureResult.SENSOR_DYNAMIC_WHITE_LEVEL]),
+                staticBlack,
+                staticWhite,
+            )
             FrameMeta(
                 file = SpoolStore.frameFileName(raw.acquisitionIndex),
                 timestamp = result[CaptureResult.SENSOR_TIMESTAMP] ?: 0L,
@@ -428,9 +476,8 @@ class DurableJobQueue(
                 requestIndex = requestIndex,
                 exposureNs = result[CaptureResult.SENSOR_EXPOSURE_TIME] ?: 0L,
                 iso = result[CaptureResult.SENSOR_SENSITIVITY] ?: 0,
-                dynamicBlack = result[CaptureResult.SENSOR_DYNAMIC_BLACK_LEVEL]?.copyOf(4)
-                    ?: FloatArray(4) { shot.caps.blackLevel.toFloat() },
-                dynamicWhite = result[CaptureResult.SENSOR_DYNAMIC_WHITE_LEVEL] ?: shot.caps.whiteLevel,
+                dynamicBlack = FloatArray(4) { calibration[it] },
+                dynamicWhite = calibration[4].toInt(),
                 noiseProfile = MediaStoreSaver.noiseProfileDoubles(result)
                     ?.let { d -> FloatArray(8) { d[it].toFloat() } }
                     ?: FloatArray(8) { Float.NaN },
@@ -466,6 +513,7 @@ class DurableJobQueue(
             height = size.height,
             cfa = shot.caps.cfaPattern,
             sessionBlack = shot.caps.blackLevel,
+            sessionBlackPattern = staticBlack,
             sessionWhite = shot.caps.whiteLevel,
             orientationDeg = shot.orientation,
             lookId = shot.colorLook.name,
@@ -494,9 +542,7 @@ class DurableJobQueue(
             // honestly skipped by the worker/recovery, HDR still proceeds.
             Log.e(DeviceProfile.LOG_TAG, "AEB phase 1 incomplete for ${manifest.jobId}; HDR recovery applies", t)
         }
-        updateUi()
-        serviceStarter?.let { runCatching { it.invoke() } }
-        kick()
+        onEnqueue()
         onCommitted(manifest.jobId)
         return manifest
     }
@@ -558,11 +604,12 @@ class DurableJobQueue(
                 store.readFrameInto(dir, frame, m, readBuf)
                 processor.addFramePacked(readBuf)
             }
+            val frameCalibration = calibrationOf(frames, m)
             val merge = processor.mergeAndFinish(
                 rGain = m.renderWb[0], gGain = m.renderWb[1], bGain = m.renderWb[2],
                 useLocalToneMapping = m.localToneMapping,
                 noiseProfiles = CaptureMetadata.noiseProfiles(frames.map { doublesOf(it.noiseProfile) }),
-                frameCalibration = calibrationOf(frames, m),
+                frameCalibration = frameCalibration,
                 colorMatrix = m.colorMatrix,
                 shadingGains = m.shadingGains,
                 shadingWidth = m.shadingWidth,
@@ -570,14 +617,15 @@ class DurableJobQueue(
             ) ?: throw IOException("Night merge failed")
             if (!dngOut.complete) {
                 val uri = ensurePendingUri(dir, m, dngOut)
-                val ref = frames[merge.referenceFrameIndex.coerceIn(frames.indices)]
+                val refIndex = merge.referenceFrameIndex.coerceIn(frames.indices)
+                val ref = frames[refIndex]
                 val meta = NightDngWriter.Meta(
                     width = m.width,
                     height = m.height,
                     orientationExif = MediaStoreSaver.degreesToExifOrientation(m.orientationDeg),
                     cfa = m.cfa,
-                    blackPattern = IntArray(4) { ref.dynamicBlack[it].roundToInt() },
-                    whiteLevel = ref.dynamicWhite,
+                    blackPattern = IntArray(4) { frameCalibration[refIndex * 5 + it].roundToInt() },
+                    whiteLevel = frameCalibration[refIndex * 5 + 4].roundToInt(),
                     forwardD65 = m.forwardD65,
                     forwardStdA = m.forwardStdA,
                     asShotNeutral = NightDngWriter.asShotNeutral(
@@ -634,7 +682,7 @@ class DurableJobQueue(
                 noiseProfiles = CaptureMetadata.noiseProfiles(listOf(doublesOf(frame.noiseProfile))),
                 frameCalibration = CaptureMetadata.frameCalibration(
                     listOf(frame.dynamicBlack), listOf(frame.dynamicWhite),
-                    IntArray(4) { m.sessionBlack }, m.sessionWhite,
+                    m.sessionBlackPattern, m.sessionWhite,
                 ),
                 colorMatrix = m.colorMatrix,
                 shadingGains = m.shadingGains,
@@ -663,9 +711,14 @@ class DurableJobQueue(
     private fun processAeb(dir: File, m: QueueManifest) {
         if (!m.dngPhaseDone) {
             for (output in m.outputs) {
-                if (!output.complete && output.skipped == null && !output.name.endsWith("_HDR.jpg")) {
-                    output.skipped = "results lost (killed during capture)"
-                    output.uri = null
+                if (!output.complete && !output.name.endsWith("_HDR.jpg")) {
+                    if (output.skipped == null) {
+                        skipOutput(output, "results lost (killed during capture)")
+                    } else {
+                        // Also clean inconsistent manifests which were marked
+                        // skipped before their pending row was removed.
+                        clearUriIfDeleted(output)
+                    }
                 }
             }
             m.dngPhaseDone = true
@@ -677,7 +730,7 @@ class DurableJobQueue(
         require(frames.size == 3) { "AEB job needs exactly 3 frames" }
         val exposures = m.exposuresUnit
         if (exposures.size != 3 || exposures.any { it <= 0f || !it.isFinite() }) {
-            hdr.skipped = "exposure data unavailable"
+            skipOutput(hdr, "exposure data unavailable")
             store.writeManifest(dir, m)
             return
         }
@@ -700,7 +753,7 @@ class DurableJobQueue(
             ),
         )
         if (rgba == null) {
-            hdr.skipped = "fusion unavailable"
+            skipOutput(hdr, "fusion unavailable")
             store.writeManifest(dir, m)
             return
         }
@@ -732,20 +785,26 @@ class DurableJobQueue(
         scope.launch {
             val dir = File(store.pendingRoot, jobId)
             val m = runCatching { store.readManifest(dir) }.getOrNull() ?: return@launch
+            var cleanupFailed = false
             for (output in m.outputs) {
                 if (!output.complete) {
-                    deleteUri(output.uri)
-                    output.uri = null
-                    output.skipped = null
+                    if (clearUriIfDeleted(output)) output.skipped = null
+                    else cleanupFailed = true
                 }
+            }
+            if (cleanupFailed) {
+                // Keep the failed job and its URI records so the next retry can
+                // finish cleanup instead of overwriting an unknown pending row.
+                m.lastError = "Pending MediaStore row could not be deleted; retry again"
+                runCatching { store.writeManifest(dir, m) }
+                updateUi()
+                return@launch
             }
             m.attempts = 0
             m.state = JobState.COMMITTED
             m.lastError = null
             store.writeManifest(dir, m)
-            updateUi()
-            serviceStarter?.let { runCatching { it.invoke() } }
-            kick()
+            onEnqueue()
         }
     }
 
@@ -753,9 +812,24 @@ class DurableJobQueue(
     fun deleteJob(jobId: String) {
         scope.launch {
             val dir = File(store.pendingRoot, jobId)
-            runCatching { store.readManifest(dir) }.getOrNull()?.outputs?.forEach { output ->
-                if (!output.complete) deleteUri(output.uri)
+            val manifest = runCatching { store.readManifest(dir) }.getOrNull()
+            if (manifest != null) {
+                var cleanupFailed = false
+                for (output in manifest.outputs) {
+                    if (!output.complete && !clearUriIfDeleted(output)) cleanupFailed = true
+                }
+                if (cleanupFailed) {
+                    // Never discard the manifest when it is the only record of
+                    // a pending MediaStore row. A later Delete/Retry can retry.
+                    manifest.state = JobState.FAILED
+                    manifest.lastError = "Pending MediaStore row could not be deleted; job kept"
+                    runCatching { store.writeManifest(dir, manifest) }
+                    updateUi()
+                    return@launch
+                }
             }
+            // A corrupt manifest has no reliable URI list; preserve the prior
+            // user-confirmed behavior of removing only its private spool dir.
             store.deleteJob(dir)
             updateUi()
         }
@@ -814,10 +888,34 @@ class DurableJobQueue(
         check(context.contentResolver.update(uri, done, null, null) == 1) { "Cannot publish $uri" }
     }
 
-    private fun deleteUri(uri: String?) {
-        if (uri == null) return
-        runCatching { context.contentResolver.delete(Uri.parse(uri), null, null) }
+    private fun deleteUri(uri: String?): Boolean {
+        if (uri == null) return true
+        return runCatching { context.contentResolver.delete(Uri.parse(uri), null, null) }
             .onFailure { Log.w(DeviceProfile.LOG_TAG, "Pending row delete failed for $uri", it) }
+            .isSuccess
+    }
+
+    /** Clear a URI only after the provider confirms the delete call completed. */
+    private fun clearUriIfDeleted(output: OutputMeta): Boolean {
+        val uri = output.uri ?: return true
+        if (!deleteUri(uri)) return false
+        output.uri = null
+        return true
+    }
+
+    private fun discardUnfinishedUris(m: QueueManifest) {
+        for (output in m.outputs) {
+            if (!output.complete) clearUriIfDeleted(output)
+        }
+    }
+
+    /** Mark an unfinished output skipped only after its pending row is gone. */
+    private fun skipOutput(output: OutputMeta, reason: String) {
+        if (output.complete) return
+        if (!clearUriIfDeleted(output)) {
+            throw IOException("Cannot remove pending output ${output.name}")
+        }
+        output.skipped = reason
     }
 
     private fun resolveLook(m: QueueManifest): LutData? =
@@ -862,7 +960,7 @@ class DurableJobQueue(
         CaptureMetadata.frameCalibration(
             frames.map { it.dynamicBlack },
             frames.map { it.dynamicWhite },
-            IntArray(4) { m.sessionBlack },
+            m.sessionBlackPattern,
             m.sessionWhite,
         )
 

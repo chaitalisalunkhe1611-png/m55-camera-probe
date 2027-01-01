@@ -39,13 +39,21 @@ class FocusStackProcessor : AutoCloseable {
     fun finish(): Output? {
         val h = handle
         if (h == 0L) return null
-        val out = ByteBuffer.allocateDirect(width * height * 4)
-        val dims = IntArray(3)
-        val ok = nativeFinishStack(h, out, dims)
-        handle = 0L
-        if (!ok) return null
-        out.rewind()
-        return Output(dims[0], dims[1], dims[2], out)
+        try {
+            val out = ByteBuffer.allocateDirect(width * height * 4)
+            val dims = IntArray(3)
+            val ok = nativeFinishStack(h, out, dims)
+            handle = 0L // native finish consumes the token on every return path
+            if (!ok) return null
+            out.rewind()
+            return Output(dims[0], dims[1], dims[2], out)
+        } catch (failure: Throwable) {
+            if (handle == h) {
+                handle = 0L
+                runCatching { nativeCancelStack(h) }
+            }
+            throw failure
+        }
     }
 
     @Synchronized

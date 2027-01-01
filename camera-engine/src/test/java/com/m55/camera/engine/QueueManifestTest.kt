@@ -11,7 +11,8 @@ class QueueManifestTest {
 
     private fun frame(index: Int, requestIndex: Int) = FrameMeta(
         file = "frame$index.raw",
-        timestamp = 1000L + index,
+        // Above 2^53: a Double round-trip would change this sensor timestamp.
+        timestamp = 9_007_199_254_740_993L + index,
         acquisitionIndex = index,
         requestIndex = requestIndex,
         exposureNs = 16_666_666L,
@@ -26,13 +27,14 @@ class QueueManifestTest {
         jobId = "job_1-test",
         kind = kind,
         state = JobState.COMMITTED,
-        createdAtMs = 42L,
+        createdAtMs = 1_700_000_000_123_456_789L,
         attempts = 1,
         cameraId = "0",
         width = 4080,
         height = 3072,
         cfa = "GBRG",
         sessionBlack = 64,
+        sessionBlackPattern = intArrayOf(60, 61, 62, 63),
         sessionWhite = 1023,
         orientationDeg = 90,
         lookId = "NATURAL",
@@ -69,6 +71,7 @@ class QueueManifestTest {
         assertEquals(original.cameraId, decoded.cameraId)
         assertEquals(original.outputBase, decoded.outputBase)
         assertEquals(original.activeRect, decoded.activeRect)
+        assertTrue(original.sessionBlackPattern.contentEquals(decoded.sessionBlackPattern))
         assertEquals(original.orientationDeg, decoded.orientationDeg)
         assertEquals(original.lookId, decoded.lookId)
         assertEquals(original.lastError, decoded.lastError)
@@ -86,6 +89,13 @@ class QueueManifestTest {
         assertEquals("content://media/1", decoded.outputs[0].uri)
         assertEquals(true, decoded.outputs[0].complete)
         assertEquals(null, decoded.outputs[1].uri)
+    }
+
+    @Test fun legacyManifestWithoutBlackPatternUsesScalarFallback() {
+        val encoded = QueueManifestCodec.encode(manifest())
+        val legacy = encoded.replace("\"sessionBlackPattern\":[60,61,62,63],", "")
+        val decoded = QueueManifestCodec.decode(legacy)
+        assertTrue(decoded.sessionBlackPattern.contentEquals(intArrayOf(64, 64, 64, 64)))
     }
 
     @Test fun truncatedManifestIsRejected() {
@@ -119,6 +129,25 @@ class QueueManifestTest {
         val decoded = QueueManifestCodec.decode(QueueManifestCodec.encode(manifest(QueueKind.AEB)))
         assertEquals(QueueKind.AEB, decoded.kind)
         assertTrue(floatsNear(floatArrayOf(0f, 1f, 4f), decoded.exposuresUnit, 1e-6f))
+    }
+
+    @Test fun malformedIntegralAndFloatFieldsAreRejected() {
+        val encoded = QueueManifestCodec.encode(manifest())
+        val invalid = listOf(
+            encoded.replace("\"width\":4080", "\"width\":4080.5"),
+            encoded.replace("\"width\":4080", "\"width\":2147483648"),
+            encoded.replace("\"timestamp\":9007199254740993", "\"timestamp\":9007199254740993.0"),
+            encoded.replace(Regex("\\\"forwardD65\\\":\\[[^]]*\\]"), "\"forwardD65\":[1e999]"),
+            encoded.replace(Regex("\\\"renderWb\\\":\\[[^]]*\\]"), "\"renderWb\":[\"bad\"]"),
+        )
+        for ((index, text) in invalid.withIndex()) {
+            try {
+                QueueManifestCodec.decode(text)
+                error("invalid fixture $index was accepted")
+            } catch (expected: IllegalArgumentException) {
+                // expected
+            }
+        }
     }
 }
 
@@ -215,6 +244,15 @@ class RecoveryPlannerTest {
         assertTrue(plan[0] is RecoveryAction.Resume)
     }
 
+    @Test fun failedJobDeletesUnfinishedUriBeforeMarkFailed() {
+        val m = base(state = JobState.FAILED)
+        m.outputs += OutputMeta("a.dng", "image/x-adobe-dng", uri = "content://x/9")
+        val plan = RecoveryPlanner.plan(listOf(valid(m)))
+        assertEquals(2, plan.size)
+        assertTrue(plan[0] is RecoveryAction.DeleteUnfinishedUri)
+        assertTrue(plan[1] is RecoveryAction.MarkFailed)
+    }
+
     @Test fun aebKilledDuringPhase1SkipsDngsButResumesHdr() {
         val m = base(kind = QueueKind.AEB, state = JobState.COMMITTED)
         m.dngPhaseDone = false
@@ -227,6 +265,17 @@ class RecoveryPlannerTest {
         assertTrue(skips.none { it.output.name.endsWith("_HDR.jpg") })
         assertTrue(plan.any { it is RecoveryAction.DeleteUnfinishedUri })
         assertTrue(plan.any { it is RecoveryAction.Resume })
+    }
+
+    @Test fun skippedOutputWithUriIsStillCleaned() {
+        val m = base(state = JobState.PROCESSING)
+        m.outputs += OutputMeta(
+            "a.dng", "image/x-adobe-dng", uri = "content://x/11", skipped = "already skipped",
+        )
+        val plan = RecoveryPlanner.plan(listOf(valid(m)))
+        assertEquals(2, plan.size)
+        assertTrue(plan[0] is RecoveryAction.DeleteUnfinishedUri)
+        assertTrue(plan[1] is RecoveryAction.Resume)
     }
 
     @Test fun failedJobStaysFailed() {

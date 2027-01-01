@@ -91,7 +91,13 @@ class QueueManifest(
     val outputs: MutableList<OutputMeta> = mutableListOf(),
     var lastError: String? = null,
     var dngPhaseDone: Boolean = false,
+    /** Four row-major CFA black levels; absent in legacy manifests means the scalar session black. */
+    val sessionBlackPattern: IntArray = IntArray(4) { sessionBlack },
 ) {
+    init {
+        require(sessionBlackPattern.size == 4) { "Session black pattern must have four CFA values" }
+    }
+
     fun outputNamed(name: String): OutputMeta? = outputs.firstOrNull { it.name == name }
 
     fun upsertOutput(meta: OutputMeta) {
@@ -159,7 +165,9 @@ object QueueManifestCodec {
             }
         }
         fun num(v: Double) {
-            sb.append(if (v.isNaN()) "null" else String.format(Locale.US, "%.9g", v))
+            // JSON has no NaN or Infinity tokens.  Null is the manifest's
+            // existing native-fallback marker for every non-finite float.
+            sb.append(if (!v.isFinite()) "null" else String.format(Locale.US, "%.9g", v))
         }
         fun floats(v: FloatArray) {
             sb.append('[')
@@ -183,6 +191,7 @@ object QueueManifestCodec {
         key("height"); sb.append(m.height); sb.append(',')
         key("cfa"); str(m.cfa); sb.append(',')
         key("sessionBlack"); sb.append(m.sessionBlack); sb.append(',')
+        key("sessionBlackPattern"); ints(m.sessionBlackPattern.toList()); sb.append(',')
         key("sessionWhite"); sb.append(m.sessionWhite); sb.append(',')
         key("orientationDeg"); sb.append(m.orientationDeg); sb.append(',')
         key("lookId"); str(m.lookId); sb.append(',')
@@ -240,38 +249,76 @@ object QueueManifestCodec {
             if (!root.containsKey(k)) throw IllegalArgumentException("Bad manifest: missing '$k'")
             return root[k]
         }
-        fun dbl(k: String): Double = (req(k) as? Number)?.toDouble()
-            ?: throw IllegalArgumentException("Bad manifest: '$k' is not a number")
-        fun lng(k: String): Long = dbl(k).toLong()
+        // The parser keeps integer tokens as Long.  Do not route integral
+        // fields through Double: sensor timestamps above 2^53 would be rounded.
+        fun longValue(value: Any?, field: String): Long = when (value) {
+            is Long -> value
+            is Int -> value.toLong()
+            else -> throw IllegalArgumentException("Bad manifest: '$field' is not an integer")
+        }
+        fun intValue(value: Any?, field: String): Int {
+            val result = longValue(value, field)
+            if (result < Int.MIN_VALUE || result > Int.MAX_VALUE) {
+                throw IllegalArgumentException("Bad manifest: '$field' is out of range")
+            }
+            return result.toInt()
+        }
+        fun lng(k: String): Long = longValue(req(k), k)
+        fun integer(k: String): Int = intValue(req(k), k)
         fun str(k: String): String = req(k) as? String
             ?: throw IllegalArgumentException("Bad manifest: '$k' is not a string")
         fun optStr(k: String): String? = req(k)?.let {
             it as? String ?: throw IllegalArgumentException("Bad manifest: '$k' is not a string")
         }
+        fun floatValue(value: Any?, field: String): Float {
+            if (value == null) return Float.NaN // null = native fallback marker
+            val number = value as? Number
+                ?: throw IllegalArgumentException("Bad manifest: '$field' is not a number")
+            val result = number.toFloat()
+            if (!result.isFinite()) {
+                throw IllegalArgumentException("Bad manifest: '$field' is not finite")
+            }
+            return result
+        }
         fun flts(k: String): FloatArray {
             val list = req(k) as? List<*> ?: throw IllegalArgumentException("Bad manifest: '$k' is not an array")
-            return FloatArray(list.size) { i ->
-                (list[i] as? Number)?.toFloat() ?: Float.NaN // null = NaN (noise fallback)
-            }
+            return FloatArray(list.size) { i -> floatValue(list[i], "$k[$i]") }
         }
         fun bool(k: String): Boolean = req(k) as? Boolean
             ?: throw IllegalArgumentException("Bad manifest: '$k' is not a boolean")
 
-        val version = dbl("version").toInt()
+        fun requiredString(map: Map<*, *>, key: String, field: String): String {
+            val value = map[key] ?: throw IllegalArgumentException("Bad manifest: missing '$field'")
+            return value as? String ?: throw IllegalArgumentException("Bad manifest: '$field' is not a string")
+        }
+        fun optionalString(map: Map<*, *>, key: String, field: String): String? {
+            if (!map.containsKey(key) || map[key] == null) return null
+            return map[key] as? String ?: throw IllegalArgumentException("Bad manifest: '$field' is not a string")
+        }
+        fun optionalBoolean(map: Map<*, *>, key: String, field: String, default: Boolean): Boolean {
+            if (!map.containsKey(key)) return default
+            return map[key] as? Boolean ?: throw IllegalArgumentException("Bad manifest: '$field' is not a boolean")
+        }
+
+        val version = integer("version")
         require(version == 1) { "Unsupported manifest version $version" }
         val framesRaw = req("frames") as? List<*> ?: throw IllegalArgumentException("Bad manifest: 'frames'")
         val frames = framesRaw.map { item ->
             val f = item as? Map<*, *> ?: throw IllegalArgumentException("Bad manifest: frame")
-            fun fk(k: String): Any? = f[k] ?: throw IllegalArgumentException("Bad manifest: frame.$k")
+            fun fk(k: String): Any? = if (!f.containsKey(k) || f[k] == null) {
+                throw IllegalArgumentException("Bad manifest: missing 'frame.$k'")
+            } else f[k]
             FrameMeta(
-                file = fk("file") as String,
-                timestamp = (fk("timestamp") as Number).toLong(),
-                acquisitionIndex = (fk("acquisitionIndex") as Number).toInt(),
-                requestIndex = (f["requestIndex"] as? Number)?.toInt() ?: 0,
-                exposureNs = (fk("exposureNs") as Number).toLong(),
-                iso = (fk("iso") as Number).toInt(),
+                file = requiredString(f, "file", "frame.file"),
+                timestamp = longValue(fk("timestamp"), "frame.timestamp"),
+                acquisitionIndex = intValue(fk("acquisitionIndex"), "frame.acquisitionIndex"),
+                requestIndex = if (f.containsKey("requestIndex")) {
+                    intValue(f["requestIndex"], "frame.requestIndex")
+                } else 0,
+                exposureNs = longValue(fk("exposureNs"), "frame.exposureNs"),
+                iso = intValue(fk("iso"), "frame.iso"),
                 dynamicBlack = fltsOf(fk("dynamicBlack")),
-                dynamicWhite = (fk("dynamicWhite") as Number).toInt(),
+                dynamicWhite = intValue(fk("dynamicWhite"), "frame.dynamicWhite"),
                 noiseProfile = fltsOf(fk("noiseProfile")),
                 wbGains = fltsOf(fk("wbGains")),
             )
@@ -280,54 +327,78 @@ object QueueManifestCodec {
         val outputs = outputsRaw.map { item ->
             val o = item as? Map<*, *> ?: throw IllegalArgumentException("Bad manifest: output")
             OutputMeta(
-                name = o["name"] as String,
-                mime = o["mime"] as String,
-                uri = o["uri"] as? String,
-                complete = o["complete"] as? Boolean ?: false,
-                skipped = o["skipped"] as? String,
+                name = requiredString(o, "name", "output.name"),
+                mime = requiredString(o, "mime", "output.mime"),
+                uri = optionalString(o, "uri", "output.uri"),
+                complete = optionalBoolean(o, "complete", "output.complete", false),
+                skipped = optionalString(o, "skipped", "output.skipped"),
             )
         }.toMutableList()
-        val rect = (req("activeRect") as? List<*>)?.map { (it as Number).toInt() }
-            ?: throw IllegalArgumentException("Bad manifest: 'activeRect'")
+        val rect = (req("activeRect") as? List<*>)?.mapIndexed { i, value ->
+            intValue(value, "activeRect[$i]")
+        } ?: throw IllegalArgumentException("Bad manifest: 'activeRect'")
         require(rect.size == 4) { "Bad manifest: 'activeRect'" }
+        val sessionBlackValue = integer("sessionBlack")
+        val sessionBlackPattern = if (root.containsKey("sessionBlackPattern")) {
+            val values = req("sessionBlackPattern") as? List<*>
+                ?: throw IllegalArgumentException("Bad manifest: 'sessionBlackPattern'")
+            require(values.size == 4) { "Bad manifest: 'sessionBlackPattern' must have four values" }
+            IntArray(4) { i -> intValue(values[i], "sessionBlackPattern[$i]") }
+        } else {
+            // Version-1 manifests written before per-channel statics were
+            // persisted only have the scalar session black.
+            IntArray(4) { sessionBlackValue }
+        }
         return QueueManifest(
             version = version,
             jobId = str("jobId"),
             kind = enumValue<QueueKind>(str("kind")),
             state = enumValue<JobState>(str("state")),
             createdAtMs = lng("createdAtMs"),
-            attempts = dbl("attempts").toInt(),
+            attempts = integer("attempts"),
             cameraId = str("cameraId"),
-            width = dbl("width").toInt(),
-            height = dbl("height").toInt(),
+            width = integer("width"),
+            height = integer("height"),
             cfa = str("cfa"),
-            sessionBlack = dbl("sessionBlack").toInt(),
-            sessionWhite = dbl("sessionWhite").toInt(),
-            orientationDeg = dbl("orientationDeg").toInt(),
+            sessionBlack = sessionBlackValue,
+            sessionWhite = integer("sessionWhite"),
+            orientationDeg = integer("orientationDeg"),
             lookId = str("lookId"),
             customLookName = optStr("customLookName"),
             outputBase = str("outputBase"),
             activeRect = IntRect(rect[0], rect[1], rect[2], rect[3]),
             forwardD65 = flts("forwardD65"),
             forwardStdA = flts("forwardStdA"),
-            renderFrameAcquisition = dbl("renderFrameAcquisition").toInt(),
+            renderFrameAcquisition = integer("renderFrameAcquisition"),
             renderWb = flts("renderWb"),
             colorMatrix = flts("colorMatrix"),
             shadingGains = flts("shadingGains"),
-            shadingWidth = dbl("shadingWidth").toInt(),
-            shadingHeight = dbl("shadingHeight").toInt(),
+            shadingWidth = integer("shadingWidth"),
+            shadingHeight = integer("shadingHeight"),
             frames = frames,
             exposuresUnit = flts("exposuresUnit"),
             localToneMapping = bool("localToneMapping"),
             outputs = outputs,
             lastError = optStr("lastError"),
             dngPhaseDone = bool("dngPhaseDone"),
+            sessionBlackPattern = sessionBlackPattern,
         )
     }
 
     private fun fltsOf(v: Any?): FloatArray {
         val list = v as? List<*> ?: throw IllegalArgumentException("Bad manifest: numeric array expected")
-        return FloatArray(list.size) { i -> (list[i] as? Number)?.toFloat() ?: Float.NaN }
+        return FloatArray(list.size) { i ->
+            val value = list[i]
+            if (value == null) {
+                Float.NaN
+            } else {
+                val number = value as? Number
+                    ?: throw IllegalArgumentException("Bad manifest: numeric array contains a non-number")
+                val result = number.toFloat()
+                if (!result.isFinite()) throw IllegalArgumentException("Bad manifest: numeric array is not finite")
+                result
+            }
+        }
     }
 
     private inline fun <reified T : Enum<T>> enumValue(name: String): T {
@@ -434,23 +505,53 @@ internal class JsonParser(private val text: String) {
                         else -> throw IllegalArgumentException("Bad manifest: bad escape '\\$esc'")
                     }
                 }
-                else -> sb.append(ch)
+                else -> {
+                    require(ch.code >= 0x20) { "Bad manifest: unescaped control character" }
+                    sb.append(ch)
+                }
             }
         }
         throw IllegalArgumentException("Bad manifest: unterminated string")
     }
 
-    private fun num(): Double {
+    private fun num(): Number {
         val start = pos
         if (pos < text.length && text[pos] == '-') pos++
-        var any = false
-        while (pos < text.length && (text[pos].isDigit() || text[pos] in ".eE+-")) {
-            if (text[pos].isDigit()) any = true
+        require(pos < text.length && text[pos].isDigit()) { "Bad manifest: bad number at $start" }
+        // JSON integers stay integral end-to-end.  In particular, a sensor
+        // timestamp is not a floating-point measurement.
+        if (text[pos] == '0') {
             pos++
+            require(pos >= text.length || !text[pos].isDigit()) { "Bad manifest: leading zero at $start" }
+        } else {
+            while (pos < text.length && text[pos].isDigit()) pos++
         }
-        require(any) { "Bad manifest: bad number at $start" }
-        return text.substring(start, pos).toDoubleOrNull()
-            ?: throw IllegalArgumentException("Bad manifest: bad number at $start")
+        var floating = false
+        if (pos < text.length && text[pos] == '.') {
+            floating = true
+            pos++
+            val fractionStart = pos
+            while (pos < text.length && text[pos].isDigit()) pos++
+            require(pos > fractionStart) { "Bad manifest: bad fraction at $start" }
+        }
+        if (pos < text.length && (text[pos] == 'e' || text[pos] == 'E')) {
+            floating = true
+            pos++
+            if (pos < text.length && (text[pos] == '+' || text[pos] == '-')) pos++
+            val exponentStart = pos
+            while (pos < text.length && text[pos].isDigit()) pos++
+            require(pos > exponentStart) { "Bad manifest: bad exponent at $start" }
+        }
+        val token = text.substring(start, pos)
+        return if (floating) {
+            val value = token.toDoubleOrNull()
+                ?: throw IllegalArgumentException("Bad manifest: bad number at $start")
+            if (!value.isFinite()) throw IllegalArgumentException("Bad manifest: number out of range at $start")
+            value
+        } else {
+            token.toLongOrNull()
+                ?: throw IllegalArgumentException("Bad manifest: integer out of range at $start")
+        }
     }
 }
 

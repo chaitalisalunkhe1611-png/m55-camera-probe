@@ -16,7 +16,7 @@ data class ThermalGuardState(
 ) {
     val isThrottled get() = thermalStatus >= PowerManager.THERMAL_STATUS_MODERATE || batteryTempC >= 41f
     val burstBlocked get() = thermalStatus >= PowerManager.THERMAL_STATUS_CRITICAL || batteryTempC >= 45f
-    val maxNightFrames get() = if (isThrottled) 4 else 8
+    val maxNightFrames get() = if (isThrottled) 4 else 6
     val statusLabel get() = when {
         burstBlocked -> "CRITICAL"
         thermalStatus >= PowerManager.THERMAL_STATUS_SEVERE || batteryTempC >= 43f -> "HOT"
@@ -31,7 +31,7 @@ data class ThermalGuardState(
 /** Registration, refresh and notifications all run on the camera queue. */
 internal class ThermalGuard(private val context: Context, private val onChange: (ThermalGuardState) -> Unit) {
     private val power = context.getSystemService(Context.POWER_SERVICE) as PowerManager
-    private var registered = false
+    @Volatile private var registered = false
     private val listener = PowerManager.OnThermalStatusChangedListener { status ->
         if (registered) onChange(read(status))
     }

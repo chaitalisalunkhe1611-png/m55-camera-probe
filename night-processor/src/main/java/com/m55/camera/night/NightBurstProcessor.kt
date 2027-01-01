@@ -90,36 +90,47 @@ class NightBurstProcessor : AutoCloseable {
         val previewH = height / 2
         val previewBytes = previewW * previewH * 4
 
-        val mergedRaw = ByteBuffer.allocateDirect(rawBytes)
-        val previewRgba = ByteBuffer.allocateDirect(previewBytes)
+        try {
+            val mergedRaw = ByteBuffer.allocateDirect(rawBytes)
+            val previewRgba = ByteBuffer.allocateDirect(previewBytes)
 
-        val refIdx = nativeMergeAndFinish(
-            handle = handle,
-            outMergedRawBuffer = mergedRaw,
-            outPreviewRgbaBuffer = previewRgba,
-            rGain = rGain,
-            gGain = gGain,
-            bGain = bGain,
-            useLocalToneMapping = useLocalToneMapping,
-            noiseProfiles = noiseProfiles,
-            frameCalibration = frameCalibration,
-            colorMatrix = colorMatrix,
-            shadingGains = shadingGains,
-            shadingWidth = shadingWidth,
-            shadingHeight = shadingHeight,
-        )
-        nativeHandle = 0L // nativeMergeAndFinish consumes the token even on failure
-        if (refIdx < 0) return null
+            val refIdx = nativeMergeAndFinish(
+                handle = handle,
+                outMergedRawBuffer = mergedRaw,
+                outPreviewRgbaBuffer = previewRgba,
+                rGain = rGain,
+                gGain = gGain,
+                bGain = bGain,
+                useLocalToneMapping = useLocalToneMapping,
+                noiseProfiles = noiseProfiles,
+                frameCalibration = frameCalibration,
+                colorMatrix = colorMatrix,
+                shadingGains = shadingGains,
+                shadingWidth = shadingWidth,
+                shadingHeight = shadingHeight,
+            )
+            nativeHandle = 0L // nativeMergeAndFinish consumes the token even on failure
+            if (refIdx < 0) return null
 
-        mergedRaw.rewind()
-        previewRgba.rewind()
-        return MergeOutput(
-            referenceFrameIndex = refIdx,
-            rawSize = Size(width, height),
-            mergedRawBuffer = mergedRaw,
-            previewSize = Size(previewW, previewH),
-            previewRgbaBuffer = previewRgba,
-        )
+            mergedRaw.rewind()
+            previewRgba.rewind()
+            return MergeOutput(
+                referenceFrameIndex = refIdx,
+                rawSize = Size(width, height),
+                mergedRawBuffer = mergedRaw,
+                previewSize = Size(previewW, previewH),
+                previewRgbaBuffer = previewRgba,
+            )
+        } catch (failure: Throwable) {
+            // Allocation can fail before JNI is entered. Reclaim that session;
+            // after a native call the handle is already cleared and cancel is
+            // intentionally not repeated.
+            if (nativeHandle == handle) {
+                nativeHandle = 0L
+                runCatching { nativeCancelBurst(handle) }
+            }
+            throw failure
+        }
     }
 
     @Synchronized

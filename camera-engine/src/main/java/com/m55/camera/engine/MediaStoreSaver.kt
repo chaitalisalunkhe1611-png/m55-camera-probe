@@ -155,7 +155,7 @@ internal object MediaStoreSaver {
             frameCalibration = CaptureMetadata.frameCalibration(
                 results.map { it[CaptureResult.SENSOR_DYNAMIC_BLACK_LEVEL] },
                 results.map { it[CaptureResult.SENSOR_DYNAMIC_WHITE_LEVEL] },
-                IntArray(4) { shot.caps.blackLevel },
+                IntArray(4) { shot.caps.blackLevels.getOrElse(it) { shot.caps.blackLevel } },
                 shot.caps.whiteLevel,
             ),
             colorMatrix = renderColorMatrix(results.first()),
@@ -291,7 +291,7 @@ internal object MediaStoreSaver {
                     frameCalibration = CaptureMetadata.frameCalibration(
                         results.map { it[CaptureResult.SENSOR_DYNAMIC_BLACK_LEVEL] },
                         results.map { it[CaptureResult.SENSOR_DYNAMIC_WHITE_LEVEL] },
-                        IntArray(4) { shot.caps.blackLevel },
+                        IntArray(4) { shot.caps.blackLevels.getOrElse(it) { shot.caps.blackLevel } },
                         shot.caps.whiteLevel,
                     ),
                     exposures = exposures,

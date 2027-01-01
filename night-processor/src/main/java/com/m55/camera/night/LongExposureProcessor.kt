@@ -58,14 +58,25 @@ class LongExposureProcessor {
         val rawBytes = width * height * 2
         val previewW = width / 2
         val previewH = height / 2
-        val mosaic = ByteBuffer.allocateDirect(rawBytes)
-        val rgba = ByteBuffer.allocateDirect(previewW * previewH * 4)
-        val frames = nativeFinishLe(handle, mosaic, rgba, rGain, gGain, bGain)
-        nativeHandle = 0L
-        if (frames <= 0) return null
-        mosaic.rewind()
-        rgba.rewind()
-        return FinishOutput(frames, Size(width, height), mosaic, Size(previewW, previewH), rgba)
+        try {
+            val mosaic = ByteBuffer.allocateDirect(rawBytes)
+            val rgba = ByteBuffer.allocateDirect(previewW * previewH * 4)
+            val frames = nativeFinishLe(handle, mosaic, rgba, rGain, gGain, bGain)
+            nativeHandle = 0L // native finish consumes the token on every return path
+            if (frames <= 0) return null
+            mosaic.rewind()
+            rgba.rewind()
+            return FinishOutput(frames, Size(width, height), mosaic, Size(previewW, previewH), rgba)
+        } catch (failure: Throwable) {
+            // Allocation can fail before JNI is entered.  Reclaim that session;
+            // after a native call the handle is already cleared and cancel is
+            // intentionally not repeated.
+            if (nativeHandle == handle) {
+                nativeHandle = 0L
+                runCatching { nativeCancelLe(handle) }
+            }
+            throw failure
+        }
     }
 
     @Synchronized

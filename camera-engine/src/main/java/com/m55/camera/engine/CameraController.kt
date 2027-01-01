@@ -132,6 +132,7 @@ class CameraController(private val appContext: Context) {
     val sharpestJobs = _sharpestJobs.asStateFlow()
     private var leAccumulator: LongExposureProcessor? = null
     private var leRun: LeRun? = null
+    private var leRequest: CaptureRequest? = null
     private var bracketMachine: FocusBracketMachine? = null
     private var bracketSession: BracketSession? = null
     private var bracketSeq = 0
@@ -347,6 +348,12 @@ class CameraController(private val appContext: Context) {
             mode = CaptureMode.PHOTO
             state = state.copy(captureMode = mode,
                 statusMessage = "Long Exposure unavailable on this lens")
+        } else if ((mode == CaptureMode.NIGHT || mode == CaptureMode.AEB) &&
+            !r.caps.supportsNativeBayerGbrg
+        ) {
+            mode = CaptureMode.PHOTO
+            state = state.copy(captureMode = mode,
+                statusMessage = "Night/AEB require a GBRG Bayer sensor on this lens")
         }
         var video = state.video
         if (mode.isVideo && video.formats.isEmpty()) {
@@ -536,7 +543,17 @@ class CameraController(private val appContext: Context) {
     private fun repeatPreview(target: SessionOutputs): Boolean {
         val session = target.session ?: return false
         return try {
-            session.setRepeatingRequest(buildLiveRequest(target), previewCallback, handler)
+            val built = buildLiveRequest(target)
+            val previousLeRequest = leRequest
+            leRequest = if (leRun != null && leAccumulator != null) built else null
+            try {
+                session.setRepeatingRequest(built, previewCallback, handler)
+            } catch (failure: Throwable) {
+                // The old request is still installed. Restore its identity;
+                // do not leave the newly built, never-installed request here.
+                leRequest = previousLeRequest
+                throw failure
+            }
             true
         } catch (failure: Throwable) {
             Log.e(DeviceProfile.LOG_TAG, "Repeating request rejected", failure)
@@ -559,7 +576,7 @@ class CameraController(private val appContext: Context) {
                 lastTelemetry = now
                 live.value = it
             }
-            if (leRun != null) onLeResult(result)
+            if (leRun != null && request === leRequest) onLeResult(result)
             val machine = bracketMachine
             if (machine != null && request === bracketRequest) {
                 machine.onResult(
@@ -717,7 +734,7 @@ class CameraController(private val appContext: Context) {
     }
 
     fun toggleNightFrameCount() = post {
-        if (!state.busy) state = state.copy(nightFrameCount = if (state.nightFrameCount == 8) 6 else 8)
+        if (!state.busy) state = state.copy(nightFrameCount = if (state.nightFrameCount == 6) 4 else 6)
     }
     fun toggleLocalToneMapping() = post {
         if (!state.busy) state = state.copy(localToneMappingEnabled = !state.localToneMappingEnabled)
@@ -913,6 +930,12 @@ class CameraController(private val appContext: Context) {
         }
         // Pass 7: the focus loupe is always restored before a still capture.
         restoreLoupe()
+        if ((state.captureMode == CaptureMode.NIGHT || state.captureMode == CaptureMode.AEB) &&
+            !r.caps.supportsNativeBayerGbrg
+        ) {
+            state = state.copy(errorMessage = "Night/AEB require a GBRG Bayer sensor on this lens")
+            return
+        }
         var spoolSession: SpoolSession? = null
         if (state.captureMode == CaptureMode.NIGHT || state.captureMode == CaptureMode.AEB) {
             val rawSize = r.caps.rawSize
@@ -1181,6 +1204,7 @@ class CameraController(private val appContext: Context) {
         )
         leAccumulator = acc
         leRun = run
+        leRequest = null
         gyroGate.reset()
         runCatching {
             sensorManager?.registerListener(
@@ -1245,6 +1269,7 @@ class CameraController(private val appContext: Context) {
         val acc = leAccumulator
         leRun = null
         leAccumulator = null
+        leRequest = null
         runCatching { sensorManager?.unregisterListener(gyroListener) }
         gyroGate.reset()
         if (!save || acc == null || run.frames < 4) {
@@ -1553,7 +1578,8 @@ class CameraController(private val appContext: Context) {
                 queue.commitFocusStack(
                     sourceDir = job.dir, frameNames = job.frames,
                     width = jpegSize.width, height = jpegSize.height,
-                    cameraId = cameraId, orientationDeg = orientationDeg, createdMs = job.createdMs,
+                    cameraId = cameraId, cfaPattern = caps.cfaPattern,
+                    orientationDeg = orientationDeg, createdMs = job.createdMs,
                 )
             }
             committed.exceptionOrNull()?.let { Log.e(DeviceProfile.LOG_TAG, "Focus stack commit failed", it) }
@@ -1746,6 +1772,7 @@ class CameraController(private val appContext: Context) {
         leRun = null
         leAccumulator?.cancel()
         leAccumulator = null
+        leRequest = null
         bracketMachine = null
         bracketSession?.let { runCatching { flagshipStores.deleteJob(it.dir) } }
         bracketSession = null
@@ -1953,7 +1980,9 @@ class CameraController(private val appContext: Context) {
         if (state.video.active && format != null && thermal.blocksVideo(format.quality)) {
             stopVideo("Thermal guard · recording stopped")
         }
-        if (thermal.burstBlocked) acquiring?.takeIf { it.mode == CaptureMode.NIGHT }?.let {
+        if (thermal.burstBlocked) acquiring?.takeIf {
+            it.mode == CaptureMode.NIGHT || it.mode == CaptureMode.AEB
+        }?.let {
             abortCapture(it, "Thermal guard · burst cancelled")
         }
         if (leRun != null && (thermal.thermalStatus >= android.os.PowerManager.THERMAL_STATUS_SEVERE ||

@@ -24,6 +24,179 @@ struct Floats : _jfloatArray {
 
 static Floats* as(jfloatArray a) { return static_cast<Floats*>(a); }
 
+static void testDemosaicBlackLevelsAndBoundaries() {
+    constexpr int w = 16, h = 16;
+    const int black[4] = {10, 20, 30, 40};
+    std::vector<uint16_t> raw(size_t(w) * h);
+    for (int y = 0; y < h; ++y) for (int x = 0; x < w; ++x) {
+        const int channel = (y & 1) * 2 + (x & 1);
+        raw[size_t(y) * w + x] = uint16_t(black[channel] + 100);
+    }
+    for (auto [x, y] : {std::pair<int, int>{4, 4}, {0, 0}, {w - 2, h - 2}}) {
+        float r, g, b;
+        m55::demosaicQuad(raw.data(), w, h, x, y, black, .01f, r, g, b);
+        assert(std::abs(r - 1.f) < .0001f);
+        assert(std::abs(g - 1.f) < .0001f);
+        assert(std::abs(b - 1.f) < .0001f);
+    }
+    for (auto [sw, sh] : {std::pair<int, int>{1, 1}, {2, 2}, {3, 3}}) {
+        std::vector<uint16_t> tiny(size_t(sw) * sh, 100);
+        float r, g, b;
+        m55::demosaicQuad(tiny.data(), sw, sh, 0, 0, black, 1.f, r, g, b);
+        assert(std::isfinite(r) && std::isfinite(g) && std::isfinite(b));
+        m55::demosaicMhc5x5(tiny.data(), sw, sh, 0, 0, 0, 1.f, r, g, b);
+        assert(std::isfinite(r) && std::isfinite(g) && std::isfinite(b));
+    }
+    printf("demosaic per-channel black + mirrored boundaries OK\n");
+}
+
+static void testFrameCalibrationContract() {
+    JNINativeInterface_ ops{};
+    ops.GetArrayLength = [](JNIEnv*, jarray a) { return static_cast<Floats*>(a)->count; };
+    ops.GetFloatArrayRegion = [](JNIEnv*, jfloatArray a, jsize first, jsize count, jfloat* dst) {
+        const Floats* f = static_cast<const Floats*>(a);
+        assert(first >= 0 && first + count <= f->count);
+        std::copy_n(f->data.data() + first, count, dst);
+    };
+    JNIEnv e{&ops};
+    float blacks[2][4]{};
+    int whites[2]{};
+    Floats cal(10);
+    cal.data = {64, 65, 66, 67, 1023, 68, 69, 70, 71, 1022};
+    // Complete per-frame values supersede even an invalid scalar fallback.
+    assert(parseFrameCalibration(&e, &cal, 2, 300, 1023, blacks, whites));
+    assert(blacks[0][0] == 64 && blacks[1][3] == 71 && whites[1] == 1022);
+
+    Floats rounded(5);
+    rounded.data = {1022.6f, 64, 64, 64, 1023};
+    float oneBlack[1][4]{};
+    int oneWhite[1]{};
+    assert(!parseFrameCalibration(&e, &rounded, 1, 64, 1023, oneBlack, oneWhite));
+    assert(!parseFrameCalibration(&e, nullptr, 1, 300, 1023, oneBlack, oneWhite));
+    std::puts("frame calibration fallback and rounded black/white validation OK");
+}
+
+static void testDynamicBlackColorNormalization() {
+    constexpr int w = 16, h = 16;
+    const int black[4] = {10, 20, 30, 40};
+    constexpr int white = 1023;
+    const float wanted[4] = {.4f, .6f, .2f, .4f}; // GBRG: G, B, R, G
+    std::vector<uint16_t> raw(size_t(w) * h);
+    for (int y = 0; y < h; ++y) for (int x = 0; x < w; ++x) {
+        const int channel = (y & 1) * 2 + (x & 1);
+        raw[size_t(y) * w + x] = uint16_t(std::lround(
+            black[channel] + wanted[channel] * (white - black[channel])));
+    }
+    float r, g, b;
+    m55::demosaicQuadDynamic(raw.data(), w, h, 4, 4, black, white, r, g, b);
+    assert(std::abs(r - .2f) < .002f);
+    assert(std::abs(g - .4f) < .002f);
+    assert(std::abs(b - .6f) < .002f);
+    std::puts("dynamic-black per-channel colour normalization OK");
+}
+
+// Exact Malvar/He/Cutler kernels for the GBRG phase used by the renderer.
+static void testMhcPublishedKernels() {
+    constexpr int w = 8, h = 8;
+    std::vector<uint16_t> raw(size_t(w) * h);
+    for (int y = 0; y < h; ++y) for (int x = 0; x < w; ++x)
+        raw[size_t(y) * w + x] = uint16_t((37 + 53 * x + 91 * y + 17 * x * y) % 1000);
+    const double green[5][5] = {
+        {0, 0, -1, 0, 0}, {0, 0, 2, 0, 0}, {-1, 2, 4, 2, -1},
+        {0, 0, 2, 0, 0}, {0, 0, -1, 0, 0},
+    };
+    const double checker[5][5] = {
+        {0, 0, -1.5, 0, 0}, {0, 2, 0, 2, 0}, {-1.5, 0, 6, 0, -1.5},
+        {0, 2, 0, 2, 0}, {0, 0, -1.5, 0, 0},
+    };
+    const double base[5][5] = {
+        {0, 0, .5, 0, 0}, {0, -1, 0, -1, 0}, {-1, 4, 5, 4, -1},
+        {0, -1, 0, -1, 0}, {0, 0, .5, 0, 0},
+    };
+    double transposed[5][5]{};
+    for (int y = 0; y < 5; ++y) for (int x = 0; x < 5; ++x) transposed[y][x] = base[x][y];
+    auto convolve = [&](int x, int y, const double k[5][5]) {
+        double sum = 0;
+        for (int dy = -2; dy <= 2; ++dy) for (int dx = -2; dx <= 2; ++dx)
+            sum += k[dy + 2][dx + 2] * raw[size_t(y + dy) * w + x + dx];
+        return sum / 8.0;
+    };
+    for (int y = 2; y < h - 2; ++y) for (int x = 2; x < w - 2; ++x) {
+        const int phase = (y & 1) * 2 + (x & 1);
+        const double center = raw[size_t(y) * w + x];
+        double er = 0, eg = 0, eb = 0;
+        if (phase == 2) { // R site
+            er = center; eg = convolve(x, y, green); eb = convolve(x, y, checker);
+        } else if (phase == 1) { // B site
+            eb = center; eg = convolve(x, y, green); er = convolve(x, y, checker);
+        } else { // G site: phase 0 and phase 3 transpose R/B kernels.
+            eg = center;
+            if (phase == 0) { er = convolve(x, y, transposed); eb = convolve(x, y, base); }
+            else { er = convolve(x, y, base); eb = convolve(x, y, transposed); }
+        }
+        float r, g, b;
+        m55::demosaicMhc5x5(raw.data(), w, h, x, y, 0, 1.f, r, g, b);
+        assert(std::abs(r - er) < .01f && std::abs(g - eg) < .01f && std::abs(b - eb) < .01f);
+    }
+    printf("MHC published kernels: all GBRG phases OK\n");
+}
+
+static void testDownsampleBrightBoundaries() {
+    constexpr int w = 40, h = 8;
+    std::vector<uint16_t> raw(size_t(w) * h);
+    for (int y = 0; y < h; ++y) for (int x = 0; x < w; ++x) {
+        raw[size_t(y) * w + x] = uint16_t((x * 7919 + y * 104729 + (x % 3) * 65000) & 0xffff);
+    }
+    raw[0] = raw[1] = raw[w] = raw[w + 1] = 65535; // exercise widened lane sums
+
+    constexpr int black = 37;
+    std::vector<uint16_t> half((w / 2) * (h / 2), 0);
+    downsampleBayerToHalfGray(raw.data(), w, h, half.data(), black);
+    for (int hy = 0; hy < h / 2; ++hy) for (int hx = 0; hx < w / 2; ++hx) {
+        const int x = hx * 2, y = hy * 2;
+        const int avg = (int(raw[size_t(y) * w + x]) + int(raw[size_t(y) * w + x + 1]) +
+                         int(raw[size_t(y + 1) * w + x]) + int(raw[size_t(y + 1) * w + x + 1])) >> 2;
+        const int expected = std::max(0, avg - black);
+        assert(half[size_t(hy) * (w / 2) + hx] == expected);
+    }
+
+    std::vector<uint16_t> boxed((w / 2) * (h / 2), 0);
+    boxDownsample2x(raw.data(), w, h, boxed.data(), w / 2, h / 2);
+    auto horizontal = [&](int sx, int sy) {
+        const int left = std::max(sx - 1, 0), right = std::min(sx + 1, w - 1);
+        return (int(raw[size_t(sy) * w + left]) + 2 * int(raw[size_t(sy) * w + sx]) +
+                int(raw[size_t(sy) * w + right]) + 2) >> 2;
+    };
+    for (int dy = 0; dy < h / 2; ++dy) for (int dx = 0; dx < w / 2; ++dx) {
+        const int sy = dy * 2, sx = dx * 2;
+        const int y0 = std::max(sy - 1, 0), y2 = std::min(sy + 1, h - 1);
+        const int expected = (horizontal(sx, y0) + 2 * horizontal(sx, sy) +
+                              horizontal(sx, y2) + 2) >> 2;
+        assert(boxed[size_t(dy) * (w / 2) + dx] == expected);
+    }
+    std::puts("NEON/scalar bright downsample boundaries OK");
+}
+
+static void testDynamicBlackRenderPath() {
+    constexpr int w = 16, h = 16;
+    const int black[4] = {0, 1000, 2000, 3000};
+    std::vector<uint16_t> raw(size_t(w) * h);
+    for (int y = 0; y < h; ++y) for (int x = 0; x < w; ++x) {
+        const int channel = (y & 1) * 2 + (x & 1);
+        raw[size_t(y) * w + x] = uint16_t(black[channel] + (65535 - black[channel]) / 10);
+    }
+    std::vector<uint8_t> rgba(size_t(w / 2) * (h / 2) * 4);
+    m55::ShadingField shading;
+    m55::ColorMatrix ccm;
+    renderPreviewGlobalFilmic(raw.data(), w, h, 1500, 65535,
+                              1.f, 1.f, 1.f, shading, ccm, nullptr, rgba.data(), black);
+    for (size_t i = 0; i < rgba.size(); i += 4) {
+        assert(std::abs(int(rgba[i]) - int(rgba[i + 1])) <= 1);
+        assert(std::abs(int(rgba[i]) - int(rgba[i + 2])) <= 1);
+    }
+    std::puts("dynamic-black Night render normalization OK");
+}
+
 int main() {
     JNINativeInterface_ ops{};
     ops.GetDirectBufferAddress = [](JNIEnv*, jobject o) { return static_cast<Buffer*>(o)->address; };
@@ -40,6 +213,12 @@ int main() {
         std::copy_n(f->data.data() + first, count, dst);
     };
     JNIEnv e{&ops};
+    testFrameCalibrationContract();
+    testDemosaicBlackLevelsAndBoundaries();
+    testDynamicBlackColorNormalization();
+    testMhcPublishedKernels();
+    testDownsampleBrightBoundaries();
+    testDynamicBlackRenderPath();
     constexpr int w=4080, h=3072, n=w*h;
     auto begin = [&](int width, int count) {
         return Java_com_m55_camera_night_NightBurstProcessor_nativeBeginBurst(
@@ -57,6 +236,17 @@ int main() {
             nullptr, nullptr, nullptr, nullptr, 0, 0);
     };
     assert(!begin(-1,4) && !begin(w,0) && !begin(w,9));
+    auto sixFrameSession = begin(w, 6);
+    assert(sixFrameSession > 0);
+    cancel(sixFrameSession);
+    assert(!begin(w, 7)); // the native and UI Night limits are both six
+    auto beginCalibration = [&](int black, int white) {
+        return Java_com_m55_camera_night_NightBurstProcessor_nativeBeginBurst(
+            &e, nullptr, w, h, 1, black, white, 12.f);
+    };
+    assert(!beginCalibration(257, 1023));
+    assert(!beginCalibration(0, 1));
+    assert(!beginCalibration(300, 1023));
     std::vector<uint16_t> src(n, 300), dst(n, 0);
     std::vector<uint8_t> rgba(n, 0);
     Buffer in(src.data(), 2*n), out(dst.data(), 2*n), preview(rgba.data(), n);
@@ -160,6 +350,58 @@ int main() {
         assert(Java_com_m55_camera_night_NightBurstProcessor_nativeMergeAndFinish(
             &e, nullptr, bad, &m, &preview, 1.f, 1.f, 1.f, JNI_FALSE, nullptr,
             &cal, nullptr, nullptr, 0, 0) == -1);
+        // Merge consumes the token even when calibration validation fails.
+        assert(Java_com_m55_camera_night_NightBurstProcessor_nativeMergeAndFinish(
+            &e, nullptr, bad, &m, &preview, 1.f, 1.f, 1.f, JNI_FALSE, nullptr,
+            &cal, nullptr, nullptr, 0, 0) == -1);
+    }
+    {
+        // Use an incomplete session so a late add would succeed if the token
+        // leaked; it must fail because merge consumed the session instead.
+        auto incomplete = begin(w, 2);
+        assert(incomplete && add(incomplete, in, 2*w) == 1);
+        assert(Java_com_m55_camera_night_NightBurstProcessor_nativeMergeAndFinish(
+            &e, nullptr, incomplete, &out, &preview, 1.f, 1.f, 1.f, JNI_FALSE, nullptr,
+            nullptr, nullptr, nullptr, 0, 0) == -1);
+        assert(add(incomplete, in, 2*w) == -1);
+        assert(Java_com_m55_camera_night_NightBurstProcessor_nativeMergeAndFinish(
+            &e, nullptr, incomplete, &out, &preview, 1.f, 1.f, 1.f, JNI_FALSE, nullptr,
+            nullptr, nullptr, nullptr, 0, 0) == -1);
+    }
+
+    // A large driver black offset is not motion. Keep a small real change in
+    // the alternate so the test distinguishes tile-gate rejection from a
+    // black-normalized merge, regardless of which frame wins sharpness.
+    {
+        constexpr int blackA = 16, blackB = 256;
+        std::vector<uint16_t> frameA(n, 300), frameB(n, 540), merged(n, 0);
+        const int cx = w / 2, cy = h / 2;
+        for (int y = cy - 2; y <= cy + 2; ++y) {
+            for (int x = cx - 2; x <= cx + 2; ++x) frameB[size_t(y) * w + x] = 545;
+        }
+        std::vector<uint8_t> previewBytes(n, 0);
+        Buffer a(frameA.data(), 2*n), b(frameB.data(), 2*n), m(merged.data(), 2*n);
+        Buffer previewBuf(previewBytes.data(), n);
+        Floats cal(10);
+        cal.data = {float(blackA), float(blackA), float(blackA), float(blackA), 1023.f,
+                    float(blackB), float(blackB), float(blackB), float(blackB), 1023.f};
+        Floats profiles(16);
+        for (int i = 0; i < 16; i += 2) {
+            profiles.data[i] = .001f;
+            profiles.data[i + 1] = .0001f;
+        }
+        auto tok = begin(w, 2);
+        assert(tok && add(tok, a, 2*w) == 1 && add(tok, b, 2*w) == 2);
+        const int refIdx = Java_com_m55_camera_night_NightBurstProcessor_nativeMergeAndFinish(
+            &e, nullptr, tok, &m, &previewBuf, 1.f, 1.f, 1.f, JNI_FALSE, &profiles,
+            &cal, nullptr, nullptr, 0, 0);
+        assert(refIdx == 0 || refIdx == 1);
+        const size_t probe = size_t(cy) * w + cx;
+        // A is 300 and B is 540/545 before black normalization. The alternate
+        // must move the result toward its normalized value, not be rejected.
+        if (refIdx == 0) assert(merged[probe] > frameA[probe]);
+        else assert(merged[probe] < frameB[probe]);
+        std::puts("Night tile motion gate normalizes per-frame black levels OK");
     }
     std::vector<uint16_t> hot(32*32,120);
     hot[16*32+16]=1023;

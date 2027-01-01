@@ -69,7 +69,7 @@ data class LensCapabilities(
     val stillAberrationMode: Int? = null,
     /** Active array in sensor coordinates (for touch mapping / focus loupe). */
     val activeArray: IntRect = IntRect(0, 0, 4096, 3072),
-    /** CFA pattern string, e.g. "GBRG" — dump-verified for both public IDs (report lines 2466/3309). */
+    /** CFA pattern in Camera2 reading order; native burst renderers currently require GBRG. */
     val cfaPattern: String = "GBRG",
     // Pass 8: runtime gates read from characteristics (UNKNOWN = absent key).
     val focusDistanceCalibration: Int = 0,
@@ -85,6 +85,9 @@ data class LensCapabilities(
     val sensorPhysicalHeightMm: Float = 0f,
     val blackLevels: List<Int> = listOf(64, 64, 64, 64),
 ) {
+    val supportsNativeBayerGbrg: Boolean
+        get() = cfaPattern == "GBRG"
+
     val pixelPitchM: Float
         get() = if (sensorPhysicalWidthMm > 0f && rawSize != null) {
             sensorPhysicalWidthMm / 1000f / rawSize.width
@@ -92,7 +95,7 @@ data class LensCapabilities(
 
     /** Pass 8A gate: RAW + manual sensor on this lens (runtime values). */
     val longExposureSupported: Boolean
-        get() = rawSize != null && supportsRawCapability && supportsManualSensor
+        get() = rawSize != null && supportsRawCapability && supportsManualSensor && supportsNativeBayerGbrg
 
     /** Pass 8B gate: camera 0 only, with every required key present. */
     val focusBracketSupported: Boolean
@@ -220,7 +223,9 @@ data class LensCapabilities(
                 activeArray = chars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)?.let {
                     IntRect(it.left, it.top, it.right, it.bottom)
                 } ?: IntRect(0, 0, if (lens == CameraLens.MAIN) 4080 else 4096, 3072),
-                cfaPattern = "GBRG",
+                cfaPattern = CaptureMetadata.camera2CfaPattern(
+                    chars.get(CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT),
+                ),
                 focusDistanceCalibration = chars.get(
                     CameraCharacteristics.LENS_INFO_FOCUS_DISTANCE_CALIBRATION,
                 ) ?: 0,

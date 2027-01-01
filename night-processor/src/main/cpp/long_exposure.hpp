@@ -27,24 +27,44 @@ public:
     // at 64; overflow proof in research-pass-8 §6 covers 4096 easily).
     bool begin(int w, int h, bool trails, const float* blacks, int white,
                const float* noise, float fallbackSigma, int maxFrames = 64) {
-        if (w <= 0 || h <= 0 || w > 16384 || h > 16384 || white < 2 || white > 65535) return false;
-        if (maxFrames < 1 || maxFrames > 4096) return false;
-        w_ = w; h_ = h; trails_ = trails; white_ = white;
-        fallbackVar_ = fallbackSigma * fallbackSigma;
+        if (w <= 0 || h <= 0 || w > 4096 || h > 3072 ||
+            static_cast<int64_t>(w) * h > 4096LL * 3072LL || white < 2 || white > 65535) return false;
+        if (maxFrames < 1 || maxFrames > 4096 || !std::isfinite(fallbackSigma) || fallbackSigma < 0.f) return false;
+        const double fallbackVariance = double(fallbackSigma) * double(fallbackSigma);
+        if (!std::isfinite(fallbackVariance) || fallbackVariance > std::numeric_limits<float>::max()) return false;
+        int roundedBlacks[4];
         for (int i = 0; i < 4; ++i) {
-            black_[i] = blacks ? int(blacks[i] + 0.5f) : 64;
+            const float value = blacks ? blacks[i] : 64.f;
+            if (!std::isfinite(value) || value < 0.f || value > 65535.f || value >= float(white)) return false;
+            roundedBlacks[i] = int(value + 0.5f);
+            // Rendering rounds the calibration to integer CFA offsets.  Do
+            // not accept a value which becomes equal to the white level.
+            if (roundedBlacks[i] >= white) return false;
+        }
+        w_ = w; h_ = h; trails_ = trails; white_ = white; maxFrames_ = maxFrames;
+        fallbackVar_ = static_cast<float>(fallbackVariance);
+        for (int i = 0; i < 4; ++i) {
+            black_[i] = roundedBlacks[i];
             noise_[i * 2] = noise ? noise[i * 2] : std::numeric_limits<float>::quiet_NaN();
             noise_[i * 2 + 1] = noise ? noise[i * 2 + 1] : std::numeric_limits<float>::quiet_NaN();
         }
         const size_t n = static_cast<size_t>(w) * h;
         sum_.assign(n, 0);
-        if (trails_) peak_.assign(n, 0);
+        if (trails_) {
+            peak_.assign(n, 0);
+        } else {
+            // A processor can be reused for a different mode.  Do not retain
+            // the previous trails peak plane (or charge its RSS to Silk).
+            std::vector<uint16_t>().swap(peak_);
+        }
         count_ = 0;
         for (int i = 0; i < 4; ++i) { diffSq_[i] = 0.0; diffN_[i] = 0; }
         return true;
     }
 
     int frameCount() const { return count_; }
+    int width() const { return w_; }
+    int height() const { return h_; }
     bool trails() const { return trails_; }
     size_t bytesHeld() const { return sum_.size() * 4 + peak_.size() * 2; }
 
@@ -76,7 +96,7 @@ public:
 
     // Returns the accepted frame count (>0), or -1 on bad input / cap.
     int addFrame(const uint8_t* base, int rowStrideBytes) {
-        if (!base || sum_.empty() || count_ >= 4096) return -1;
+        if (!base || sum_.empty() || count_ >= maxFrames_) return -1;
         if (rowStrideBytes < w_ * 2) return -1;
         const bool estimateNoise = trails_ && count_ == 1;
         if (trails_) {
@@ -177,7 +197,7 @@ public:
                     if (y + 1 >= h_) {
                         for (int x = 0; x < w_; ++x) {
                             const size_t i = static_cast<size_t>(y) * w_ + x;
-                            const int ch = 2 + (x & 1);
+                            const int ch = (y & 1) * 2 + (x & 1);
                             const int out = int((sum_[i] + uint32_t(halfN)) / uint32_t(n)) + black_[ch];
                             mosaic[i] = static_cast<uint16_t>(std::clamp(out, 0, white_));
                         }
@@ -187,7 +207,7 @@ public:
                     if (w_ & 1) {
                         for (int yy = y; yy < y + 2; ++yy) {
                             const size_t i = static_cast<size_t>(yy) * w_ + (w_ - 1);
-                            const int ch = (yy & 1) * 2;
+                            const int ch = (yy & 1) * 2 + ((w_ - 1) & 1);
                             const int out = int((sum_[i] + uint32_t(halfN)) / uint32_t(n)) + black_[ch];
                             mosaic[i] = static_cast<uint16_t>(std::clamp(out, 0, white_));
                         }
@@ -246,7 +266,13 @@ private:
     void renderRgba(const uint16_t* mosaic, uint8_t* rgba, float rGain, float gGain, float bGain) {
         const int pw = w_ / 2, ph = h_ / 2;
         const int blackScalar = (black_[0] + black_[1] + black_[2] + black_[3] + 2) / 4;
+        const bool uniformBlack = black_[0] == black_[1] && black_[0] == black_[2] &&
+                                  black_[0] == black_[3];
         const float inv = 1.0f / float(std::max(1, white_ - blackScalar));
+        float channelInv[4];
+        for (int ch = 0; ch < 4; ++ch) {
+            channelInv[ch] = 1.0f / float(std::max(1, white_ - black_[ch]));
+        }
         m55::parallel([&](int t) {
             const int y0 = ph * t / kNumThreads;
             const int y1 = ph * (t + 1) / kNumThreads;
@@ -254,8 +280,13 @@ private:
                 uint8_t* dst = rgba + static_cast<size_t>(py) * pw * 4;
                 for (int px = 0; px < pw; ++px) {
                     float r, g, b;
-                    demosaicQuad(mosaic, w_, h_, px * 2, py * 2, blackScalar, inv, r, g, b);
+                    if (uniformBlack) {
+                        demosaicQuad(mosaic, w_, h_, px * 2, py * 2, blackScalar, inv, r, g, b);
+                    } else {
+                        demosaicQuad(mosaic, w_, h_, px * 2, py * 2, black_, channelInv, r, g, b);
+                    }
                     auto enc = [](float v) -> uint8_t {
+                        if (!std::isfinite(v)) return 0;
                         const float c = std::clamp(v, 0.f, 1.f);
                         const float srgb = c <= 0.0031308f ? 12.92f * c : 1.055f * std::pow(c, 1.f / 2.4f) - 0.055f;
                         return static_cast<uint8_t>(std::clamp(srgb, 0.f, 1.f) * 255.f + 0.5f);
@@ -269,7 +300,7 @@ private:
         });
     }
 
-    int w_ = 0, h_ = 0, white_ = 1023;
+    int w_ = 0, h_ = 0, white_ = 1023, maxFrames_ = 64;
     bool trails_ = false;
     int black_[4] = {64, 64, 64, 64};
     float noise_[8] = {std::numeric_limits<float>::quiet_NaN(),

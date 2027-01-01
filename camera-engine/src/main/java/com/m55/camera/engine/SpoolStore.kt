@@ -214,13 +214,24 @@ object RecoveryPlanner {
                     val m = entry.manifest
                     when (m.state) {
                         JobState.PUBLISHED -> actions.add(RecoveryAction.DeleteUncommitted(entry.dir))
-                        JobState.FAILED -> actions.add(RecoveryAction.MarkFailed(entry.dir, m, m.lastError ?: "failed"))
+                        JobState.FAILED -> {
+                            for (output in m.outputs) {
+                                if (!output.complete && output.uri != null) {
+                                    actions.add(RecoveryAction.DeleteUnfinishedUri(entry.dir, m, output))
+                                }
+                            }
+                            actions.add(RecoveryAction.MarkFailed(entry.dir, m, m.lastError ?: "failed"))
+                        }
                         JobState.PROCESSING, JobState.COMMITTED -> {
                             for (output in m.outputs) {
-                                if (output.complete || output.skipped != null) continue
+                                if (output.complete) continue
+                                // A skipped output must not retain a pending
+                                // row either; clean the URI before honoring
+                                // the existing skip marker.
                                 if (output.uri != null) {
                                     actions.add(RecoveryAction.DeleteUnfinishedUri(entry.dir, m, output))
                                 }
+                                if (output.skipped != null) continue
                                 // AEB phase-1 DNGs need live CaptureResults; after a kill they
                                 // cannot be rewritten, so they are honestly skipped and only
                                 // the HDR companion is redone (design doc §4).

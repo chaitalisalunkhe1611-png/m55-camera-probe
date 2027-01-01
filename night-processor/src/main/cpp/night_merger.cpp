@@ -23,7 +23,9 @@ namespace {
 
 constexpr const char* kLogTag = "M55NightNative";
 using m55::kNumThreads;
-constexpr int kMaxFrames = 8;
+// Six full-resolution RAW frames plus alignment/output temporaries stay
+// below the M55 native-RSS ceiling; eight frames exceed it on arm64.
+constexpr int kMaxFrames = 6;
 constexpr int kTileSizeHalf = 16;  // 16x16 on half-res == 32x32 on full-res Bayer
 
 struct Shift2D {
@@ -134,6 +136,29 @@ double computeSharpnessScore(const uint16_t* raw, int width, int height) {
     return count > 0 ? (sumSq / static_cast<double>(count)) : 0.0;
 }
 
+#if M55_HAS_NEON
+// Widen before adding: uint16_t lanes overflow for valid bright RAW values.
+inline uint16x8_t average4x8(uint16x8_t a, uint16x8_t b, uint16x8_t c, uint16x8_t d) {
+    uint32x4_t lo = vaddl_u16(vget_low_u16(a), vget_low_u16(b));
+    uint32x4_t hi = vaddl_u16(vget_high_u16(a), vget_high_u16(b));
+    lo = vaddq_u32(lo, vaddl_u16(vget_low_u16(c), vget_low_u16(d)));
+    hi = vaddq_u32(hi, vaddl_u16(vget_high_u16(c), vget_high_u16(d)));
+    lo = vshrq_n_u32(lo, 2);
+    hi = vshrq_n_u32(hi, 2);
+    return vcombine_u16(vmovn_u32(lo), vmovn_u32(hi));
+}
+
+inline uint16x8_t tent3x8(uint16x8_t left, uint16x8_t center, uint16x8_t right) {
+    uint32x4_t lo = vaddl_u16(vget_low_u16(left), vget_low_u16(right));
+    uint32x4_t hi = vaddl_u16(vget_high_u16(left), vget_high_u16(right));
+    lo = vaddq_u32(lo, vshll_n_u16(vget_low_u16(center), 1));
+    hi = vaddq_u32(hi, vshll_n_u16(vget_high_u16(center), 1));
+    lo = vshrq_n_u32(vaddq_u32(lo, vdupq_n_u32(2)), 2);
+    hi = vshrq_n_u32(vaddq_u32(hi, vdupq_n_u32(2)), 2);
+    return vcombine_u16(vmovn_u32(lo), vmovn_u32(hi));
+}
+#endif
+
 // Average each 2x2 Bayer quad into half-res grayscale using ARM64 NEON
 void downsampleBayerToHalfGray(
     const uint16_t* raw,
@@ -159,9 +184,7 @@ void downsampleBayerToHalfGray(
             for (; hx + 8 <= hw; hx += 8) {
                 uint16x8x2_t p0 = vld2q_u16(r0 + hx * 2);
                 uint16x8x2_t p1 = vld2q_u16(r1 + hx * 2);
-                uint16x8_t s0 = vaddq_u16(p0.val[0], p0.val[1]);
-                uint16x8_t s1 = vaddq_u16(p1.val[0], p1.val[1]);
-                uint16x8_t avg = vshrq_n_u16(vaddq_u16(s0, s1), 2);
+                uint16x8_t avg = average4x8(p0.val[0], p0.val[1], p1.val[0], p1.val[1]);
                 uint16x8_t sub = vqsubq_u16(avg, vBlack);
                 vst1q_u16(dst + hx, sub);
             }
@@ -194,13 +217,15 @@ void boxDownsample2x(const uint16_t* src, int sw, int sh, uint16_t* dst, int dw,
             // Vector bulk: 8 outputs per step; the x = 0 edge (clamped tap) and
             // the right tail stay on the scalar path below.
             for (x = 1; x + 8 <= dw && 2 * x + 16 < sw; x += 8) {
-                const uint16_t* p = row + 2 * x - 1;
-                const uint16x8_t left = vld1q_u16(p);
-                const uint16x8_t center = vld1q_u16(p + 1);
-                const uint16x8_t right = vld1q_u16(p + 2);
-                uint16x8_t s = vaddq_u16(vaddq_u16(left, right), vshlq_n_u16(center, 1));
-                s = vshrq_n_u16(vaddq_u16(s, vdupq_n_u16(2)), 2);
-                vst1q_u16(out + x, s);
+                // Deinterleave the stride-2 taps.  A stride-1 load would
+                // return adjacent sensels rather than left/centre/right
+                // samples for eight consecutive output quads.
+                const uint16x8x2_t oddPairs = vld2q_u16(row + 2 * x - 1);
+                const uint16x8x2_t evenPairs = vld2q_u16(row + 2 * x);
+                const uint16x8_t left = oddPairs.val[0];
+                const uint16x8_t center = oddPairs.val[1];
+                const uint16x8_t right = evenPairs.val[1];
+                vst1q_u16(out + x, tent3x8(left, center, right));
             }
 #endif
             for (; x < dw; ++x) {
@@ -225,9 +250,7 @@ void boxDownsample2x(const uint16_t* src, int sw, int sh, uint16_t* dst, int dw,
             const uint16x8_t a = vld1q_u16(r0 + x);
             const uint16x8_t b = vld1q_u16(r1 + x);
             const uint16x8_t c = vld1q_u16(r2 + x);
-            uint16x8_t s = vaddq_u16(vaddq_u16(a, c), vshlq_n_u16(b, 1));
-            s = vshrq_n_u16(vaddq_u16(s, vdupq_n_u16(2)), 2);
-            vst1q_u16(out + x, s);
+            vst1q_u16(out + x, tent3x8(a, b, c));
         }
 #endif
         for (; x < dw; ++x) {
@@ -495,6 +518,27 @@ void upsampleFloatBilinear(const float* src, int sw, int sh, float* dst, int dw,
     m55::parallel(worker);
 }
 
+inline bool hasDynamicBlack(const int* levels, int scalar) {
+    return levels && (levels[0] != scalar || levels[1] != scalar ||
+                      levels[2] != scalar || levels[3] != scalar);
+}
+
+// Night frames share exposure, so only the driver black offset is removed
+// when an alternate is compared with or merged into the reference frame.
+inline float nightAltInReferenceBlackSpace(float altRaw, float refBlack, float altBlack) {
+    return altRaw + (refBlack - altBlack);
+}
+
+inline void renderDemosaicQuad(const uint16_t* raw, int w, int h, int x, int y,
+                               int blackLevel, const int* blackLevels, int whiteLevel,
+                               float invRange, float& r, float& g, float& b) {
+    if (hasDynamicBlack(blackLevels, blackLevel)) {
+        m55::demosaicQuadDynamic(raw, w, h, x, y, blackLevels, whiteLevel, r, g, b);
+    } else {
+        m55::demosaicQuad(raw, w, h, x, y, blackLevel, invRange, r, g, b);
+    }
+}
+
 // Clip strengths per channel, examining exactly the Bayer sites demosaicQuad
 // reads (GBRG quad at the even coordinate (px, py); mirror at the border).
 // clipPlane carries per-site soft strengths 0..255 from multi-frame fusion
@@ -502,14 +546,18 @@ void upsampleFloatBilinear(const float* src, int sw, int sh, float* dst, int dw,
 // null means detect from the merged raw directly (docs/research-pass-4.md §1.3).
 m55::ClipStrength clipStrengthsAt(const uint16_t* raw, const uint8_t* clipPlane,
                                   int w, int h, int px, int py,
-                                  int blackLevel, int whiteLevel) {
+                                  int blackLevel, int whiteLevel,
+                                  const int* blackLevels = nullptr) {
     auto mirror = [](int v, int n) { return v < 0 ? -v : (v >= n ? 2 * n - 2 - v : v); };
     auto siteS = [&](int sx, int sy) {
         const int mx = mirror(sx, w);
         const int my = mirror(sy, h);
-        return clipPlane != nullptr
-            ? clipPlane[static_cast<size_t>(my) * w + mx] * (1.0f / 255.0f)
-            : m55::clipStrengthOf(raw[static_cast<size_t>(my) * w + mx], blackLevel, whiteLevel);
+        if (clipPlane != nullptr) {
+            return clipPlane[static_cast<size_t>(my) * w + mx] * (1.0f / 255.0f);
+        }
+        const int channel = (my & 1) * 2 + (mx & 1);
+        const int black = blackLevels ? blackLevels[channel] : blackLevel;
+        return m55::clipStrengthOf(raw[static_cast<size_t>(my) * w + mx], black, whiteLevel);
     };
     m55::ClipStrength s;
     s.r = siteS(px, py + 1);
@@ -530,7 +578,8 @@ void renderPreviewLocalToneMap(
     const m55::ShadingField& shading,
     const m55::ColorMatrix& ccm,
     const uint8_t* clipPlane,
-    uint8_t* outRgba
+    uint8_t* outRgba,
+    const int* blackLevels = nullptr
 ) {
     const int pw = width / 2;
     const int ph = height / 2;
@@ -555,7 +604,7 @@ void renderPreviewLocalToneMap(
                     r*=rGain; g*=gGain; b*=bGain;
                     m55::highlightChromaRollOff(r, g, b,
                                  clipStrengthsAt(mergedRaw, clipPlane, width, height, x, py * 2,
-                                                 blackLevel, whiteLevel));
+                                                 blackLevel, whiteLevel, blackLevels));
                     m55::applyColor(ccm, r, g, b);
 
                     float lum = 0.2126f * r + 0.7152f * g + 0.0722f * b;
@@ -581,7 +630,7 @@ void renderPreviewLocalToneMap(
                 // shipped per-quad scalar path.
                 for (int px = 0; px < pw; ) {
                     const int x = px * 2;
-                    if (px + 8 <= pw && m55::quadRow8InBounds(width, height, x, py * 2)) {
+                    if (!hasDynamicBlack(blackLevels, blackLevel) && px + 8 <= pw && m55::quadRow8InBounds(width, height, x, py * 2)) {
                         float rr[8], gg[8], bb[8];
                         m55::demosaicQuadRow8(mergedRaw, width, x, py * 2,
                                               blackLevel, invRange, rr, gg, bb);
@@ -589,7 +638,7 @@ void renderPreviewLocalToneMap(
                         px += 8;
                     } else {
                         float r, g, b;
-                        m55::demosaicQuad(mergedRaw, width, height, x, py*2, blackLevel, invRange, r, g, b);
+                        renderDemosaicQuad(mergedRaw, width, height, x, py * 2, blackLevel, blackLevels, whiteLevel, invRange, r, g, b);
                         emitQuad(px, r, g, b);
                         ++px;
                     }
@@ -686,7 +735,7 @@ void renderPreviewLocalToneMap(
                 r*=rGain; g*=gGain; b*=bGain;
                 m55::highlightChromaRollOff(r, g, b,
                                  clipStrengthsAt(mergedRaw, clipPlane, width, height, x, py * 2,
-                                                 blackLevel, whiteLevel));
+                                                 blackLevel, whiteLevel, blackLevels));
                 m55::applyColor(ccm, r, g, b);
 
                 float lumLin = 0.2126f * r + 0.7152f * g + 0.0722f * b;
@@ -708,7 +757,7 @@ void renderPreviewLocalToneMap(
             };
             for (int px = 0; px < pw; ) {
                 const int x = px * 2;
-                if (px + 8 <= pw && m55::quadRow8InBounds(width, height, x, py * 2)) {
+                if (!hasDynamicBlack(blackLevels, blackLevel) && px + 8 <= pw && m55::quadRow8InBounds(width, height, x, py * 2)) {
                     float rr[8], gg[8], bb[8];
                     m55::demosaicQuadRow8(mergedRaw, width, x, py * 2,
                                           blackLevel, invRange, rr, gg, bb);
@@ -716,7 +765,7 @@ void renderPreviewLocalToneMap(
                     px += 8;
                 } else {
                     float r, g, b;
-                    m55::demosaicQuad(mergedRaw, width, height, x, py*2, blackLevel, invRange, r, g, b);
+                    renderDemosaicQuad(mergedRaw, width, height, x, py * 2, blackLevel, blackLevels, whiteLevel, invRange, r, g, b);
                     emitQuad(px, r, g, b);
                     ++px;
                 }
@@ -739,7 +788,8 @@ void renderPreviewGlobalFilmic(
     const m55::ShadingField& shading,
     const m55::ColorMatrix& ccm,
     const uint8_t* clipPlane,
-    uint8_t* outRgba
+    uint8_t* outRgba,
+    const int* blackLevels = nullptr
 ) {
     const int pw = width / 2;
     const int ph = height / 2;
@@ -765,7 +815,7 @@ void renderPreviewGlobalFilmic(
                 r*=rGain; g*=gGain; b*=bGain;
                 m55::highlightChromaRollOff(r, g, b,
                                  clipStrengthsAt(mergedRaw, clipPlane, width, height, x, py * 2,
-                                                 blackLevel, whiteLevel));
+                                                 blackLevel, whiteLevel, blackLevels));
                 m55::applyColor(ccm, r, g, b);
 
                 int ri = std::clamp(static_cast<int>(r * (kLutSize - 1)), 0, kLutSize - 1);
@@ -779,7 +829,7 @@ void renderPreviewGlobalFilmic(
             };
             for (int px = 0; px < pw; ) {
                 const int x = px * 2;
-                if (px + 8 <= pw && m55::quadRow8InBounds(width, height, x, py * 2)) {
+                if (!hasDynamicBlack(blackLevels, blackLevel) && px + 8 <= pw && m55::quadRow8InBounds(width, height, x, py * 2)) {
                     float rr[8], gg[8], bb[8];
                     m55::demosaicQuadRow8(mergedRaw, width, x, py * 2,
                                           blackLevel, invRange, rr, gg, bb);
@@ -787,7 +837,7 @@ void renderPreviewGlobalFilmic(
                     px += 8;
                 } else {
                     float r, g, b;
-                    m55::demosaicQuad(mergedRaw, width, height, x, py*2, blackLevel, invRange, r, g, b);
+                    renderDemosaicQuad(mergedRaw, width, height, x, py * 2, blackLevel, blackLevels, whiteLevel, invRange, r, g, b);
                     emitQuad(px, r, g, b);
                     ++px;
                 }
@@ -854,26 +904,37 @@ bool parseRenderParams(JNIEnv* env, jfloat rGain, jfloat gGain, jfloat bGain,
 bool parseFrameCalibration(JNIEnv* env, jfloatArray frameCalibration, int numFrames,
                            int staticBlack, int staticWhite,
                            float blacks[][4], int* whites) {
-    for (int f = 0; f < numFrames; ++f) {
-        for (int c = 0; c < 4; ++c) blacks[f][c] = float(staticBlack);
-        whites[f] = staticWhite;
+    if (numFrames < 1 || numFrames > kMaxFrames) return false;
+    const bool hasCalibration = frameCalibration && env->GetArrayLength(frameCalibration) != 0;
+    if (!hasCalibration) {
+        if (staticBlack < 0 || staticBlack > 256 || staticWhite < 2 || staticWhite > 1023 ||
+            staticBlack >= staticWhite) return false;
+        for (int f = 0; f < numFrames; ++f) {
+            for (int c = 0; c < 4; ++c) blacks[f][c] = float(staticBlack);
+            whites[f] = staticWhite;
+        }
+        return true;
     }
-    if (!frameCalibration) return true;
     const jsize n = env->GetArrayLength(frameCalibration);
-    if (n == 0) return true;
     if (n != numFrames * 5) return false;
     float cal[kMaxFrames * 5];
     env->GetFloatArrayRegion(frameCalibration, 0, n, cal);
     for (int f = 0; f < numFrames; ++f) {
         const float wLevel = cal[f * 5 + 4];
         if (!std::isfinite(wLevel) || wLevel < 2.f || wLevel > 1023.f) return false;
+        const int whiteInt = int(wLevel + .5f);
+        if (whiteInt < 2 || whiteInt > 1023) return false;
         for (int c = 0; c < 4; ++c) {
             const float b = cal[f * 5 + c];
-            if (!std::isfinite(b) || b < 0.f || b > 256.f) return false;
+            if (!std::isfinite(b) || b < 0.f || b > 256.f || b >= wLevel) return false;
+            const int blackInt = int(b + .5f);
+            if (blackInt >= whiteInt) return false;
             blacks[f][c] = b;
         }
-        whites[f] = int(wLevel + .5f);
+        whites[f] = whiteInt;
     }
+    // A complete per-frame calibration supersedes the scalar session fallback;
+    // this matters when a driver exposes a non-uniform CFA black pattern.
     return true;
 }
 
@@ -1035,8 +1096,10 @@ bool fuseBracket(
     if (!(scale[0] > 0.f) || !(scale[2] > 0.f) || scale[0] > 64.f || scale[2] > 64.f) return false;
 
     const int refBlack = int((blacks[kRef][0] + blacks[kRef][1] + blacks[kRef][2] + blacks[kRef][3]) * .25f + .5f);
+    int refBlackLevels[4];
+    for (int ch = 0; ch < 4; ++ch) refBlackLevels[ch] = int(blacks[kRef][ch] + .5f);
     const int whiteLvl = whites[kRef];
-    const Pyramid refPyr = buildPyramid(frames[kRef], w, h, refBlack);
+    Pyramid refPyr = buildPyramid(frames[kRef], w, h, refBlack);
     const int tilesX = (refPyr.w0 + kTileSizeHalf - 1) / kTileSizeHalf;
     const int tilesY = (refPyr.h0 + kTileSizeHalf - 1) / kTileSizeHalf;
     std::vector<std::vector<Shift2D>> shifts(2);
@@ -1252,14 +1315,19 @@ bool fuseBracket(
     };
     m55::parallel(fusionWorker);
 
+    // Alignment products are dead once fusion has consumed the shifts.  Do
+    // not keep them alive into the much larger local-tone-map temporaries.
+    refPyr = Pyramid{};
+    std::vector<std::vector<Shift2D>>().swap(shifts);
+
     if (useLocalToneMapping) {
         renderPreviewLocalToneMap(fusedRaw, w, h, refBlack, whiteLvl,
                                   params.rGain, params.gGain, params.bGain,
-                                  params.shading, params.ccm, clipPlane.data(), outRgba);
+                                  params.shading, params.ccm, clipPlane.data(), outRgba, refBlackLevels);
     } else {
         renderPreviewGlobalFilmic(fusedRaw, w, h, refBlack, whiteLvl,
                                   params.rGain, params.gGain, params.bGain,
-                                  params.shading, params.ccm, clipPlane.data(), outRgba);
+                                  params.shading, params.ccm, clipPlane.data(), outRgba, refBlackLevels);
     }
     return true;
 }
@@ -1282,8 +1350,9 @@ Java_com_m55_camera_night_NightBurstProcessor_nativeBeginBurst(
     jfloat noiseSigma
 ) try {
     if ((width != 4080 && width != 4096) || height != 3072 ||
-        maxFrames < 1 || maxFrames > kMaxFrames || blackLevel < 0 ||
-        whiteLevel <= blackLevel || whiteLevel > 1023 || !std::isfinite(noiseSigma)) return 0;
+        maxFrames < 1 || maxFrames > kMaxFrames || blackLevel < 0 || blackLevel > 256 ||
+        whiteLevel < 2 || whiteLevel <= blackLevel || whiteLevel > 1023 ||
+        !std::isfinite(noiseSigma)) return 0;
     auto session = std::make_unique<BurstSession>();
     session->width = width;
     session->height = height;
@@ -1404,7 +1473,9 @@ Java_com_m55_camera_night_NightBurstProcessor_nativeMergeAndFinish(
     }
 
     const int refBlack = int((blacks[refIdx][0] + blacks[refIdx][1] + blacks[refIdx][2] + blacks[refIdx][3]) * .25f + .5f);
-    const Pyramid refPyr = buildPyramid(
+    int refBlackLevels[4];
+    for (int ch = 0; ch < 4; ++ch) refBlackLevels[ch] = int(blacks[refIdx][ch] + .5f);
+    Pyramid refPyr = buildPyramid(
         session->frames[refIdx].data(), w, h, refBlack
     );
 
@@ -1463,15 +1534,27 @@ Java_com_m55_camera_night_NightBurstProcessor_nativeMergeAndFinish(
 
                     const uint16_t* altData = session->frames[f].data();
                     double diffSum = 0;
+                    double refSignalSum = 0;
+                    double altSignalSum = 0;
                     int samples = 0;
                     for (int y = y0; y < y1; y += 2) {
                         const uint16_t* rRow = refData + static_cast<size_t>(y) * w;
                         for (int x = x0; x < x1; x += 2) {
                             float varFactor;
-                            const float altVal = m55::sampleSubpixel(
+                            const float altRaw = m55::sampleSubpixel(
                                 altData, w, x, y, ox[f], oy[f], fx[f], fy[f], varFactor);
-                            double d = double(rRow[x]) - double(altVal);
+                            const int channel = (y & 1) * 2 + (x & 1);
+                            // The tile gate must use the same black-normalized
+                            // alternate value as the per-pixel gate. Otherwise
+                            // a driver black-level shift looks like motion and
+                            // suppresses an otherwise valid frame.
+                            const float refVal = static_cast<float>(rRow[x]);
+                            const float altVal = nightAltInReferenceBlackSpace(
+                                altRaw, blacks[refIdx][channel], blacks[f][channel]);
+                            const double d = double(refVal) - double(altVal);
                             diffSum += (d < 0 ? -d : d);
+                            refSignalSum += refVal;
+                            altSignalSum += altRaw;
                             ++samples;
                         }
                     }
@@ -1479,9 +1562,20 @@ Java_com_m55_camera_night_NightBurstProcessor_nativeMergeAndFinish(
                     float tileTau = tau;
                     if (calibrated[f] && calibrated[refIdx]) {
                         const int channel = (y0 % 2) * 2 + x0 % 2;
-                        const float signal = refData[y0*w+x0];
-                        tileTau = 3.f*std::sqrt(m55::noiseVariance(signal, blacks[refIdx][channel], float(whites[refIdx]) - blacks[refIdx][channel], noise[refIdx]+channel*2) +
-                            m55::noiseVariance(signal, blacks[f][channel], float(whites[f]) - blacks[f][channel], noise[f]+channel*2));
+                        // Use each frame's mean signal for its own noise model;
+                        // a single hot/black sensel must not set the whole tile
+                        // gate, and the alternate's black offset is not signal.
+                        const float refSignal = samples > 0
+                            ? static_cast<float>(refSignalSum / samples)
+                            : static_cast<float>(refData[0]);
+                        const float altSignal = samples > 0
+                            ? static_cast<float>(altSignalSum / samples)
+                            : static_cast<float>(altData[0]);
+                        tileTau = 3.f*std::sqrt(
+                            m55::noiseVariance(refSignal, blacks[refIdx][channel],
+                                float(whites[refIdx]) - blacks[refIdx][channel], noise[refIdx]+channel*2) +
+                            m55::noiseVariance(altSignal, blacks[f][channel],
+                                float(whites[f]) - blacks[f][channel], noise[f]+channel*2));
                     }
                     float ratio = meanDiff * (tileTau == tau ? invTau : 1.f/tileTau);
                     float r2 = ratio * ratio;
@@ -1509,7 +1603,8 @@ Java_com_m55_camera_night_NightBurstProcessor_nativeMergeAndFinish(
                                 session->frames[f].data(), w, x, y, ox[f], oy[f], fx[f], fy[f], varFactor);
                             // Same-CFA taps keep Bayer phase exact; shift the alternate
                             // into the reference frame's dynamic black-level space.
-                            const float altVal = altRaw + (blacks[refIdx][channel] - blacks[f][channel]);
+                            const float altVal = nightAltInReferenceBlackSpace(
+                                altRaw, blacks[refIdx][channel], blacks[f][channel]);
                             float pw;
                             if (calibrated[f] && calibrated[refIdx]) {
                                 const float rangeR = float(whites[refIdx]) - blacks[refIdx][channel];
@@ -1539,18 +1634,23 @@ Java_com_m55_camera_night_NightBurstProcessor_nativeMergeAndFinish(
 
     m55::parallel(mergeWorker);
 
-    // Release up to 192 MiB before allocating the tone-mapping pyramid.
+    // Release raw frames, alignment pyramids and shifts before allocating
+    // the tone-mapping pyramid.  The output buffers remain caller-owned.
     session->frames.clear();
+    refPyr = Pyramid{};
+    std::vector<std::vector<Shift2D>>().swap(allShifts);
     {
         if (useLocalToneMapping) {
             renderPreviewLocalToneMap(
                 outRaw, w, h, refBlack, whiteLvl,
-                params.rGain, params.gGain, params.bGain, params.shading, params.ccm, nullptr, outRgba
+                params.rGain, params.gGain, params.bGain, params.shading, params.ccm, nullptr, outRgba,
+                refBlackLevels
             );
         } else {
             renderPreviewGlobalFilmic(
                 outRaw, w, h, refBlack, whiteLvl,
-                params.rGain, params.gGain, params.bGain, params.shading, params.ccm, nullptr, outRgba
+                params.rGain, params.gGain, params.bGain, params.shading, params.ccm, nullptr, outRgba,
+                refBlackLevels
             );
         }
     }

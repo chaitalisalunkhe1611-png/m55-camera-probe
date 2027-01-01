@@ -83,6 +83,24 @@ class CaptureMetadataTest {
         assertArrayEquals(floatArrayOf(64f, 64f, 66f, 65f, 1022f), cal, 0f)
     }
 
+    @Test fun frameCalibrationKeepsRoundedBlackBelowWhite() {
+        val cal = CaptureMetadata.frameCalibration(
+            dynamicBlackLevels = listOf(floatArrayOf(1.6f, 0f, 1.4f, 1.5f)),
+            dynamicWhiteLevels = listOf(2),
+            staticBlack = intArrayOf(64, 64, 64, 64),
+            staticWhite = 1023,
+        )
+        assertArrayEquals(floatArrayOf(1f, 0f, 1.4f, 1f, 2f), cal, 0f)
+
+        val lowWhite = CaptureMetadata.frameCalibration(
+            dynamicBlackLevels = listOf(null),
+            dynamicWhiteLevels = listOf(null),
+            staticBlack = intArrayOf(64, 64, 64, 64),
+            staticWhite = 2,
+        )
+        assertArrayEquals(floatArrayOf(1f, 1f, 1f, 1f, 2f), lowWhite, 0f)
+    }
+
     @Test fun exposureUnitIsNsTimesIsoAndRejectsGarbage() {
         assertEquals(250_000_000.0f * 100f, CaptureMetadata.exposureUnit(250_000_000L, 100)!!, 1e6f)
         assertNull(CaptureMetadata.exposureUnit(null, 100))
@@ -115,6 +133,15 @@ class CaptureMetadataTest {
         // pacing and video frame pacing must stay at the HAL default.
         assertNull(CaptureMetadata.aberrationMode(intArrayOf(0, 1, 2), true, false))
         assertNull(CaptureMetadata.aberrationMode(intArrayOf(0, 1), true, false))
+    }
+
+    @Test fun camera2CfaPatternUsesReadingOrderAndDoesNotGuessUnknownHardware() {
+        assertEquals("RGGB", CaptureMetadata.camera2CfaPattern(0))
+        assertEquals("GRBG", CaptureMetadata.camera2CfaPattern(1))
+        assertEquals("GBRG", CaptureMetadata.camera2CfaPattern(2))
+        assertEquals("BGGR", CaptureMetadata.camera2CfaPattern(3))
+        assertEquals("UNKNOWN", CaptureMetadata.camera2CfaPattern(null))
+        assertEquals("UNKNOWN", CaptureMetadata.camera2CfaPattern(4)) // RGB, not Bayer
     }
 
     @Test fun mergedCalibrationStaysInsideNativeContract() {

@@ -147,6 +147,22 @@ void guidedMatte(const Pixel* image, int w, int h, uint8_t* matte, int radius, f
             }
         }
     });
+    // The local statistics are no longer needed once the coefficients have
+    // been solved.  Release them before allocating the blurred coefficients;
+    // retaining all thirteen planes roughly doubles this stage's RSS.
+    std::vector<float>().swap(bp);
+    std::vector<float>().swap(bg0);
+    std::vector<float>().swap(bg1);
+    std::vector<float>().swap(bg2);
+    std::vector<float>().swap(bpg0);
+    std::vector<float>().swap(bpg1);
+    std::vector<float>().swap(bpg2);
+    std::vector<float>().swap(b00);
+    std::vector<float>().swap(b01);
+    std::vector<float>().swap(b02);
+    std::vector<float>().swap(b11);
+    std::vector<float>().swap(b12);
+    std::vector<float>().swap(b22);
     std::vector<float> ba0(n), ba1(n), ba2(n), bb(n);
     boxMean(a0.data(), ba0.data(), w, h, radius, scratch.data());
     boxMean(a1.data(), ba1.data(), w, h, radius, scratch.data());
